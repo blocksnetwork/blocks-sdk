@@ -9,12 +9,13 @@ import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vites
 import { createPubNubClient } from '../src/runtime/pubnub-client.js';
 import { startAgentInstance } from '../src/runtime/agent-instance.js';
 import { makeTestCard } from './helpers/test-card.js';
+import { mintedInstanceId } from './helpers/minted-instance-id.js';
 
 const TEST_AGENT_ID = 'cccccccc-3333-3333-3333-333333333333';
 
 const originalFetch = globalThis.fetch;
 beforeAll(() => {
-  globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+  globalThis.fetch = vi.fn().mockImplementation(async (url: string, init?: { body?: unknown }) => {
     if (url.includes('config.json') || url.includes('/cdm')) {
       return {
         ok: true,
@@ -53,6 +54,7 @@ beforeAll(() => {
         expiresIn: 3600,
         agentId: TEST_AGENT_ID,
         controlChannel: `agent.${TEST_AGENT_ID}.control`,
+        instanceId: mintedInstanceId(init),
       }),
     };
   }) as unknown as typeof fetch;
@@ -101,9 +103,8 @@ describe('subscribe retry budget per client kind', () => {
 
     expect(mocked).toHaveBeenCalled();
     const controlCall = mocked.mock.calls.find(([cfg]) =>
-      cfg.userId === `AG-subretry_control-${''}` ||
-      // userId is an instanceId starting with "AG-subretry_control-"
-      (typeof cfg.userId === 'string' && cfg.userId.startsWith('AG-subretry_control-')),
+      // The control client runs under the id the backend minted, not one made locally.
+      cfg.userId === mintedInstanceId({ body: JSON.stringify({ agentName: 'subretry_control' }) }),
     );
     expect(controlCall, 'control client createPubNubClient call not found').toBeDefined();
     expect(controlCall![0].subscribeRetryUnbounded).toBe(true);
@@ -121,7 +122,7 @@ describe('subscribe retry budget per client kind', () => {
 
     // Find the createPubNubClient call for the control client.
     const controlCall = mocked.mock.calls.find(([cfg]) =>
-      typeof cfg.userId === 'string' && cfg.userId.startsWith('AG-subretry_connectivity-'),
+      cfg.userId === mintedInstanceId({ body: JSON.stringify({ agentName: 'subretry_connectivity' }) }),
     );
     expect(controlCall, 'control client createPubNubClient call not found').toBeDefined();
 
@@ -158,7 +159,7 @@ describe('subscribe retry budget per client kind', () => {
     // Pull the connectivity listener off the stub and synthesize transport
     // status events.
     const controlCall = mocked.mock.calls.find(([cfg]) =>
-      typeof cfg.userId === 'string' && cfg.userId.startsWith('AG-subretry_hygiene-'),
+      cfg.userId === mintedInstanceId({ body: JSON.stringify({ agentName: 'subretry_hygiene' }) }),
     );
     const stubIndex = mocked.mock.calls.indexOf(controlCall!);
     const stubPn = mocked.mock.results[stubIndex]?.value as {

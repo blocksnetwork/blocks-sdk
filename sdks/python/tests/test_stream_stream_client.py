@@ -141,10 +141,11 @@ def _make_client(**overrides):
 
 class TestConstructor:
 
-    def test_creates_pubnub_and_sets_token(self, mock_pubnub):
-        mock_cls, _, _ = mock_pubnub
+    def test_creates_pubnub_on_default_origin_and_sets_token(self, mock_pubnub):
+        mock_cls, fake_config, _ = mock_pubnub
         client = _make_client()
         assert mock_cls.called
+        assert fake_config.origin == "pubsub.pubnub.com"
         mock_set_token.assert_called_with("test-token")
 
     def test_validates_stream_id(self):

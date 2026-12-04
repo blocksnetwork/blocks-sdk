@@ -181,8 +181,7 @@ export async function run(cwd?: string): Promise<AgentInstanceHandle> {
 
   const shutdown = () => {
     console.log('\n[blocks-run] shutting down...');
-    instance.stop();
-    process.exit(0);
+    void instance.stopAndWait().finally(() => process.exit(0));
   };
 
   process.on('SIGINT', shutdown);

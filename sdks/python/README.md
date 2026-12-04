@@ -136,7 +136,7 @@ result = start_agent_instance(
 | ------------- | ---------- | -------------------------------------------------------------- |
 | `stop`        | `Callable` | Call to shut down the instance (unsubscribe, cancel heartbeat) |
 | `agent_name`  | `str`      | The resolved agent name                                        |
-| `instance_id` | `str`      | The generated or provided instance ID                          |
+| `instance_id` | `str`      | The instance ID, minted by the backend at connect             |
 
 ## Consumer API
 

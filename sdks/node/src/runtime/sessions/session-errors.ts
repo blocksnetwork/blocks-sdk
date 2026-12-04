@@ -1,4 +1,8 @@
-/** Base class of every session error; `code` is the backend or channel error code. */
+/**
+ * Base class of every session error; `code` is the backend or channel error code.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export class SessionError extends Error {
   constructor(
     readonly code: string,
@@ -9,42 +13,77 @@ export class SessionError extends Error {
   }
 }
 
-/** Sessions are not enabled for this deployment, the caller's org, or the agent's org. */
+/**
+ * Sessions are not enabled for this deployment, the caller's org, or the agent's org.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export class SessionsDisabledError extends SessionError {
   constructor(message = 'Sessions are not enabled') {
     super('SESSIONS_DISABLED', message);
   }
 }
 
-/** Sessions serve free agents only. */
+/**
+ * Sessions serve free agents only.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export class SessionPaidAgentError extends SessionError {
   constructor(message = 'Sessions do not support paid agents') {
     super('SESSION_PAID_AGENT_UNSUPPORTED', message);
   }
 }
 
-/** The agent has no live, healthy route with capacity. */
+/**
+ * The agent has no live, healthy route with capacity.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export class SessionNoRouteError extends SessionError {
   constructor(message = 'The agent has no route available for a session') {
     super('SESSION_NO_ROUTE', message);
   }
 }
 
-/** Unknown session, or one the caller is not a party to. */
+/**
+ * `openSession()` and `call()` retry it a bounded number of times first.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
+export class SessionAgentBusyError extends SessionError {
+  constructor(message = 'Every instance of the agent is at its session maximum') {
+    super('SESSION_AGENT_BUSY', message);
+  }
+}
+
+/**
+ * Unknown session, or one the caller is not a party to.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export class SessionNotFoundError extends SessionError {
   constructor(message = 'Session not found') {
     super('SESSION_NOT_FOUND', message);
   }
 }
 
-/** `send()` would exceed the session's pending-exchange bound. */
+/**
+ * `send()` would exceed the session's pending-exchange bound.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export class SessionBackpressureError extends SessionError {
   constructor(limit: number) {
     super('session_backpressure', `A session holds at most ${limit} pending exchanges`);
   }
 }
 
-/** The session failed; `code` is the failure reason, such as `route_lost`. */
+/**
+ * The session failed; `code` is the failure reason, such as `route_lost`.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export class SessionFailedError extends SessionError {
   constructor(code: string) {
     super(code, `Session failed: ${code}`);
@@ -88,6 +127,7 @@ const HTTP_ERRORS = new Map<string, (message?: string) => SessionError>([
   ['SESSIONS_DISABLED', (m) => new SessionsDisabledError(m)],
   ['SESSION_PAID_AGENT_UNSUPPORTED', (m) => new SessionPaidAgentError(m)],
   ['SESSION_NO_ROUTE', (m) => new SessionNoRouteError(m)],
+  ['SESSION_AGENT_BUSY', (m) => new SessionAgentBusyError(m)],
   ['SESSION_NOT_FOUND', (m) => new SessionNotFoundError(m)],
   ['SESSION_ALREADY_OPEN', (m) => new SessionError(SESSION_ALREADY_OPEN, m)],
   ...Object.values(MANAGED_ERROR_CODES).map(

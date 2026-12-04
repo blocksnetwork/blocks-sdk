@@ -33,8 +33,7 @@ const instance = await startAgentInstance({
 console.log(`[session-echo] instance ${instance.instanceId} running; press Ctrl+C to stop`);
 
 const shutdown = () => {
-  instance.stop();
-  process.exit(0);
+  void instance.stopAndWait().finally(() => process.exit(0));
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

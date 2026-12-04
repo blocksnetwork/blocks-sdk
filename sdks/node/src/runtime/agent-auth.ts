@@ -22,6 +22,7 @@ import { captureAffinity, injectAffinity } from './write-affinity.js';
 const ERROR_CODE_API_KEY_INVALID = 'API_KEY_INVALID';
 const ERROR_CODE_REFRESH_TOKEN_INVALID = 'REFRESH_TOKEN_INVALID';
 const ERROR_CODE_AGENT_FORCED_OFFLINE = 'AGENT_FORCED_OFFLINE';
+const ERROR_CODE_INSTANCE_ID_NOT_MINTED = 'INSTANCE_ID_NOT_MINTED';
 
 /** Message shown when an administrator has forced the agent offline. The SDK
  * owns this human-facing sentence; the backend's `error` field is its own full
@@ -44,13 +45,16 @@ function forcedOfflineMessage(): string {
  */
 export interface RegistrationPayload {
   agentName: string;
-  instanceId: string;
+  /** Absent on a session-wire connect: the backend mints it. */
+  instanceId?: string;
   billingMode: 'free' | 'paid';
   listing?: 'private' | 'public';
   expectedInstances?: number;
   concurrency?: number;
   maxPendingBacklog?: number;
   maxRunningTimeSec?: number;
+  /** @experimental Part of the sessions preview; see {@link SessionProviderOptions}. */
+  maxSessions?: number;
   deviceOs?: string;
   sdkLanguage?: string;
   sdkVersion?: string;
@@ -68,9 +72,27 @@ export interface RegistrationResult {
   refreshToken: string;
   expiresIn: number;
   pamToken?: string;
+  /** Present only with a session-wire instance's control token, which is renewed at 80%. */
+  pamTokenTtlMinutes?: number;
   agentId?: string;
+  /** The id this instance runs under: minted by the backend, or the one sent. */
+  instanceId?: string;
   controlChannel?: string;
   [key: string]: unknown;
+}
+
+/** A session-wire instance's control token: bound to its instance id and renewed at 80%. */
+export interface ControlToken {
+  pamToken: string;
+  ttlMinutes: number;
+}
+
+/** The renewable per-instance control token a connect or refresh response carries, if any. */
+export function controlTokenOf(body: { pamToken?: unknown; pamTokenTtlMinutes?: unknown }): ControlToken | null {
+  const { pamToken, pamTokenTtlMinutes } = body;
+  if (typeof pamToken !== 'string' || pamToken === '') return null;
+  if (typeof pamTokenTtlMinutes !== 'number' || !(pamTokenTtlMinutes > 0)) return null;
+  return { pamToken, ttlMinutes: pamTokenTtlMinutes };
 }
 
 interface ErrorResponse {
@@ -109,8 +131,9 @@ export class AgentAuth {
   private readonly baseUrl: string;
   private accessToken: string | null = null;
   private refreshTokenValue: string | null = null;
-  private refreshLock: Promise<void> | null = null;
+  private refreshLock: Promise<unknown> | null = null;
   private registrationPayload: RegistrationPayload | null = null;
+  private controlTokenListener: ((token: ControlToken) => void) | null = null;
   private readonly rateLimit = new RateLimitHold();
 
   constructor(apiKey: string, baseUrl: string) {
@@ -156,18 +179,26 @@ export class AgentAuth {
     }
     if (!response.ok) {
       const body = (await response.json().catch(() => ({}))) as ErrorResponse;
-      // Only two connect failures are fatal (agent can never obtain runtime
-      // credentials → caller terminates the process): an administrator
-      // force-offline and a revoked/invalid API key. Everything else
-      // (transient 5xx, 404 not-published, network) is retryable and MUST
-      // stay non-blocking per SDK_CONTRACT.md §11 — throw the base Error so
-      // the caller does NOT exit. BLOCKS-553.
+      // Three connect failures are fatal (the agent can never obtain runtime
+      // credentials, so the caller terminates the process): an administrator
+      // force-offline, a revoked/invalid API key, and a minted id the backend
+      // no longer issues (below). Everything else (transient 5xx, 404
+      // not-published, network) is retryable and must stay non-blocking, so
+      // throw the base Error and the caller does NOT exit.
       if (body.code === ERROR_CODE_AGENT_FORCED_OFFLINE) {
         throw new AgentAuthFatalError(forcedOfflineMessage());
       }
       if (body.code === ERROR_CODE_API_KEY_INVALID) {
         throw new AgentAuthFatalError(
           `API key invalid or revoked: ${body.error ?? 'API_KEY_INVALID'}`,
+        );
+      }
+      // A re-connect resent a minted id the backend no longer has (the agent
+      // was deleted and published again). The process's PubNub identity is
+      // that id, so only a restart, which is minted a new one, recovers.
+      if (body.code === ERROR_CODE_INSTANCE_ID_NOT_MINTED) {
+        throw new AgentAuthFatalError(
+          'Instance id no longer issued to this agent; restart the instance to be issued a new one.',
         );
       }
       throw new AgentAuthHttpError(
@@ -179,6 +210,11 @@ export class AgentAuth {
     const data = (await response.json()) as RegistrationResult;
     this.accessToken = data.accessToken;
     this.refreshTokenValue = data.refreshToken;
+    // A re-connect must resend the minted id, or the backend mints another
+    // and the instance's PubNub identity no longer matches it.
+    if (registrationPayload.instanceId === undefined && typeof data.instanceId === 'string') {
+      this.registrationPayload = { ...registrationPayload, instanceId: data.instanceId };
+    }
     return data;
   }
 
@@ -196,6 +232,11 @@ export class AgentAuth {
     return this.apiKey;
   }
 
+  /** Gets every control token a refresh brings, renewal or fallback re-connect; not the first connect's. */
+  onControlToken(listener: (token: ControlToken) => void): void {
+    this.controlTokenListener = listener;
+  }
+
   /**
    * Refresh the JWT. Uses a Promise-based mutex so concurrent callers
    * share a single refresh request instead of racing.
@@ -207,21 +248,37 @@ export class AgentAuth {
       return;
     }
 
-    this.refreshLock = this._doRefresh();
+    await this.locked(this._doRefresh());
+  }
+
+  /** Resolves true once the listener has been given the renewed token. */
+  async renewControlToken(instanceId: string): Promise<boolean> {
+    while (this.refreshLock) await this.refreshLock.catch(() => undefined);
+    return (await this.locked(this._doRefresh(instanceId))) !== null;
+  }
+
+  private async locked<T>(run: Promise<T>): Promise<T> {
+    this.refreshLock = run;
     try {
-      await this.refreshLock;
+      return await run;
     } finally {
-      this.refreshLock = null;
+      if (this.refreshLock === run) this.refreshLock = null;
     }
+  }
+
+  private emitControlToken(body: { pamToken?: unknown; pamTokenTtlMinutes?: unknown }): ControlToken | null {
+    const token = controlTokenOf(body);
+    if (token) this.controlTokenListener?.(token);
+    return token;
   }
 
   /**
    * Perform the actual refresh call. On REFRESH_TOKEN_INVALID, falls back
    * to full re-init. On API_KEY_INVALID, throws a fatal error. On a 429, and
    * then without a request until its Retry-After elapses, throws
-   * RateLimitedError.
+   * RateLimitedError. Resolves with the control token the response brought.
    */
-  private async _doRefresh(): Promise<void> {
+  private async _doRefresh(instanceId?: string): Promise<ControlToken | null> {
     const url = `${this.baseUrl}/api/v1/auth/agent/refresh`;
     this.rateLimit.check('Token refresh');
 
@@ -234,7 +291,10 @@ export class AgentAuth {
     const response = await fetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ refreshToken: this.refreshTokenValue }),
+      body: JSON.stringify({
+        refreshToken: this.refreshTokenValue,
+        ...(instanceId !== undefined ? { instanceId } : {}),
+      }),
     });
 
     captureAffinity(response.headers);
@@ -243,10 +303,15 @@ export class AgentAuth {
       throw this.rateLimit.record('Token refresh', response);
     }
     if (response.ok) {
-      const data = (await response.json()) as { accessToken: string; refreshToken: string };
+      const data = (await response.json()) as {
+        accessToken: string;
+        refreshToken: string;
+        pamToken?: unknown;
+        pamTokenTtlMinutes?: unknown;
+      };
       this.accessToken = data.accessToken;
       this.refreshTokenValue = data.refreshToken;
-      return;
+      return this.emitControlToken(data);
     }
 
     // Parse error response
@@ -259,8 +324,8 @@ export class AgentAuth {
           'Cannot re-register: no registration payload stored. Call init() with a payload first.',
         );
       }
-      await this.init(this.registrationPayload);
-      return;
+      // A new connect mints a new control token, which supersedes the old one.
+      return this.emitControlToken(await this.init(this.registrationPayload));
     }
 
     if (body.code === ERROR_CODE_AGENT_FORCED_OFFLINE) {

@@ -25,7 +25,6 @@ import re
 import sys
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, TypeVar
 
@@ -33,9 +32,12 @@ import os as _os_top
 
 logger = logging.getLogger(__name__)
 
-from .agent_auth import AgentAuth, AgentAuthFatalError
+from .agent_auth import AgentAuth, AgentAuthFatalError, ControlToken, control_token_of
+from .control_token_renewal import ControlTokenRenewal
 from ._rate_limit import RateLimitedError, connect_retry_delay_s
 from ._session.provider_api import ProviderSessionApi, agent_auth_request
+from ._session import open_sessions as _open_sessions
+from ._session.presence_state import session_presence_state
 from ._session.provider_route import SessionProviderRuntime
 from ._session.provider_transport import PubNubRouteClient
 from ._session.provider_types import SessionHandlers
@@ -43,7 +45,7 @@ from .auth_provider import StaticAuthProvider
 from .artifacts import build_artifact_ref, should_inline_artifact
 from .protocol_version import (
     CURRENT_PROTOCOL_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS,
+    presence_protocol_versions,
     is_supported,
 )
 from .cdm_config import fetch_cdm_config, CdmConfig, CdmKeyset
@@ -98,7 +100,7 @@ def _exit_if_fatal_auth_error(err: BaseException, context: str) -> bool:
     so without this the process would linger as a banned zombie. Mirrors the
     connect-path handler; ``os._exit`` (not ``sys.exit``) because control
     handling runs in a daemon thread where ``sys.exit`` would only end the
-    thread. (BLOCKS-553.)
+    thread.
     """
     if not isinstance(err, AgentAuthFatalError):
         return False
@@ -113,7 +115,14 @@ def _exit_if_fatal_auth_error(err: BaseException, context: str) -> bool:
     os._exit(1)
 
 
+# The longest stop() holds the control-channel leave for the draining state to land.
+_DRAIN_STATE_WAIT_S = 2.0
+# The longest a drain waits for the leave's own status before the client is stopped.
+_LEAVE_WAIT_S = 2.0
 _T = TypeVar("_T")
+
+_FIRST_CONNECT_WAIT_S = 10.0
+"""The longest start_agent_instance waits for the first connect before it returns."""
 
 
 def _connect_while_rate_limited(
@@ -429,55 +438,15 @@ def _build_session_provider(
     concurrency: int,
     keyset: Callable[[], CdmKeyset],
 ) -> Optional[SessionProviderRuntime]:
-    """The session provider for an instance with ``on_exchange`` set, else ``None``."""
+    """``None``: the new session wire is in the Node SDK only, so this instance serves tasks."""
     if options.on_exchange is None:
         return None
-    if agent_auth is None or not base_url:
-        log_agent_instance_event(
-            "warn",
-            "on_exchange is set but agent auth is unavailable (no base_url); serving tasks only",
-            event="session_provider_unavailable",
-        )
-        return None
-    keys = keyset()
-    if not keys.subscribe_key or not keys.publish_key:
-        log_agent_instance_event(
-            "warn",
-            "on_exchange is set but no PubNub keys are known for the route; serving tasks only",
-            event="session_provider_unavailable",
-        )
-        return None
-    authenticated = agent_auth_request(agent_auth)
-
-    def request(method: str, url: str, body: Optional[Dict[str, Any]]) -> Any:
-        try:
-            return authenticated(method, url, body)
-        except Exception as exc:
-            _exit_if_fatal_auth_error(exc, "session-route")
-            raise
-
-    def create_client(user_id: str) -> PubNubRouteClient:
-        ks = keyset()
-        return PubNubRouteClient(
-            create_pubnub_client(
-                user_id=user_id,
-                publish_key=ks.publish_key,
-                subscribe_key=ks.subscribe_key,
-                subscribe_retry_unbounded=True,
-            )
-        )
-
-    return SessionProviderRuntime(
-        api=ProviderSessionApi(base_url, request),
-        instance_id=instance_id,
-        max_sessions=options.max_sessions if options.max_sessions is not None else concurrency,
-        handlers=SessionHandlers(
-            on_exchange=options.on_exchange,
-            on_session_open=options.on_session_open,
-            on_session_close=options.on_session_close,
-        ),
-        create_client=create_client,
+    log_agent_instance_event(
+        "warn",
+        "on_exchange is set, but sessions need the Node SDK for now; serving tasks only",
+        event="session_provider_unavailable",
     )
+    return None
 
 
 def start_agent_instance(
@@ -525,8 +494,14 @@ def start_agent_instance(
 
     cm = create_channel_manager(agent_name)
 
-    # -- Generate instance ID -----------------------------------------------
-    instance_id: str = options.instance_id or f"AG-{agent_name}-{uuid.uuid4()}"
+    if options.instance_id is not None:
+        log_agent_instance_event(
+            "warn",
+            "options.instance_id is deprecated: omit it and the backend mints the instance id at connect",
+            event="instance_id_option_deprecated",
+        )
+    # Set from the connect response; nothing that names this instance runs before it.
+    instance_id: str = options.instance_id or ""
 
     # -- Fetch CDM config -------------------------------------------------------
     cdm_config: Optional[CdmConfig] = None
@@ -617,11 +592,11 @@ def start_agent_instance(
     active_env: str = primary_env
 
     # -- Tier 1: Single active control client --------------------------------
-    if options.pubnub is not None:
-        control_client = options.pubnub
-    else:
-        ks = env_keysets[active_env]
-        control_client = create_pubnub_client(
+    # Its user id is the instance id, so an SDK-owned client is created only
+    # once connect has returned that id; until then it is None.
+    def _create_control_client(env: str) -> Any:
+        ks = env_keysets[env]
+        return create_pubnub_client(
             user_id=instance_id,
             publish_key=ks.publish_key,
             subscribe_key=ks.subscribe_key,
@@ -630,7 +605,25 @@ def start_agent_instance(
             on_retry=_make_pubnub_retry_logger(instance_id),
         )
 
-    if options.token:
+    def _set_filter_expression(client: Any) -> None:
+        filter_expression = (
+            f"meta.instance == '{instance_id}' || meta.broadcast == \"true\""
+        )
+        try:
+            if hasattr(client, "set_filter_expression"):
+                client.set_filter_expression(filter_expression)
+            elif hasattr(client, "_config") and client._config is not None:
+                client._config.filter_expression = filter_expression
+            elif hasattr(client, "config") and client.config is not None:
+                client.config.filter_expression = filter_expression
+        except Exception:
+            log_agent_instance_event(
+                "warn",
+                "Could not set filter expression on control client",
+            )
+
+    control_client: Any = options.pubnub
+    if control_client is not None and options.token:
         control_client.set_token(options.token)
 
     # -- TaskClient for inter-agent messaging --------------------------------
@@ -700,7 +693,9 @@ def start_agent_instance(
     expired_tasks: Set[str] = set()
     terminated_tasks: Set[str] = set()
     per_task_pubnub_clients: Dict[str, Any] = {}
+    # StartTask's control token is taken until connect gives a renewable one; Presence declares which.
     latest_control_token: Optional[str] = None
+    renews_control_token = False
 
     # Phase 3: shared stream registry and credential cache
     stream_registry = StreamRegistry()
@@ -765,8 +760,44 @@ def start_agent_instance(
 
     # -- Presence state helper ----------------------------------------------
 
+    # A task-only instance writes as it always has. A session provider coalesces: the latest state
+    # wins, one writer thread is in flight, and no caller waits for it; only the drain does.
+    presence_cond = threading.Condition()
+    presence_dirty = False
+    presence_writing = False
+
+    # From the options, so writes made before the session provider starts are coalesced too.
+    session_capable = options.instance_id is None and options.on_exchange is not None
+
     def update_presence_state() -> None:
-        if not control_channel:
+        nonlocal presence_dirty, presence_writing
+        if not session_capable:
+            _write_presence_state()
+            return
+        with presence_cond:
+            presence_dirty = True
+            if presence_writing:
+                return
+            presence_writing = True
+        threading.Thread(target=_coalesced_presence_writer, daemon=True).start()
+
+    def _coalesced_presence_writer() -> None:
+        nonlocal presence_dirty, presence_writing
+        while True:
+            with presence_cond:
+                if not presence_dirty or stopped:
+                    presence_writing = False
+                    presence_cond.notify_all()
+                    return
+                presence_dirty = False
+            _write_presence_state()
+
+    def _presence_settled(timeout: float) -> None:
+        with presence_cond:
+            presence_cond.wait_for(lambda: not presence_writing, timeout)
+
+    def _write_presence_state() -> None:
+        if not control_channel or control_client is None:
             return
         try:
             control_client.set_state().channels([control_channel]).state(
@@ -777,7 +808,8 @@ def start_agent_instance(
                     "startedAt": started_at,
                     "activeStreams": stream_registry.active_stream_count,
                     "preferredProtocolVersion": CURRENT_PROTOCOL_VERSION,
-                    "protocolVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
+                    "protocolVersions": presence_protocol_versions(renews_control_token),
+                    **_session_presence(),
                 }
             ).sync()
         except Exception:
@@ -1893,15 +1925,7 @@ def start_agent_instance(
             pass
 
         # Create new client with new environment's keys
-        ks = env_keysets[new_env]
-        control_client = create_pubnub_client(
-            user_id=instance_id,
-            publish_key=ks.publish_key,
-            subscribe_key=ks.subscribe_key,
-            presence_timeout=20,
-            subscribe_retry_unbounded=True,
-            on_retry=_make_pubnub_retry_logger(instance_id),
-        )
+        control_client = _create_control_client(new_env)
 
         # Clear stale token from previous environment
         latest_control_token = None
@@ -1909,26 +1933,14 @@ def start_agent_instance(
         # Apply PAM token for the new environment
         control_client.set_token(pam_token)
 
-        # Set filter expression
-        filter_expression = (
-            f"meta.instance == '{instance_id}' || meta.broadcast == \"true\""
-        )
-        try:
-            if hasattr(control_client, "set_filter_expression"):
-                control_client.set_filter_expression(filter_expression)
-            elif hasattr(control_client, "_config") and control_client._config is not None:
-                control_client._config.filter_expression = filter_expression
-            elif hasattr(control_client, "config") and control_client.config is not None:
-                control_client.config.filter_expression = filter_expression
-        except Exception:
-            log_agent_instance_event(
-                "warn",
-                "Could not set filter expression on new control client",
-            )
+        _set_filter_expression(control_client)
 
         # Add listener and subscribe
         control_client.add_listener(listener)
         control_client.subscribe().channels([control_channel]).execute()
+        # The message carries a 30-day token; the instance's own one for this keyset replaces it.
+        if renews_control_token and control_renewal is not None:
+            control_renewal.renew_now()
 
         # Stop old client AFTER new one is subscribed (matches Node SDK ordering)
         try:
@@ -1940,6 +1952,7 @@ def start_agent_instance(
 
         # Update TaskClient RPC keys so that post-switch RPC calls
         # (send_message, get_task, cancel_task, etc.) target the new keyset.
+        ks = env_keysets[new_env]
         task_client.update_keys(
             subscribe_key=ks.subscribe_key,
             publish_key=ks.publish_key,
@@ -2100,8 +2113,7 @@ def start_agent_instance(
                 inflight.add(msg.task_id)
                 active_thread_count += 1
 
-            # Refresh control token
-            if _control_token:
+            if _control_token and not renews_control_token:
                 nonlocal latest_control_token
                 latest_control_token = _control_token
 
@@ -2363,6 +2375,21 @@ def start_agent_instance(
     session_provider: Optional[SessionProviderRuntime] = None
     session_provider_lock = threading.Lock()
     stopped = False
+    draining = False
+
+    # Only a session-capable instance has open sessions; one that brings its own instance_id
+    # speaks only the task wire. It is offered only once a session can be opened on it.
+    open_sessions: Optional[_open_sessions.OpenSessions] = None
+
+    def _session_presence() -> Dict[str, Any]:
+        if not session_capable or (open_sessions is None and not draining):
+            return {}
+        count = open_sessions.open_session_count if open_sessions is not None else 0
+        return session_presence_state(draining, count)
+
+    def _on_session_count_change() -> None:
+        if not stopped:
+            update_presence_state()
 
     def _start_session_provider() -> None:
         nonlocal session_provider
@@ -2379,23 +2406,67 @@ def start_agent_instance(
             ),
         )
         if runtime is None:
+            # Still taken: a graceful stop drains whatever OpenSessions provides.
+            _take_open_sessions()
+            update_presence_state()
             return
         with session_provider_lock:
             if stopped:
                 return
             session_provider = runtime
+        _take_open_sessions()
+        update_presence_state()
         runtime.start()
+
+    def _take_open_sessions() -> None:
+        nonlocal open_sessions
+        if not session_capable or open_sessions is not None:
+            return
+        open_sessions = _open_sessions.provided_open_sessions()
+        if open_sessions is not None:
+            open_sessions.on_session_count_change(_on_session_count_change)
 
     # -- PubNub listener ----------------------------------------------------
 
     listener: Any = None
+    # Set when the control channel's leave has gone out, which a drain waits for.
+    control_left = threading.Event()
+    # Set as the unsubscribe starts. From then the listener takes no message, as Node removes
+    # its listener first: a task taken now would lose its terminal when the clients are destroyed.
+    leaving = threading.Event()
+    _access_denied_handled = False
+
+    def _stop_refused_control_client() -> None:
+        log_agent_instance_event(
+            "error",
+            f"access token expired or revoked — agent {instance_id} is no longer receiving tasks. "
+            "Re-register the agent to resume.",
+        )
+        try:
+            control_client.stop()
+        except Exception:
+            pass
+
+    def _recover_control_token(client: Any) -> None:
+        nonlocal _access_denied_handled
+        renewed = control_renewal is not None and control_renewal.recover()
+        if stopped or client is not control_client:
+            return
+        if not renewed:
+            _stop_refused_control_client()
+            return
+        _access_denied_handled = False
+        # pubnub-python drops every subscription on a denial, so resubscribe rather than reconnect().
+        if control_channel:
+            client.subscribe().channels([control_channel]).execute()
+
     try:
         from pubnub.callbacks import SubscribeCallback
 
-        _access_denied_handled = False
-
         class _AgentListener(SubscribeCallback):
             def message(self, pubnub_instance: Any, event: Any) -> None:
+                if leaving.is_set():
+                    return
                 msg = event.message
                 if not isinstance(msg, dict):
                     return
@@ -2417,21 +2488,21 @@ def start_agent_instance(
             def status(self, pubnub_instance: Any, event: Any) -> None:
                 nonlocal _access_denied_handled
                 try:
-                    from pubnub.enums import PNStatusCategory
+                    from pubnub.enums import PNOperationType, PNStatusCategory
+                    if getattr(event, "operation", None) == PNOperationType.PNUnsubscribeOperation:
+                        control_left.set()
                     if (
                         getattr(event, "category", None) == PNStatusCategory.PNAccessDeniedCategory
                         and not _access_denied_handled
                     ):
                         _access_denied_handled = True
-                        log_agent_instance_event(
-                            "error",
-                            f"access token expired or revoked — agent {instance_id} is no longer receiving tasks. "
-                            "Re-register the agent to resume.",
-                        )
-                        try:
-                            control_client.stop()
-                        except Exception:
-                            pass
+                        # An instance token that lapsed while the host slept is renewed; a revoked one is refused.
+                        if renews_control_token and control_renewal is not None:
+                            threading.Thread(
+                                target=_recover_control_token, args=(control_client,), daemon=True
+                            ).start()
+                        else:
+                            _stop_refused_control_client()
                 except ImportError:
                     pass
                 except Exception as exc:
@@ -2460,28 +2531,42 @@ def start_agent_instance(
 
         listener = {"message": _dict_message_handler}
 
-    control_client.add_listener(listener)
+    if control_client is not None:
+        control_client.add_listener(listener)
 
-    # -- Set subscribe filter -----------------------------------------------
-    filter_expression = (
-        f"meta.instance == '{instance_id}' || meta.broadcast == \"true\""
-    )
-    try:
-        if hasattr(control_client, "set_filter_expression"):
-            control_client.set_filter_expression(filter_expression)
-        elif hasattr(control_client, "_config") and control_client._config is not None:
-            control_client._config.filter_expression = filter_expression
-        elif hasattr(control_client, "config") and control_client.config is not None:
-            control_client.config.filter_expression = filter_expression
-    except Exception:
-        log_agent_instance_event(
-            "warn",
-            "Could not set filter expression on control config",
+    def _install_control_token(token: ControlToken) -> None:
+        nonlocal renews_control_token, latest_control_token
+        renews_control_token = True
+        latest_control_token = None
+        if control_client is not None:
+            control_client.set_token(token.pam_token)
+        if control_renewal is not None:
+            control_renewal.schedule(token.ttl_minutes)
+
+    control_renewal: Optional[ControlTokenRenewal] = None
+    if agent_auth is not None:
+        renewing_auth = agent_auth
+        control_renewal = ControlTokenRenewal(
+            renew=lambda: renewing_auth.renew_control_token(instance_id),
+            on_fatal=lambda err: _exit_if_fatal_auth_error(err, "control-token-renewal"),
+            on_give_up=lambda reason: log_agent_instance_event(
+                "error",
+                f"{reason}; the control client stops when PubNub refuses it",
+                event="control_token_renewal_failed",
+                instanceId=instance_id,
+            ),
         )
+        def _install_renewed_control_token(token: ControlToken) -> None:
+            declared = renews_control_token
+            _install_control_token(token)
+            if not declared:
+                update_presence_state()
+
+        renewing_auth.on_control_token(_install_renewed_control_token)
 
     # -- Register then subscribe --------------------------------------------
     def _connect_then_subscribe() -> None:
-        nonlocal control_channel
+        nonlocal control_channel, control_client, instance_id
         try:
             from .agent_registry import connect_agent as _connect_fn
             from .agent_registry import ConnectAgentOptions, AgentScaling
@@ -2494,7 +2579,7 @@ def start_agent_instance(
             )
 
             connect_options = ConnectAgentOptions(
-                instance_id=instance_id,
+                instance_id=options.instance_id,
                 description=options.description,
                 tags=options.tags,
                 scaling=scaling,
@@ -2508,18 +2593,34 @@ def start_agent_instance(
                 # there's no registry GET, so fall through with no value
                 # and the connect call is also stubbed.
                 billing_mode=registry_billing_mode,
-                actor=f"agent-instance:{instance_id}",
                 base_url=options.base_url or (cdm_config.api.base_url if cdm_config else None),
                 agent_auth=agent_auth,
             )
-            result = _connect_while_rate_limited(
-                lambda: _connect_fn(agent_name, connect_options), connect_stop
-            )
+            def _attempt() -> Any:
+                try:
+                    return _connect_fn(agent_name, connect_options)
+                except RateLimitedError:
+                    first_connect_settled.set()
+                    raise
+
+            result = _connect_while_rate_limited(_attempt, connect_stop)
             if result is None:
                 return
             if not result.control_channel:
                 raise RuntimeError("Connect response missing controlChannel — server may be outdated")
-            control_channel = result.control_channel
+            # A rate-limited or slow connect can land after stop(), which had no
+            # client to release. stop() sets connect_stop under the same lock.
+            with session_provider_lock:
+                if connect_stop.is_set():
+                    return
+                instance_id = result.instance_id
+                if control_client is None:
+                    control_client = _create_control_client(active_env)
+                    if options.token:
+                        control_client.set_token(options.token)
+                    control_client.add_listener(listener)
+                control_channel = result.control_channel
+            _set_filter_expression(control_client)
             if agent_auth is not None and agent_auth.get_access_token():
                 log_agent_instance_event(
                     "info",
@@ -2529,8 +2630,14 @@ def start_agent_instance(
                 "info",
                 f"Registered agent: {agent_name} (instance: {instance_id})",
             )
-            if result.pam_token:
+            renewable = control_token_of(
+                {"pamToken": result.pam_token, "pamTokenTtlMinutes": result.pam_token_ttl_minutes}
+            )
+            if renewable is not None:
+                _install_control_token(renewable)
+            elif result.pam_token:
                 control_client.set_token(result.pam_token)
+            if result.pam_token:
                 log_agent_instance_event(
                     "info",
                     "access token applied for control channel",
@@ -2541,6 +2648,9 @@ def start_agent_instance(
                 "agent_registry module not available; skipping registration",
             )
         except AgentAuthFatalError as fatal:
+            if connect_stop.is_set():
+                # Past the bounded first-connect wait, a stopped host must not be exited.
+                return
             # Forced offline / revoked credential — the agent must NOT linger as a
             # zombie. Mirrors Node's process.exit(1) on AgentAuthFatalError
             # (agent-instance.ts). connect runs in a daemon thread, so sys.exit
@@ -2562,15 +2672,21 @@ def start_agent_instance(
                 f"Failed to register agent: {agent_name}: {exc}",
             )
         finally:
-            if control_channel:
+            if control_channel and not connect_stop.is_set():
                 control_client.subscribe().channels([control_channel]).execute()
             update_presence_state()
+            first_connect_settled.set()
         if control_channel:
             _start_session_provider()
 
     connect_stop = threading.Event()
+    # Waited on, for at most _FIRST_CONNECT_WAIT_S, so the handle carries the
+    # minted id. A failed connect still settles it: it is logged, and a
+    # rate-limited one retries on the thread.
+    first_connect_settled = threading.Event()
     reg_thread = threading.Thread(target=_connect_then_subscribe, daemon=True)
     reg_thread.start()
+    first_connect_settled.wait(_FIRST_CONNECT_WAIT_S)
 
     # -- Log startup --------------------------------------------------------
     log_agent_instance_event(
@@ -2583,15 +2699,63 @@ def start_agent_instance(
 
     # -- Stop function ------------------------------------------------------
 
+    stop_lock = threading.Lock()
+    stop_started = False
+    stop_done = threading.Event()
+
     def stop() -> None:
-        """Shut down the agent instance."""
-        nonlocal stopped
-        connect_stop.set()
-        with session_provider_lock:
-            stopped = True
-            provider = session_provider
-        if provider is not None:
-            provider.stop()
+        """Shut down the agent instance. A session provider drains first, in the background."""
+        nonlocal stop_started
+        with stop_lock:
+            if stop_started:
+                return
+            stop_started = True
+            drains = session_capable and bool(control_channel)
+        if drains:
+            threading.Thread(target=_stop_now, args=(True,), daemon=False).start()
+        else:
+            _stop_now(False)
+
+    def stop_and_wait() -> None:
+        """Stop, and return once the instance has left its control channel (experimental, part of the sessions preview)."""
+        stop()
+        stop_done.wait(_DRAIN_STATE_WAIT_S + _LEAVE_WAIT_S + 1)
+
+    def _stop_now(drained: bool) -> None:
+        try:
+            _tear_down(drained)
+        finally:
+            stop_done.set()
+
+    def _leave_control_channel() -> bool:
+        """Take no message from now on, then leave; a task taken during the leave would lose its terminal."""
+        if control_client is None or not control_channel:
+            return False
+        leaving.set()
+        try:
+            control_client.unsubscribe().channels([control_channel]).execute()
+        except Exception:
+            pass
+        return True
+
+    def _drain_then_leave() -> None:
+        nonlocal draining
+        # Placement stops offering a draining instance, and the leave carries the state, so
+        # draining is written before anything stops: the instance serves until then.
+        draining = True
+        update_presence_state()
+        deadline = time.monotonic() + _DRAIN_STATE_WAIT_S
+        # The instance ends its own sessions provider_closed; the backend ends only what is left.
+        sessions = open_sessions
+        if sessions is not None:
+            sessions.close_sessions()
+            while sessions.open_session_count and time.monotonic() < deadline:
+                time.sleep(0.02)
+        _presence_settled(max(0.0, deadline - time.monotonic()))
+        if _leave_control_channel():
+            control_left.wait(_LEAVE_WAIT_S)
+
+    def _release_task_resources() -> None:
         try:
             if consumer_auth:
                 consumer_auth.destroy()
@@ -2620,17 +2784,33 @@ def start_agent_instance(
                     pass
             task_status_timers.clear()
             task_status_buffer.clear()
-            control_client.remove_listener(listener)
-            if control_channel:
-                control_client.unsubscribe().channels([control_channel]).execute()
+            if control_client is not None:
+                control_client.remove_listener(listener)
         except Exception:
             pass
+
+    def _tear_down(drained: bool) -> None:
+        nonlocal stopped
+        if drained:
+            _drain_then_leave()
+        with session_provider_lock:
+            connect_stop.set()
+            stopped = True
+            provider = session_provider
+        if control_renewal is not None:
+            control_renewal.stop()
+        if provider is not None:
+            provider.stop()
+        if not drained:
+            _leave_control_channel()
+        _release_task_resources()
         try:
             executor.shutdown(wait=False)
         except Exception:
             pass
         try:
-            control_client.stop()
+            if control_client is not None:
+                control_client.stop()
         except Exception:
             pass
 
@@ -2639,14 +2819,20 @@ def start_agent_instance(
 
         def __init__(self):
             self.stop = stop
+            self.stop_and_wait = stop_and_wait
             self.agent_name = agent_name
-            self.instance_id = instance_id
             self.publish_terminal = publish_terminal
             self.fail_stream = fail_stream
             self.cdm_config = cdm_config
 
         @property
+        def instance_id(self) -> str:
+            """The id this instance runs under, minted by the backend at connect; empty while no connect has succeeded."""
+            return instance_id
+
+        @property
         def pubnub(self):
+            """The control client. None while no connect has succeeded, unless ``pubnub`` was injected."""
             return control_client
 
         @property

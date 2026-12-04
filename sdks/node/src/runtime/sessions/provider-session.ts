@@ -5,8 +5,6 @@ import { DEFAULTS } from '../../defaults.js';
 import { createLogger } from '../logger.js';
 import { CURRENT_PROTOCOL_VERSION } from '../protocol-version.js';
 import { toPayload, type JsonValue } from '../pubnub-types.js';
-import type { SessionManifest } from './provider-api.js';
-import type { CheckpointEvent } from './provider-checkpoints.js';
 import { ProviderSessionReceiver } from './provider-receiver.js';
 import type {
   ExchangeContext,
@@ -14,7 +12,7 @@ import type {
   SessionContext,
   SessionProviderOptions,
 } from './provider-types.js';
-import type { ExchangeOutcomeState, StartedExchange } from './types.js';
+import type { ExchangeOutcomeState, StartedExchange, TerminalSessionState } from './types.js';
 
 const logger = createLogger('SessionProvider');
 
@@ -26,18 +24,33 @@ export const STATUS_THROTTLE_MS = 1_000;
 /** Matches the longest ready wait a consumer may set, so no consumer is still waiting when it expires. */
 export const SESSION_OPEN_TIMEOUT_MS = 120_000;
 const PUBLISH_ATTEMPTS = 2;
+const END_RETRY_MIN_MS = 1_000;
+const END_RETRY_MAX_MS = 60_000;
 
 export type SessionHandlers = SessionProviderOptions &
   Required<Pick<SessionProviderOptions, 'onExchange'>>;
 
-export interface ProviderSessionOptions {
-  manifest: SessionManifest;
-  /** The session channel as delivered on the route subscription. */
+export interface SessionOffer {
+  sessionId: string;
+  /** The session channel, used verbatim. */
   channel: string;
-  backendUuid: string | undefined;
+  pamToken: string;
+  ttlMinutes: number;
+  /** The creator's PubNub user id: the only party whose exchanges and close count. */
+  creatorId: string;
+  /** The backend's PubNub user id: the only other party whose `session_end` counts. */
+  backendId: string;
+  agentName: string;
+  orgId: string | null;
+  ownerId: string;
+  callerClaims: Record<string, JsonValue>;
+}
+
+export interface ProviderSessionOptions {
+  offer: SessionOffer;
+  /** The session's own client: its user id is the instance id, its token the offer's. */
   pubnub: PubNub;
   handlers: SessionHandlers;
-  record(event: CheckpointEvent): void;
   onEnded(): void;
 }
 
@@ -106,25 +119,29 @@ export class ProviderSession {
   private closeHandled = false;
   private finished = false;
   private endReason = '';
+  private lastOutcome: ExchangeOutcomeState | undefined;
+  private readonly endRetry = new AbortController();
 
   constructor(private readonly options: ProviderSessionOptions) {
-    const { manifest } = options;
+    const { offer } = options;
     this.ctx = {
-      sessionId: manifest.sessionId,
-      agentName: manifest.agentName,
-      orgId: manifest.orgId,
-      ownerId: manifest.ownerId,
-      callerClaims: manifest.callerClaims,
+      sessionId: offer.sessionId,
+      agentName: offer.agentName,
+      orgId: offer.orgId,
+      ownerId: offer.ownerId,
+      callerClaims: offer.callerClaims,
       close: () => this.close('provider_closed'),
     };
     this.receiver = new ProviderSessionReceiver({
       parties: {
-        sessionId: manifest.sessionId,
-        counterpartUuid: manifest.consumerTransportUuid,
-        backendUuid: options.backendUuid ?? '',
+        sessionId: offer.sessionId,
+        counterpartUuid: offer.creatorId,
+        backendUuid: offer.backendId,
+        newWire: true,
       },
+      // Opened by the backend's offer, so exchanges are accepted at once and run after session_ready.
+      state: 'ready',
       events: {
-        onSessionOpen: () => void this.open(),
         onExchange: (exchange) => this.enqueue(exchange),
         onExchangeCancel: (exchangeId) => this.cancelExchange(exchangeId),
         onCloseRequested: () => void this.close('consumer_closed'),
@@ -146,14 +163,20 @@ export class ProviderSession {
     return this.receiver.receive(publisher, message);
   }
 
-  rejectAtCapacity(): Promise<void> {
-    return this.fail('provider_at_capacity');
+  /** Call only once the channel is subscribed. */
+  start(): void {
+    void this.open();
   }
 
-  async endLocally(reason: string, state: 'closed' | 'failed' = 'failed'): Promise<void> {
+  failOpen(error: 'provider_at_capacity' | 'provider_error'): Promise<void> {
+    return this.fail(error);
+  }
+
+  async endLocally(reason: string, state: TerminalSessionState = 'failed'): Promise<void> {
     if (this.silenced) return;
     this.endingState = true;
     this.silenced = true;
+    this.endRetry.abort();
     this.endReason = reason;
     this.queue.length = 0;
     if (this.current) {
@@ -167,6 +190,8 @@ export class ProviderSession {
   }
 
   private async open(): Promise<void> {
+    // A close replayed from History before the subscription came up already ended it.
+    if (this.endingState) return;
     this.openPending = true;
     // A close is deferred while the handler runs, so one that never settles would hold the seat.
     this.openTimer = setTimeout(() => {
@@ -205,7 +230,6 @@ export class ProviderSession {
       await this.fail('provider_error');
       return;
     }
-    this.record({ type: 'session_ready', sessionId: this.sessionId });
     this.ready = true;
     this.pump();
   }
@@ -222,8 +246,7 @@ export class ProviderSession {
   private async completeFail(error: string): Promise<void> {
     await this.cancelAll();
     await this.runSessionClose(error);
-    await this.send('session_failed', { error });
-    this.record({ type: 'session_failed', sessionId: this.sessionId, error });
+    await this.sendEnd('failed', error);
     this.receiver.terminate('failed');
     this.finish();
   }
@@ -244,8 +267,7 @@ export class ProviderSession {
       return;
     }
     await this.runSessionClose(reason);
-    await this.send('session_closed', { reason });
-    this.record({ type: 'session_closed', sessionId: this.sessionId, reason });
+    await this.sendEnd('closed', reason);
     this.receiver.terminate('closed');
     this.finish();
   }
@@ -396,23 +418,16 @@ export class ProviderSession {
     error: string | undefined,
   ): Promise<boolean> {
     this.rememberSettled(exchangeId);
+    this.lastOutcome = state;
     const sent = this.send('exchange_outcome', { exchangeId, state, ...(error ? { error } : {}) });
     this.outcomesInFlight.add(sent);
     const delivered = await sent;
     this.outcomesInFlight.delete(sent);
     if (!delivered) {
-      // Recording an outcome the consumer never got would settle it in the record alone.
+      // The creator never got this outcome, so the session cannot end as if it had.
       void this.fail('provider_error');
       return false;
     }
-    this.record({
-      type: 'exchange_outcome',
-      sessionId: this.sessionId,
-      exchangeId,
-      state,
-      ...(error ? { error } : {}),
-      artifactRefs: [],
-    });
     return true;
   }
 
@@ -467,7 +482,8 @@ export class ProviderSession {
   /** Publishes in call order; `seq` is assigned when the publish is requested. Resolves true once delivered. */
   private send(type: string, fields: Record<string, JsonValue>): Promise<boolean> {
     if (this.silenced) return Promise.resolve(false);
-    const { channel, pubnub } = this.options;
+    const { pubnub } = this.options;
+    const { channel } = this.options.offer;
     const message = {
       type,
       protocolVersion: CURRENT_PROTOCOL_VERSION,
@@ -508,8 +524,35 @@ export class ProviderSession {
     return this.outbox;
   }
 
-  private record(event: CheckpointEvent): void {
-    if (!this.silenced) this.options.record(event);
+  /**
+   * `result` is the last turn's outcome, the in-flight one included. With no checkpoints this
+   * publish is the only way the caller and the backend learn of the ending, so it is retried until
+   * it is sent, the backend ends the session, or the instance stops: the waits double from 1 s to
+   * at most a minute, with no cap on attempts. The worker and its client stay until then.
+   */
+  private async sendEnd(state: 'closed' | 'failed', reason: string): Promise<boolean> {
+    const result = this.lastOutcome;
+    for (let waitMs = 0; ; waitMs = Math.min(Math.max(waitMs * 2, END_RETRY_MIN_MS), END_RETRY_MAX_MS)) {
+      if (waitMs > 0) await this.waitToRetryEnd(waitMs);
+      if (this.silenced) return false;
+      if (await this.send('session_end', { state, reason, ...(result ? { result } : {}) })) return true;
+      logger('warn', 'session_end publish failed; retrying', { sessionId: this.sessionId, state, reason });
+    }
+  }
+
+  /** Cut short by any local end (teardown, a backend ending, a refused token), so no wait outlives the session. */
+  private waitToRetryEnd(ms: number): Promise<void> {
+    const { signal } = this.endRetry;
+    return new Promise((resolve) => {
+      if (signal.aborted) return resolve();
+      const timer = setTimeout(done, ms);
+      function done(): void {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+      }
+      signal.addEventListener('abort', done);
+    });
   }
 
   private async runSessionClose(reason: string): Promise<void> {

@@ -24,15 +24,17 @@ jobs:
           registry-url: https://registry.npmjs.org
           cache: npm
 
+      # npm-dist-tag.mjs refuses a malformed version, so nothing below sees one.
       - name: Strip tag prefix
         id: tag
         run: |
           VERSION="${GITHUB_REF_NAME#node-npm-v}"
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$'; then
+          if ! DIST_TAG="$(node scripts/npm-dist-tag.mjs "$VERSION")"; then
             echo "::error::Invalid semver: ${VERSION}"
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Stamp version from tag
         run: npm version "${{ steps.tag.outputs.version }}" --no-git-tag-version
@@ -50,7 +52,7 @@ jobs:
         working-directory: sdks/node
 
       - name: Publish to npm
-        run: npm publish --access public
+        run: npm publish --access public --tag "${{ steps.tag.outputs.dist_tag }}"
         working-directory: sdks/node
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -15,7 +15,8 @@ import logging
 import threading
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Literal, Optional, Tuple, TypedDict
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, TypedDict
 
 from ._rate_limit import (
     HTTP_TOO_MANY_REQUESTS,
@@ -36,6 +37,7 @@ logger = logging.getLogger(__name__)
 ERROR_CODE_API_KEY_INVALID = "API_KEY_INVALID"
 ERROR_CODE_REFRESH_TOKEN_INVALID = "REFRESH_TOKEN_INVALID"
 ERROR_CODE_AGENT_FORCED_OFFLINE = "AGENT_FORCED_OFFLINE"
+ERROR_CODE_INSTANCE_ID_NOT_MINTED = "INSTANCE_ID_NOT_MINTED"
 
 
 def _forced_offline_message() -> str:
@@ -84,6 +86,27 @@ class RegistrationPayload(TypedDict, total=False):
     protocolVersions: List[str]
     preferredProtocolVersion: str
     cliVersion: str
+
+
+@dataclass(frozen=True)
+class ControlToken:
+    """A session-wire instance's control token: bound to its instance id and renewed at 80%."""
+
+    pam_token: str
+    ttl_minutes: float
+
+
+def control_token_of(body: Any) -> Optional[ControlToken]:
+    """The renewable per-instance control token a connect or refresh response carries, if any."""
+    if not isinstance(body, dict):
+        return None
+    pam_token = body.get("pamToken")
+    ttl = body.get("pamTokenTtlMinutes")
+    if not isinstance(pam_token, str) or not pam_token:
+        return None
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not ttl > 0:
+        return None
+    return ControlToken(pam_token=pam_token, ttl_minutes=ttl)
 
 
 # ============================================================================
@@ -135,6 +158,7 @@ class AgentAuth:
         self._registration_payload: Optional[RegistrationPayload] = None
         self._lock = threading.Lock()
         self._rate_limit = RateLimitHold()
+        self._control_token_listener: Optional[Callable[[ControlToken], None]] = None
 
     # -- Public API ---------------------------------------------------------
 
@@ -181,19 +205,26 @@ class AgentAuth:
         except _HttpError as exc:
             self._raise_if_rate_limited(exc, "Agent connect")
             code = exc.body.get("code", "") if isinstance(exc.body, dict) else ""
-            # Only two connect failures are fatal (agent can never obtain
-            # runtime credentials -> caller terminates the process): an
-            # administrator force-offline and a revoked/invalid API key.
-            # Everything else (transient 5xx, 404 not-published, network) is
-            # retryable and MUST stay non-blocking per SDK_CONTRACT.md §11 --
-            # raise the transient RuntimeError so the caller does NOT exit.
-            # BLOCKS-553.
+            # Three connect failures are fatal (the agent can never obtain
+            # runtime credentials, so the caller terminates the process): an
+            # administrator force-offline, a revoked/invalid API key, and a
+            # minted id the backend no longer issues (below). Everything else
+            # (transient 5xx, 404 not-published, network) is retryable and must
+            # stay non-blocking, so raise the transient error and the caller
+            # does NOT exit.
             if code == ERROR_CODE_AGENT_FORCED_OFFLINE:
                 raise AgentAuthFatalError(_forced_offline_message()) from exc
             if code == ERROR_CODE_API_KEY_INVALID:
                 raise AgentAuthFatalError(
                     f"API key invalid or revoked: "
                     f"{exc.body.get('error', 'API_KEY_INVALID') if isinstance(exc.body, dict) else 'API_KEY_INVALID'}"
+                ) from exc
+            # A re-connect resent a minted id the backend no longer has (the agent
+            # was deleted and published again). The process's PubNub identity is
+            # that id, so only a restart, which is minted a new one, recovers.
+            if code == ERROR_CODE_INSTANCE_ID_NOT_MINTED:
+                raise AgentAuthFatalError(
+                    "Instance id no longer issued to this agent; restart the instance to be issued a new one."
                 ) from exc
             error_msg = (
                 exc.body.get("error", f"HTTP {exc.status}")
@@ -206,6 +237,15 @@ class AgentAuth:
 
         self._access_token = data["accessToken"]
         self._refresh_token = data["refreshToken"]
+        # A re-connect must resend the minted id, or the backend mints another
+        # and the instance's PubNub identity no longer matches it.
+        minted = data.get("instanceId")
+        if (
+            self._registration_payload is not None
+            and "instanceId" not in self._registration_payload
+            and isinstance(minted, str)
+        ):
+            self._registration_payload = {**self._registration_payload, "instanceId": minted}
         return data
 
     def get_access_token(self) -> Optional[str]:
@@ -225,10 +265,25 @@ class AgentAuth:
         with self._lock:
             self._do_refresh()
 
+    def on_control_token(self, listener: Callable[[ControlToken], None]) -> None:
+        """Gets every control token a refresh brings, renewal or fallback re-connect; not the first connect's."""
+        self._control_token_listener = listener
+
+    def renew_control_token(self, instance_id: str) -> bool:
+        """Returns True once the listener has been given the renewed token."""
+        with self._lock:
+            return self._do_refresh(instance_id) is not None
+
     # -- Private helpers ----------------------------------------------------
 
-    def _do_refresh(self) -> None:
-        """Perform the actual refresh call.
+    def _emit_control_token(self, body: Any) -> Optional[ControlToken]:
+        token = control_token_of(body)
+        if token is not None and self._control_token_listener is not None:
+            self._control_token_listener(token)
+        return token
+
+    def _do_refresh(self, instance_id: Optional[str] = None) -> Optional[ControlToken]:
+        """Perform the actual refresh call and return the control token it brought.
 
         On ``REFRESH_TOKEN_INVALID``, falls back to re-connection via
         ``init()`` with the stored connect payload.
@@ -237,7 +292,10 @@ class AgentAuth:
         """
         self._rate_limit.check("Token refresh")
         url = f"{self._base_url}/api/v1/auth/agent/refresh"
-        body = json.dumps({"refreshToken": self._refresh_token}).encode("utf-8")
+        payload: Dict[str, Any] = {"refreshToken": self._refresh_token}
+        if instance_id is not None:
+            payload["instanceId"] = instance_id
+        body = json.dumps(payload).encode("utf-8")
 
         headers = self._api_key_headers()
         headers["Content-Type"] = "application/json"
@@ -246,16 +304,14 @@ class AgentAuth:
             data = self._post(url, body=body, headers=headers)
             self._access_token = data["accessToken"]
             self._refresh_token = data["refreshToken"]
-            return
         except _HttpError as exc:
             self._raise_if_rate_limited(exc, "Token refresh")
             error_body = exc.body
             code = error_body.get("code", "") if isinstance(error_body, dict) else ""
 
             if code == ERROR_CODE_REFRESH_TOKEN_INVALID:
-                # Refresh token invalid -- re-connect with stored payload
-                self.init()
-                return
+                # A new connect mints a new control token, which supersedes the old one.
+                return self._emit_control_token(self.init())
 
             if code == ERROR_CODE_AGENT_FORCED_OFFLINE:
                 # Forced offline by an administrator -- fatal. Must NOT fall
@@ -273,6 +329,7 @@ class AgentAuth:
                 exc.status,
                 f"Token refresh failed: {error_body.get('error', f'HTTP {exc.status}') if isinstance(error_body, dict) else f'HTTP {exc.status}'}"
             ) from exc
+        return self._emit_control_token(data)
 
     def authenticated_request(
         self,

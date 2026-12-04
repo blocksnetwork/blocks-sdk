@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 from .._consumer_endpoints import resolve_consumer_endpoints
 from ..pubnub_client import create_pubnub_client
 from . import wire
-from .errors import SessionError
+from .errors import SESSIONS_NEED_NODE_SDK, SessionError
 from .futures import spawn
 from .http import BEACON_CLOSED, OpenedSession, SessionHttp
 from .scheduler import Scheduler, ThreadingScheduler
@@ -35,6 +35,14 @@ logger = logging.getLogger(__name__)
 _CREATE = "BlocksClient.create()"
 ALREADY_OPEN = "session_already_open"
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
+
+
+def _refuse_sessions() -> None:
+    """The session wire the backend serves is in the Node SDK only; this client speaks the retired one."""
+    raise SessionError(
+        SESSIONS_NEED_NODE_SDK,
+        "Sessions need the Node SDK (@blocks-network/sdk) for now; the Python SDK serves tasks only",
+    )
 
 
 def _destroyed_error() -> SessionError:
@@ -160,6 +168,7 @@ class BlocksClient:
         open under a key with ``session_already_open`` until the first has torn down. Reuse
         a key from another client only once the earlier open's process is gone.
         """
+        _refuse_sessions()
         session, _ = self._open(agent_name, idempotency_key, ready_timeout)
         return session
 
@@ -176,6 +185,7 @@ class BlocksClient:
 
         ``timeout`` bounds the wait for the outcome, in seconds, once the session is ready.
         """
+        _refuse_sessions()
         session, exchange = self._open(agent_name, idempotency_key, ready_timeout, request)
         try:
             # Present whenever a first input is given.

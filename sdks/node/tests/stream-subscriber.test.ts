@@ -107,16 +107,17 @@ beforeEach(() => {
 });
 
 describe('startForeignStream client', () => {
-  it('builds a subscribe-only client with a random userId and no presence settings', () => {
+  it('builds a subscribe-only client on the default origin with a random userId and no presence settings', () => {
     const a = start();
     const b = start();
     for (const { client } of [a, b]) {
       expect(client.config).toMatchObject({
         subscribeKey: 'sub-foreign',
+        origin: 'pubsub.pubnub.com',
         enableEventEngine: true,
         userId: expect.any(String),
       });
-      for (const key of ['publishKey', 'origin', 'presenceTimeout', 'heartbeatInterval']) {
+      for (const key of ['publishKey', 'presenceTimeout', 'heartbeatInterval']) {
         expect(client.config).not.toHaveProperty(key);
       }
     }

@@ -61,7 +61,7 @@ Required in `capabilities`: `taskKinds` (array of `"request"`, `"pipe"`, or both
 
 Required in `tags`: at least one `{ id, name }`. Optional per tag: `description`, `examples`.
 
-Required in `runtime`: `handler`, `maxRunningTimeSec`. Optional: `handlerExport` (default `"default"`), `concurrency` (default 1), `expectedInstances` (default 1), `maxPendingBacklog`.
+Required in `runtime`: `handler`, `maxRunningTimeSec`. Optional: `handlerExport` (default `"default"`), `concurrency` (default 1), `expectedInstances` (default 1), `maxPendingBacklog`. Reserved for sessions, a preview not yet enabled: `maxSessions` (1 to 256, the most sessions one instance holds), `maxSessionIdleSec` and `maxExchangeSec`.
 
 Optional `connections`: up to 10 `{ integration, scopes, required }` entries naming the services the agent calls as the task's user. `integration` is the name of an integration in the agent's own organization (lowercase letters, digits, `-`, `_`; unique within the card), `scopes` lists at least one provider scope, all of them within the scopes the org admin allowed on that integration (Blocks refuses a task for a card that asks for more), and `required` defaults to `true`, which makes Blocks refuse a task until the user has connected and approved the agent. Registration checks the shape, not that the integration exists. The handler gets tokens with `ctx.connections.getToken()`; see the language references.
 

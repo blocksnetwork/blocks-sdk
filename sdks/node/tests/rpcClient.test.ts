@@ -18,7 +18,7 @@ describe('rpc-client', () => {
   describe('rpcEndpoint', () => {
     it('falls back to PubNub Functions gateway when baseUrl is not provided', () => {
       expect(rpcEndpoint('sub-c-abc123')).toBe(
-        'https://ps.pndsn.com/v1/blocks/sub-key/sub-c-abc123/rpc',
+        'https://pubsub.pubnub.com/v1/blocks/sub-key/sub-c-abc123/rpc',
       );
     });
 
@@ -139,7 +139,7 @@ describe('rpc-client', () => {
       const noBaseUrlConfig: RpcClientConfig = { subscribeKey: 'sub-c-test-key' };
       await callRpc(noBaseUrlConfig, 'Method', {});
       const [url] = fetchSpy.mock.calls[0];
-      expect(url).toBe('https://ps.pndsn.com/v1/blocks/sub-key/sub-c-test-key/rpc');
+      expect(url).toBe('https://pubsub.pubnub.com/v1/blocks/sub-key/sub-c-test-key/rpc');
     });
 
     it('sends correct JSON-RPC 2.0 envelope', async () => {

@@ -25,7 +25,6 @@ import {
 import {
   answersFinal,
   type OpenedSession,
-  type SessionBeacon,
   type SessionHttp,
   type SessionSnapshot,
 } from './session-http.js';
@@ -42,8 +41,10 @@ const logger = createLogger('Session');
 
 /** In flight plus queued, per session. */
 export const MAX_PENDING_EXCHANGES = 8;
-/** How long `close()` waits for the counterpart's `session_closed` before ending locally. */
+/** How long a managed (Connector) session's `close()` waits for its `closed` beacon. */
 export const SESSION_CLOSE_TIMEOUT_MS = 5_000;
+/** How long `close()` waits for the instance's `session_end` before settling locally. */
+export const SESSION_CLOSE_SETTLE_MS = 10_000;
 export const SESSION_READY_TIMEOUT_MS = 30_000;
 /** The backend cancels a session still unready after 5 minutes, so a wait must end well before. */
 export const MAX_SESSION_READY_TIMEOUT_MS = 120_000;
@@ -53,7 +54,11 @@ const HISTORY_PAGE = 100;
 const HISTORY_MAX_PAGES = 10;
 const HISTORY_TIMEOUT_MS = 10_000;
 
-/** A string is sent as one text part. */
+/**
+ * A string is sent as one text part.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
 export type SessionInput = string | SendMessageRequestPart[];
 
 export type { ExchangeProgress, SessionState };
@@ -284,7 +289,7 @@ export class ClientSession implements Session {
   private readonly token: ConsumerTokenRotation;
   private publishQueue: Promise<unknown> = Promise.resolve();
   private closing?: Promise<void>;
-  private openPublished = false;
+  private channelOpen = false;
   /** Set by close() alone; `closing` is also set when the counterpart ends the session. */
   private closeRequested = false;
   private released = false;
@@ -322,6 +327,7 @@ export class ClientSession implements Session {
         sessionId: opened.sessionId,
         counterpartUuid: opened.providerTransportUuid,
         backendUuid: opened.backendTransportUuid,
+        newWire: opened.managed !== true,
       },
       recover: () => this.recover(),
       events: {
@@ -373,11 +379,7 @@ export class ClientSession implements Session {
     };
   }
 
-  /**
-   * Subscribes, publishes `session_open` (carrying `firstParts` inline when given)
-   * and resolves once the provider reports the session ready. A managed session publishes
-   * nothing: its `opened` beacon carries `firstParts` over HTTPS.
-   */
+  /** One History read catches a `session_ready` that beat the subscription. */
   static async open(
     opened: OpenedSession,
     transport: SessionTransport,
@@ -397,10 +399,19 @@ export class ClientSession implements Session {
       const ready = session.untilReady();
       // Awaited below; a terminal state can reject it while subscribe is still pending.
       ready.catch(() => undefined);
-      // `ready` cannot resolve before session_open is published, only reject on a terminal state.
       await Promise.race([session.subscribeChannel(), ready, deadline]);
+      if (!session.managed) {
+        // The backend offered the session at open, so from here a close must reach the instance.
+        session.channelOpen = true;
+        await Promise.race([session.catchUpOnReady(), ready, deadline]);
+        await Promise.race([ready, deadline]);
+      }
       const exchange =
-        options.firstParts === undefined ? undefined : session.track(options.firstParts);
+        options.firstParts === undefined
+          ? undefined
+          : session.managed
+            ? session.track(options.firstParts)
+            : session.sendTracked(options.firstParts);
       if (session.managed) {
         session.oneShotExchangeId = exchange?.exchangeId;
         const sent = session.sendOpenedBeacon(exchange, options.ready.at);
@@ -408,17 +419,6 @@ export class ClientSession implements Session {
         const result = await Promise.race([sent, ready, deadline]);
         // The input was turned down, so the session never becomes ready; its exchange has failed.
         if (result === 'rejected') return { session, exchange: exchange?.handle };
-      } else {
-        const published = session.publish({
-          type: 'session_open',
-          ...(exchange
-            ? { exchange: { exchangeId: exchange.exchangeId, requestParts: exchange.requestParts } }
-            : {}),
-        });
-        // Set at enqueue: a close() from here on queues session_close behind session_open.
-        session.openPublished = true;
-        await Promise.race([published, ready, deadline]);
-        session.beacon('opened');
       }
       await Promise.race([ready, deadline]);
       // session_ready can land while a close (from destroy(), say) is publishing session_close.
@@ -452,15 +452,26 @@ export class ClientSession implements Session {
 
   send(input: SessionInput): Exchange {
     this.admitExchange();
-    const tracked = this.track(toRequestParts(input));
-    if (this.managed) return this.sendManaged(tracked);
-    const { handle, exchangeId, requestParts } = tracked;
+    const requestParts = toRequestParts(input);
+    if (this.managed) return this.sendManaged(this.track(requestParts));
+    return this.sendTracked(requestParts).handle;
+  }
+
+  private sendTracked(requestParts: SendMessageRequestPart[]): TrackedExchange {
+    const tracked = this.track(requestParts);
+    const { exchangeId } = tracked;
     this.publish({ type: 'exchange', exchangeId, requestParts }).catch((err: unknown) => {
       logger('warn', 'exchange publish failed', { exchangeId, error: String(err) });
       this.receiver.forgetExchange(exchangeId);
       this.settle({ exchangeId, state: 'failed', error: 'publish_failed', artifacts: [] });
     });
-    return handle;
+    return tracked;
+  }
+
+  private async catchUpOnReady(): Promise<void> {
+    await this.recover().catch((err: unknown) => {
+      logger('warn', 'session history read at open failed', { error: String(err) });
+    });
   }
 
   private admitExchange(): void {
@@ -515,15 +526,19 @@ export class ClientSession implements Session {
         historyError = err;
       });
       this.receiver.historyReplayed();
-      snapshot = await this.transport.http
-        .getSession(this.opened.sessionId)
-        .catch((err: unknown) => {
-          snapshotError = err;
-          return undefined;
-        });
+      // Only a managed session has a backend record to read; History is the rest's record.
+      if (this.managed) {
+        snapshot = await this.transport.http
+          .getSession(this.opened.sessionId)
+          .catch((err: unknown) => {
+            snapshotError = err;
+            return undefined;
+          });
+      }
     } finally {
       if (!this.released) this.receiver.finishRecovery(snapshot);
     }
+    if (!this.managed && historyError !== undefined) throw historyError;
     if (historyError !== undefined && snapshotError !== undefined) {
       throw Object.assign(
         new Error(
@@ -546,10 +561,17 @@ export class ClientSession implements Session {
 
   /** A message held behind a gap must not move the replay point past the message it waits for. */
   private receive(publisher: string, message: unknown, timetoken: unknown, replayed = false): void {
+    // A reopened session continues after the seqs an earlier holder of this creator id published.
+    if (publisher === this.opened.consumerTransportUuid) this.continueSeqAfter(message);
     // A dropped message (the consumer's own echo, a stranger, a duplicate) is no evidence that
     // everything before it arrived, so only an accepted one moves the replay point.
     const accepted = this.receiver.receive(publisher, message, replayed);
     if (accepted && !this.receiver.hasGap) this.noteTimetoken(timetoken);
+  }
+
+  private continueSeqAfter(message: unknown): void {
+    const seq = (message as { seq?: unknown } | null)?.seq;
+    if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq > this.seq) this.seq = seq;
   }
 
   /** Gives up after {@link HISTORY_TIMEOUT_MS}, replaying nothing, so the snapshot settles alone. */
@@ -627,16 +649,17 @@ export class ClientSession implements Session {
 
   private async runClose(): Promise<void> {
     if (this.managed) return this.runManagedClose();
-    if (!this.receiver.isTerminal && !this.openPublished) {
-      // The provider never heard of this session; only the backend needs telling.
+    if (!this.receiver.isTerminal && !this.channelOpen) {
+      // The instance already holds its offer, so it needs the close even before this client listens.
+      this.transport.pubnub.setToken(this.opened.pamToken);
+      await succeedsWithin(this.publish({ type: 'session_close' }), SESSION_CLOSE_SETTLE_MS, 'session publish');
       this.receiver.terminate('canceled');
-      this.beacon('closed');
     } else if (!this.receiver.isTerminal) {
       if (this.state !== 'open') this.receiver.beginClosing();
       // Bounded: it queues behind any publish still in flight, which may never finish.
       const published = await succeedsWithin(
         this.publish({ type: 'session_close' }),
-        SESSION_CLOSE_TIMEOUT_MS,
+        SESSION_CLOSE_SETTLE_MS,
         'session publish',
       );
       // Re-read: session_ready may have arrived while session_close was in flight.
@@ -644,10 +667,9 @@ export class ClientSession implements Session {
         this.receiver.terminate('canceled');
       } else {
         this.receiver.beginClosing();
-        if (published) await this.untilTerminal(SESSION_CLOSE_TIMEOUT_MS);
+        if (published) await this.untilTerminal(SESSION_CLOSE_SETTLE_MS);
         this.receiver.terminate('closed');
       }
-      this.beacon('closed');
     }
     this.release();
   }
@@ -794,12 +816,6 @@ export class ClientSession implements Session {
     });
     this.publishQueue = sent.catch(() => undefined);
     return sent.then(() => undefined);
-  }
-
-  private beacon(beacon: SessionBeacon): void {
-    this.transport.http.sendBeacon(this.sessionId, beacon).catch((err: unknown) => {
-      logger('debug', 'session beacon failed', { beacon, error: String(err) });
-    });
   }
 
   private untilReady(): Promise<void> {

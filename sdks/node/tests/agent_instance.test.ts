@@ -1,6 +1,8 @@
 import { describe, expect, it, vi, beforeAll, afterAll } from 'vitest';
 import { startAgentInstance } from '../src/runtime/agent-instance.js';
 import { makeTestCard } from './helpers/test-card.js';
+import { mintedInstanceId } from './helpers/minted-instance-id.js';
+import { SESSION_WIRE_PROTOCOL_VERSION } from '../src/runtime/protocol-version.js';
 
 // Mock global fetch so connectAgent resolves quickly in tests.
 // The connect response must include controlChannel so the agent instance
@@ -8,7 +10,7 @@ import { makeTestCard } from './helpers/test-card.js';
 const TEST_AGENT_ID = 'cccccccc-3333-3333-3333-333333333333';
 const originalFetch = globalThis.fetch;
 beforeAll(() => {
-  globalThis.fetch = vi.fn().mockResolvedValue({
+  globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init?: { body?: unknown }) => ({
     ok: true,
     status: 200,
     json: async () => ({
@@ -17,8 +19,9 @@ beforeAll(() => {
       expiresIn: 3600,
       agentId: TEST_AGENT_ID,
       controlChannel: `agent.${TEST_AGENT_ID}.control`,
+      instanceId: mintedInstanceId(init),
     }),
-  }) as unknown as typeof fetch;
+  })) as unknown as typeof fetch;
 });
 afterAll(() => {
   globalThis.fetch = originalFetch;
@@ -529,28 +532,40 @@ describe('agent instance harness', () => {
     expect(artifactPublish).toBeDefined();
   });
 
-  it('returns instanceId from startAgentInstance', async () => {
+  const lastConnectBody = (): Record<string, unknown> => {
+    const calls = vi.mocked(globalThis.fetch).mock.calls;
+    return JSON.parse(String(calls[calls.length - 1][1]?.body));
+  };
+
+  it('connects without an instanceId and adopts the one the backend minted, ignoring INSTANCE_ID', async () => {
+    vi.stubEnv('INSTANCE_ID', 'AG-acme_echo-leaked-from-env');
     const { pubnub } = createFakePubNub();
-    const { instanceId, agentName } = await startAgentInstance({ pubnub, agentName: 'acme_echo', card: makeTestCard() });
-    expect(instanceId).toMatch(/^AG-acme_echo-[a-f0-9-]+$/);
-    expect(agentName).toBe('acme_echo');
+    const handle = await startAgentInstance({ pubnub, agentName: 'acme_echo', card: makeTestCard(), baseUrl: 'http://test' });
+    vi.unstubAllEnvs();
+
+    const body = lastConnectBody();
+    expect(body).not.toHaveProperty('instanceId');
+    expect(body.protocolVersions).toContain(SESSION_WIRE_PROTOCOL_VERSION);
+    expect(handle.instanceId).toBe(mintedInstanceId({ body: JSON.stringify(body) }));
+    expect(pubnub.setFilterExpression).toHaveBeenCalledWith(
+      `meta.instance == '${handle.instanceId}' || meta.broadcast == "true"`,
+    );
+    handle.stop();
   });
 
-  it('ignores INSTANCE_ID env var and auto-generates instanceId', async () => {
-    const saved = process.env.INSTANCE_ID;
-    try {
-      process.env.INSTANCE_ID = 'AG-leaked-test-id';
-      const { pubnub } = createFakePubNub();
-      const { instanceId } = await startAgentInstance({ pubnub, agentName: 'acme_echo', card: makeTestCard() });
-      expect(instanceId).not.toBe('AG-leaked-test-id');
-      expect(instanceId).toMatch(/^AG-acme_echo-[a-f0-9-]+$/);
-    } finally {
-      if (saved === undefined) {
-        delete process.env.INSTANCE_ID;
-      } else {
-        process.env.INSTANCE_ID = saved;
-      }
-    }
+  it('honours a deprecated opts.instanceId with a warning, connecting as a pre-session-wire SDK', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { pubnub } = createFakePubNub();
+    const own = 'AG-acme_echo-own';
+    const handle = await startAgentInstance({ pubnub, agentName: 'acme_echo', card: makeTestCard(), baseUrl: 'http://test', instanceId: own });
+
+    const body = lastConnectBody();
+    expect(body.instanceId).toBe(own);
+    expect(body.protocolVersions).not.toContain(SESSION_WIRE_PROTOCOL_VERSION);
+    expect(handle.instanceId).toBe(own);
+    expect(JSON.stringify(warn.mock.calls)).toContain('instance_id_option_deprecated');
+    warn.mockRestore();
+    handle.stop();
   });
 
   it('processes multiple tasks concurrently when concurrency > 1', async () => {

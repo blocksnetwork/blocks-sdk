@@ -7,12 +7,13 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { startAgentInstance } from '../src/runtime/agent-instance.js';
 import { makeTestCard } from './helpers/test-card.js';
+import { mintedInstanceId } from './helpers/minted-instance-id.js';
 
 const TEST_AGENT_ID = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
 
 const originalFetch = globalThis.fetch;
 beforeAll(() => {
-  globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+  globalThis.fetch = vi.fn().mockImplementation(async (url: string, init?: { body?: unknown }) => {
     if (url.includes('config.json') || url.includes('/cdm')) {
       return {
         ok: true, status: 200,
@@ -41,6 +42,7 @@ beforeAll(() => {
         expiresIn: 3600,
         agentId: TEST_AGENT_ID,
         controlChannel: `agent.${TEST_AGENT_ID}.control`,
+        instanceId: mintedInstanceId(init),
       }),
     };
   }) as unknown as typeof fetch;

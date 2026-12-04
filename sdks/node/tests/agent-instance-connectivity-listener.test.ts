@@ -2,12 +2,13 @@ import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } 
 import { createPubNubClient } from '../src/runtime/pubnub-client.js';
 import { startAgentInstance } from '../src/runtime/agent-instance.js';
 import { makeTestCard } from './helpers/test-card.js';
+import { mintedInstanceId } from './helpers/minted-instance-id.js';
 
 const TEST_AGENT_ID = 'cccccccc-3333-3333-3333-333333333333';
 
 const originalFetch = globalThis.fetch;
 beforeAll(() => {
-  globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+  globalThis.fetch = vi.fn().mockImplementation(async (url: string, init?: { body?: unknown }) => {
     if (url.includes('config.json') || url.includes('/cdm')) {
       return {
         ok: true, status: 200,
@@ -32,6 +33,7 @@ beforeAll(() => {
         accessToken: 'mock-jwt', refreshToken: 'mock-refresh', expiresIn: 3600,
         agentId: TEST_AGENT_ID,
         controlChannel: `agent.${TEST_AGENT_ID}.control`,
+        instanceId: mintedInstanceId(init),
       }),
     };
   }) as unknown as typeof fetch;

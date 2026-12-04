@@ -20,6 +20,13 @@ CURRENT_PROTOCOL_VERSION: str = "2026-05-01"
 SUPPORTED_PROTOCOL_VERSIONS: List[str] = ["2026-05-01"]
 """All protocol versions this SDK can speak."""
 
+SESSION_WIRE_PROTOCOL_VERSION: str = "2026-12-01"
+"""Declared at connect by an instance that lets the backend mint its instance id.
+
+A connect declaration only, never a task or header version: a published SDK
+fails a targeted StartTask whose version it lacks.
+"""
+
 DEPRECATED_PROTOCOL_VERSIONS: List[str] = []
 """Protocol versions that are still supported but deprecated."""
 
@@ -49,6 +56,28 @@ SDK_VERSION: str = _resolve_sdk_version()
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def connect_protocol_versions(own_instance_id: bool) -> List[str]:
+    """The ``protocolVersions`` an instance declares at connect.
+
+    One that brings its own instance id connects as an SDK from before the
+    session wire did, so it leaves the session-wire version out.
+    """
+    if own_instance_id:
+        return list(SUPPORTED_PROTOCOL_VERSIONS)
+    return [*SUPPORTED_PROTOCOL_VERSIONS, SESSION_WIRE_PROTOCOL_VERSION]
+
+
+def presence_protocol_versions(renews_control_token: bool) -> List[str]:
+    """The ``protocolVersions`` an instance declares in Presence.
+
+    The session-wire version there means "this instance renews its own
+    control token", so a StartTask producer leaves the control token out; an
+    instance connect gave no renewable token leaves it out and still takes
+    StartTask's.
+    """
+    return connect_protocol_versions(not renews_control_token)
 
 
 def is_supported(version: str) -> bool:

@@ -7,6 +7,12 @@ and test_session_receive.py; these tests cover what the client and session add o
 
 from __future__ import annotations
 
+import pytest
+
+# BlocksClient refuses every open until the Python session runtime moves to the new wire
+# (test_blocks_client_refused.py); these tests hold the retired wire's behavior for that port.
+pytestmark = pytest.mark.skip(reason="Python sessions are on the retired wire until phase 3")
+
 import io
 import json
 import threading
@@ -23,6 +29,7 @@ from blocks_network import (
     AuthRefreshFailedError,
     BlocksClient,
     RateLimitedError,
+    SessionAgentBusyError,
     SessionBackpressureError,
     SessionError,
     SessionFailedError,
@@ -451,6 +458,7 @@ class TestOpenSession:
             (404, "SESSIONS_DISABLED", SessionsDisabledError),
             (422, "SESSION_PAID_AGENT_UNSUPPORTED", SessionPaidAgentError),
             (503, "SESSION_NO_ROUTE", SessionNoRouteError),
+            (503, "SESSION_AGENT_BUSY", SessionAgentBusyError),
         ],
     )
     def test_raises_a_refusal_as_its_typed_session_error(

@@ -149,7 +149,7 @@ class TestRegisterAgent:
     def test_sends_correct_connect_payload(self) -> None:
         """Verifies payload passed to agentAuth.init() has correct fields."""
         mock_auth = MagicMock()
-        mock_auth.init.return_value = {"pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
+        mock_auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
 
         connect_agent(
             "acme_echo",
@@ -168,7 +168,7 @@ class TestRegisterAgent:
     def test_does_not_send_card_description_tags(self) -> None:
         """Connect payload must NOT include card, description, tags, cardRef, cardSummary."""
         mock_auth = MagicMock()
-        mock_auth.init.return_value = {"pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
+        mock_auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
 
         connect_agent(
             "acme_echo",
@@ -197,7 +197,7 @@ class TestRegisterAgent:
         (no forced 'playground' default). The backend applies its own
         default ('public') under the billing_mode invariant."""
         mock_auth = MagicMock()
-        mock_auth.init.return_value = {"pamToken": "pam-123"}
+        mock_auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-123"}
 
         connect_agent(
             "acme_echo",
@@ -209,7 +209,7 @@ class TestRegisterAgent:
 
     def test_passes_listing_when_explicit(self) -> None:
         mock_auth = MagicMock()
-        mock_auth.init.return_value = {"pamToken": "pam-123"}
+        mock_auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-123"}
 
         connect_agent(
             "acme_echo",
@@ -225,7 +225,7 @@ class TestRegisterAgent:
 
     def test_includes_scaling_params(self) -> None:
         mock_auth = MagicMock()
-        mock_auth.init.return_value = {"pamToken": "pam-123"}
+        mock_auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-123"}
 
         scaling = AgentScaling(
             expected_instances=3,
@@ -252,7 +252,7 @@ class TestRegisterAgent:
     def test_connect_payload_includes_listing_and_scaling(self) -> None:
         """Connect payload includes listing and scaling fields."""
         mock_auth = MagicMock()
-        mock_auth.init.return_value = {"pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
+        mock_auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
 
         scaling = AgentScaling(
             expected_instances=3,
@@ -284,7 +284,7 @@ class TestRegisterAgent:
 
     def test_returns_pam_token(self) -> None:
         mock_auth = MagicMock()
-        mock_auth.init.return_value = {"pamToken": "pam-xyz"}
+        mock_auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-xyz"}
 
         result = connect_agent(
             "acme_echo",
@@ -295,6 +295,23 @@ class TestRegisterAgent:
         )
 
         assert result.pam_token == "pam-xyz"
+        assert result.pam_token_ttl_minutes is None
+
+    @pytest.mark.parametrize(
+        ("ttl", "expected"), [(1440, 1440), (0, None), (-5, None), (True, None), ("1440", None)]
+    )
+    def test_returns_the_control_tokens_ttl_only_when_positive(self, ttl, expected) -> None:
+        mock_auth = MagicMock()
+        mock_auth.init.return_value = {
+            "instanceId": "AG-minted-1", "pamToken": "pam-xyz", "pamTokenTtlMinutes": ttl,
+        }
+
+        result = connect_agent(
+            "acme_echo",
+            ConnectAgentOptions(base_url="http://localhost:8080", agent_auth=mock_auth),
+        )
+
+        assert (result.pam_token, result.pam_token_ttl_minutes) == ("pam-xyz", expected)
 
 
 # ---------------------------------------------------------------------------

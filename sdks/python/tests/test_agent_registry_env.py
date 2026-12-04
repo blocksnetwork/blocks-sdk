@@ -56,7 +56,7 @@ class TestSdkLanguage:
 class TestRegistrationPayloadEnvFields:
     def _mock_auth(self) -> MagicMock:
         auth = MagicMock()
-        auth.init.return_value = {"pamToken": "pam-test"}
+        auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-test"}
         return auth
 
     def test_payload_includes_device_os_and_sdk_language(self) -> None:

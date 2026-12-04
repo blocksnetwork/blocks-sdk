@@ -101,22 +101,85 @@ def _wait_for(predicate, timeout_sec=2.0, poll_sec=0.05):
 # ---------------------------------------------------------------------------
 
 
+MINTED_ID = "AG-acme_echo-00000000-0000-4000-8000-000000000000"
+
+
+def _connect_minting(instance_id: str = MINTED_ID):
+    return patch(
+        "blocks_network.agent_registry.connect_agent",
+        return_value=ConnectAgentResult(
+            control_channel="agent.test-id.control", instance_id=instance_id
+        ),
+    )
+
+
 class TestStartAgentInstanceReturnsStop:
     def test_start_agent_instance_returns_stop(self) -> None:
         pn = _make_mock_pubnub()
-        result = start_agent_instance(
-            AgentInstanceOptions(
-                card=minimal_card(),
-                pubnub=pn,
-                agent_name="acme_echo",
-
+        with _connect_minting():
+            result = start_agent_instance(
+                AgentInstanceOptions(card=minimal_card(), pubnub=pn, agent_name="acme_echo")
             )
-        )
         assert callable(result["stop"])
         assert result["agent_name"] == "acme_echo"
-        assert isinstance(result["instance_id"], str)
-        assert result["instance_id"].startswith("AG-acme_echo-")
+        assert result["instance_id"] == MINTED_ID
         result["stop"]()
+
+
+class TestMintedInstanceId:
+    def test_connects_without_an_id_and_adopts_the_minted_one(self, monkeypatch) -> None:
+        monkeypatch.setenv("INSTANCE_ID", "AG-acme_echo-leaked-from-env")
+        pn = _make_mock_pubnub()
+        with _connect_minting() as connect:
+            result = start_agent_instance(
+                AgentInstanceOptions(card=minimal_card(), pubnub=pn, agent_name="acme_echo")
+            )
+        assert connect.call_args.args[1].instance_id is None
+        assert result.instance_id == MINTED_ID
+        pn.set_filter_expression.assert_called_once_with(
+            f"meta.instance == '{MINTED_ID}' || meta.broadcast == \"true\""
+        )
+        result.stop()
+
+    def test_gives_each_instance_its_own_inter_agent_task_client_identity(self) -> None:
+        from blocks_network.task_client import TaskEventCallbacks
+
+        ids = ["AG-acme_echo-aaaaaaaa-0000-4000-8000-000000000000", "AG-acme_echo-bbbbbbbb-0000-4000-8000-000000000000"]
+        answers = iter(ConnectAgentResult(control_channel="agent.test-id.control", instance_id=i) for i in ids)
+        user_ids: list = []
+        with (
+            patch("blocks_network.agent_registry.connect_agent", side_effect=lambda *_a, **_k: next(answers)),
+            patch(
+                "blocks_network.agent_instance.create_pubnub_client",
+                side_effect=lambda **kw: user_ids.append(kw["user_id"]) or _make_mock_pubnub(),
+            ),
+        ):
+            handles = [
+                start_agent_instance(
+                    AgentInstanceOptions(card=minimal_card(), pubnub=_make_mock_pubnub(), agent_name="acme_echo")
+                )
+                for _ in ids
+            ]
+            for handle in handles:
+                handle.task_client.subscribe_to_task("task-1", "owner-1", TaskEventCallbacks())
+
+        assert user_ids == [f"{i}-taskclient" for i in ids]
+        for handle in handles:
+            handle.stop()
+
+    def test_honours_a_deprecated_instance_id_with_a_warning(self, capsys) -> None:
+        pn = _make_mock_pubnub()
+        own = "AG-acme_echo-own"
+        with _connect_minting(own) as connect:
+            result = start_agent_instance(
+                AgentInstanceOptions(
+                    card=minimal_card(), pubnub=pn, agent_name="acme_echo", instance_id=own
+                )
+            )
+        assert connect.call_args.args[1].instance_id == own
+        assert result.instance_id == own
+        assert "instance_id_option_deprecated" in capsys.readouterr().err
+        result.stop()
 
 
 class TestAgentNameRequired:
@@ -550,21 +613,6 @@ class TestSubscribeToControlChannel:
         result["stop"]()
 
 
-class TestFilterExpressionSet:
-    def test_filter_expression_set(self) -> None:
-        pn = _make_mock_pubnub()
-        result = start_agent_instance(
-            AgentInstanceOptions(
-                card=minimal_card(),
-                pubnub=pn,
-                agent_name="acme_echo",
-
-            )
-        )
-        pn.set_filter_expression.assert_called_once()
-        result["stop"]()
-
-
 class TestStopFunction:
     @patch(
         "blocks_network.agent_registry.connect_agent",
@@ -918,7 +966,7 @@ class TestRateLimitedConnectRetries:
         monkeypatch.setattr(agent_instance, "connect_retry_delay_s", record_delay)
         answers = [
             RateLimitedError("rate limited", 7.0),
-            ConnectAgentResult(control_channel="agent.test-id.control"),
+            ConnectAgentResult(control_channel="agent.test-id.control", instance_id=MINTED_ID),
         ]
 
         def connect(*_args, **_kwargs):
@@ -938,6 +986,148 @@ class TestRateLimitedConnectRetries:
         assert delays == [7.0]
         assert answers == []
         assert exits == []
+        assert result.instance_id == MINTED_ID
+        pn.set_filter_expression.assert_called_once_with(
+            f"meta.instance == '{MINTED_ID}' || meta.broadcast == \"true\""
+        )
+
+    def test_subscribes_nothing_when_stopped_while_a_retried_connect_is_in_flight(
+        self, monkeypatch
+    ) -> None:
+        from blocks_network import RateLimitedError, agent_instance
+
+        monkeypatch.setattr(agent_instance, "connect_retry_delay_s", lambda *_: 0.01)
+        retry_started = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        def connect(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RateLimitedError("rate limited", 1.0)
+            retry_started.set()
+            release.wait(3)
+            return ConnectAgentResult(control_channel="agent.test-id.control", instance_id=MINTED_ID)
+
+        monkeypatch.setattr("blocks_network.agent_registry.connect_agent", connect)
+        pn = _make_mock_pubnub()
+        result = start_agent_instance(
+            AgentInstanceOptions(card=minimal_card(), pubnub=pn, agent_name="acme_echo")
+        )
+        assert retry_started.wait(3)
+        result.stop()
+        release.set()
+        time.sleep(0.2)
+
+        pn.subscribe.assert_not_called()
+        assert result.instance_id == ""
+
+    def test_exposes_the_control_client_it_builds_once_a_delayed_connect_succeeds(
+        self, monkeypatch
+    ) -> None:
+        from blocks_network import RateLimitedError, agent_instance
+        from blocks_network.agent_registry import AgentEntry
+        from blocks_network.cdm_config import CdmApiConfig, CdmConfig, CdmKeyset
+
+        monkeypatch.setattr(agent_instance, "connect_retry_delay_s", lambda *_: 0.05)
+        monkeypatch.setattr(
+            agent_instance,
+            "fetch_cdm_config",
+            lambda url=None: CdmConfig(
+                playground=CdmKeyset(publish_key="pub-pg", subscribe_key="sub-pg"),
+                network=CdmKeyset(publish_key="pub-nw", subscribe_key="sub-nw"),
+                api=CdmApiConfig(base_url="http://backend.test"),
+            ),
+        )
+        monkeypatch.setattr(
+            agent_instance,
+            "get_agent",
+            lambda *_a, **_k: AgentEntry(agent_name="acme_echo", name="acme_echo", listing="public", billing_mode="free"),
+        )
+        created: list = []
+
+        def create(**kwargs):
+            pn = _make_mock_pubnub()
+            created.append((kwargs.get("user_id"), pn))
+            return pn
+
+        monkeypatch.setattr(agent_instance, "create_pubnub_client", create)
+        answers = [
+            RateLimitedError("rate limited", 1.0),
+            ConnectAgentResult(control_channel="agent.test-id.control", instance_id=MINTED_ID),
+        ]
+
+        def connect(*_args, **_kwargs):
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        monkeypatch.setattr("blocks_network.agent_registry.connect_agent", connect)
+        result = start_agent_instance(AgentInstanceOptions(card=minimal_card(), agent_name="acme_echo"))
+        assert result.pubnub is None
+
+        _wait_for(lambda: any(user_id == MINTED_ID for user_id, _ in created))
+        control = next(pn for user_id, pn in created if user_id == MINTED_ID)
+        assert result.pubnub is control
+        result.stop()
+
+    def test_does_not_exit_for_a_fatal_connect_reply_that_lands_after_stop(
+        self, monkeypatch
+    ) -> None:
+        from blocks_network import RateLimitedError, agent_instance
+        from blocks_network.agent_auth import AgentAuthFatalError
+
+        exits: list[int] = []
+        monkeypatch.setattr(agent_instance.os, "_exit", exits.append)
+        monkeypatch.setattr(agent_instance, "connect_retry_delay_s", lambda *_: 0.01)
+        retry_started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        calls: list[int] = []
+
+        def connect(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RateLimitedError("rate limited", 1.0)
+            retry_started.set()
+            release.wait(3)
+            finished.set()
+            raise AgentAuthFatalError("API key invalid or revoked")
+
+        monkeypatch.setattr("blocks_network.agent_registry.connect_agent", connect)
+        result = start_agent_instance(
+            AgentInstanceOptions(card=minimal_card(), pubnub=_make_mock_pubnub(), agent_name="acme_echo")
+        )
+        assert retry_started.wait(3)
+        result.stop()
+        release.set()
+        assert finished.wait(3)
+        time.sleep(0.2)
+
+        assert exits == []
+
+    def test_returns_after_the_wait_deadline_when_the_first_connect_hangs(
+        self, monkeypatch
+    ) -> None:
+        from blocks_network import agent_instance
+
+        monkeypatch.setattr(agent_instance, "_FIRST_CONNECT_WAIT_S", 0.2)
+        release = threading.Event()
+
+        def connect(*_args, **_kwargs):
+            release.wait()
+            raise RuntimeError("unreachable")
+
+        monkeypatch.setattr("blocks_network.agent_registry.connect_agent", connect)
+        try:
+            result = start_agent_instance(
+                AgentInstanceOptions(card=minimal_card(), pubnub=_make_mock_pubnub(), agent_name="acme_echo")
+            )
+            assert result.instance_id == ""
+            result.stop()
+        finally:
+            release.set()
 
 
 class TestFatalDuringTaskHandlingShutsDown:

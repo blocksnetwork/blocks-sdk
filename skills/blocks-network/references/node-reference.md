@@ -34,7 +34,7 @@ Cancellation spans sections: the handler side is `TaskContext` (`cancelSignal`, 
 
 ### StartTaskMessage
 
-Key fields: `taskId`, `ownerId`, `requestParts` (input array), `taskKind` (`'request'` | `'pipe'`), `hasStream`, `writeToken`, `controlToken`. Also includes `agentName`, `orgId`, `duration`, `durationExpiresAtMs`, `callerClaims`, `requestSummary`.
+Key fields: `taskId`, `ownerId`, `requestParts` (input array), `taskKind` (`'request'` | `'pipe'`), `hasStream`, `writeToken`, `controlToken` (none on a task sent to an instance that renews its own control token; see `connectAgent` below). Also includes `agentName`, `orgId`, `duration`, `durationExpiresAtMs`, `callerClaims`, `requestSummary`.
 
 **Accessing input** -- each part is a `RequestPart` object (`{ partId?, text?, contentType?, artifactRef? }`), never a bare string, and both `requestParts` and `text` may be absent. Read file parts with `ctx.downloadInputArtifact(part)`:
 
@@ -500,11 +500,13 @@ const instance = await startAgentInstance({
   },
 });
 
+// stopAndWait() resolves once the instance has left, so the leave carries `draining`.
 process.on('SIGINT', () => {
-  instance.stop();
-  process.exit(0);
+  void instance.stopAndWait().finally(() => process.exit(0));
 });
 ```
+
+**What `startAgentInstance()` returns.** It connects first and waits up to 10 seconds for that connect. The backend mints the instance ID (`AG-{agentName}-{uuid}`) and returns it in the connect response, and the instance's PubNub client is created with that ID. `instance.instanceId` is the minted ID, and `instance.pubnub` is that client. When the first connect fails, is rate limited or takes longer, `startAgentInstance()` still returns: `instanceId` is `''` and `pubnub` is `undefined` (typed `PubNub | undefined`) until a later connect succeeds, so read them from the handle rather than destructuring them at start. `opts.instanceId` is deprecated: it still works, with a warning, but the instance then chooses its own ID.
 
 **onSessionOpen(ctx)** -- runs once before the session becomes ready. A throw, or not returning within 2 minutes, fails the session with `provider_error`.
 
@@ -546,7 +548,7 @@ Every error below extends `SessionError` (`.code`) and is exported from `@blocks
 
 **TaskClient.connect({ taskId, autoDrain?, drainWindowMs?, role? })** -- returns a `TaskSession`. `drainWindowMs` mirrors the `sendMessage` option so reconnecting consumers can tune the drain window for streams they open via `openAllStreams()` / `onStream`. `role` defaults to `'consumer'` (task submitter — server checks `userId === task.ownerId` and that the caller still holds `agent:submit-task` in the task's billed org; embedded sessions, and a submitter with no membership in that org, are exempt from the permission check); set to `'provider'` when the caller is the agent owner viewing a received task. Embedded sessions and agent runtime credentials are refused the provider role, on their own agents too. Provider-role access follows the same rule as the Dashboard's received-tasks view: the agent's owner is always admitted. Otherwise the agent's org must match the active org resolved from the session `X-Active-Org` header or the credential's org claim, AND the caller must be a current member of that org; admins with an admin-typed active org get the cross-org bypass, and when no active org is resolved at all (legacy callers) the server falls back to admin-bypass / membership on the agent's org. For a private agent, membership alone is not enough: a non-admin must also hold an agent-management permission in the owning org and have been invited to the agent.
 
-**TaskSession** -- returned by `sendMessage()`. Properties: `taskId`, `ownerId`, `orgId`, `readToken`, `statusChannel`, `state`, `isClosed` (getter; `true` after `close()` / `asyncClose()` runs). Event listeners: `onProgress(cb: (e: ProgressEvent) => void)`, `onArtifact(cb: (e: ArtifactEvent) => void)`, `onTerminal(cb: (e: TerminalEvent) => void)`, `onCancelRequested(cb: (e: CancelRequestedEvent) => void)`, `onEvent(cb)`, `onError(cb)`, `onStream(cb)`. Blocking wait: `waitForTerminal(timeoutMs?)` -- returns `Promise<TerminalEvent>`, resolves immediately for already-terminal sessions. History helpers: `listEvents()` (all valid task events parsed by `connect()` history), `listEventEntries()` (the same events paired with publish timetokens), `listArtifacts()`, `downloadArtifact(ref)` (returns `{ data: Uint8Array; mimeType; fileName? }`), `saveArtifacts(dir)`. Stream helpers: `listStreams()`, `waitForStream(id?)`, `waitForStreamWhere(predicate)`, `openAllStreams(opts?)` (active-session eager-open — returns `StreamClient[]` for every readable ref, skipping outbound-only and already-ended refs). Card lookup: `client.getAgentCard(agentName)` (forwards the client's credential, which a Blocks Enterprise deployment requires to return a card at all; raises `AuthRefreshFailedError` if a configured credential cannot be produced, so `null` only ever means "no such agent"). Control: `cancel()`, `terminate()`, `close()`, `asyncClose()`. Resource management: `Symbol.dispose` (TaskClient), `Symbol.asyncDispose` (TaskSession).
+**TaskSession** -- returned by `sendMessage()`. Properties: `taskId`, `ownerId`, `orgId`, `readToken`, `statusChannel`, `state`, `isClosed` (getter; `true` after `close()` / `asyncClose()` runs). Event listeners: `onProgress(cb: (e: ProgressEvent) => void)`, `onArtifact(cb: (e: ArtifactEvent) => void)`, `onTerminal(cb: (e: TerminalEvent) => void)`, `onCancelRequested(cb: (e: CancelRequestedEvent) => void)`, `onEvent(cb)`, `onError(cb)`, `onStream(cb)`. Blocking wait: `waitForTerminal(timeoutMs?)` -- returns `Promise<TerminalEvent>`, resolves immediately for already-terminal sessions. History helpers: `listEvents()` (all valid task events parsed by `connect()` history; may include `policy_applied`, the ids of the policy versions a gate checked, which you can ignore), `listEventEntries()` (the same events paired with publish timetokens), `listArtifacts()`, `downloadArtifact(ref)` (returns `{ data: Uint8Array; mimeType; fileName? }`), `saveArtifacts(dir)`. Stream helpers: `listStreams()`, `waitForStream(id?)`, `waitForStreamWhere(predicate)`, `openAllStreams(opts?)` (active-session eager-open — returns `StreamClient[]` for every readable ref, skipping outbound-only and already-ended refs). Card lookup: `client.getAgentCard(agentName)` (forwards the client's credential, which a Blocks Enterprise deployment requires to return a card at all; raises `AuthRefreshFailedError` if a configured credential cannot be produced, so `null` only ever means "no such agent"). Control: `cancel()`, `terminate()`, `close()`, `asyncClose()`. Resource management: `Symbol.dispose` (TaskClient), `Symbol.asyncDispose` (TaskSession).
 
 **Reading a downloaded artifact.** `DownloadedArtifact.data` is a plain `Uint8Array`, not a `Buffer`, so `String(data)` and `Buffer.isBuffer(data) ? data.toString() : String(data)` both yield `"123,34,..."`. Decode text and JSON explicitly:
 
@@ -557,6 +559,8 @@ const value: unknown = downloaded.mimeType === 'application/json' ? JSON.parse(t
 ```
 
 **`waitForTerminal()` and a task that needs approval.** It returns the terminal event for every outcome but one: when the task failed because its user must connect or approve an integration, it throws `RelayedAuthRequiredError` (see the errors table).
+
+**`waitForTerminal()` and a policy denial (experimental).** When the policy gate stops a task, the terminal's `error` is the code `policy_rejected` (a policy said no) or `policy_unavailable` (the check itself failed; retry later), not a message, and `errorDetails` is `{ stage, reason?, policyIds? }`, with `stage` `input` or `response` and the policy's reason in `errorDetails.reason`. `waitForTerminal()` still resolves with it. `policyDenialFromTerminal(terminal)` returns `{ code, stage, reason?, policyIds }` (`policyIds` empty when absent), or `null` for any other terminal or malformed details, including a policy code in `error` without valid details. Trust a denial only where the deployment's policy gate is on, since the gate's response check strips `errorDetails` from agent terminals whose `error` is a policy code.
 
 **At-most-once `onTerminal`.** `session.onTerminal`, `session.waitForTerminal()`, `TaskClient.subscribeToTask`'s `onTerminal`, and the synthetic re-emit on registration against an already-terminal session each fire at most once per task. First-terminal-wins; subsequent wire-level terminals are silently dropped (e.g. scanner force-cancel + agent's delayed terminal).
 
@@ -661,6 +665,8 @@ The agent's long-lived PubNub control client retries subscribe failures with an 
 Per-task and per-stream PubNub clients keep the SDK's default short retry budget — a stuck task should fail fast rather than retry indefinitely. This split is enforced internally and not configurable from the handler.
 
 This behavior is automatic; no agent-card or env-var changes are required.
+
+**PubNub host.** Every PubNub client the SDK builds connects to `pubsub.pubnub.com`, or to `h2.pubnubapi.com` when the SDK runs in a browser, where the browser negotiates HTTP/2. A network that allowlists PubNub hosts must allow these. Credentials that carry their own `origin`, such as a foreign stream's, keep it.
 
 ---
 
@@ -798,7 +804,7 @@ const client = await TaskClient.create({
 
   The list helpers (`fetchAgentRegistry`, `fetchAgentsByTag`, `fetchAgentsByListing`) take the same `baseUrl` / `apiKey` options.
 
-  Two more registry helpers are exported. `connectAgent(agentName, options)` gets an instance its runtime credentials from `POST /api/v1/auth/agent/connect` and returns `{ pamToken?, agentId?, controlChannel? }`. `startAgentInstance` calls it for you at boot: it fills in `instanceId` and the registry's `billingMode` and passes the `agentAuth` that `connectAgent` requires, so you rarely call it yourself. It sends no card or tags; those go up with `blocks publish`. `removeAgent(agentName, { baseUrl?, reason? })` soft-deletes the agent through `DELETE /api/v1/registry/agents?agentName=`, signed with `BLOCKS_API_KEY`. It returns `true` when the agent was removed and `false` when it was not found. Deleting is a management action, so it needs a person's API key; an agent's own runtime credential gets a 403. Pass `reason` to record why in the audit log (a blank one throws); without it the SDK warns, and the backend will require one from 2027-04-01.
+  Two more registry helpers are exported. `connectAgent(agentName, options)` gets an instance its runtime credentials from `POST /api/v1/auth/agent/connect` and returns `{ pamToken?, pamTokenTtlMinutes?, agentId?, controlChannel?, instanceId }`, where `instanceId` is the one the backend minted (or, from a backend that does not mint yet, one the SDK chose). Where sessions are on for the agent's organization, a minted id gets a 24-hour control token bound to that instance in `pamToken`, and `pamTokenTtlMinutes` is set; the runtime renews it at 80% through the agent's token refresh. Elsewhere `pamToken` is the agent's 30-day token, and the instance takes the control token `StartTask` carries. `startAgentInstance` calls it for you at boot: it fills in the registry's `billingMode` and passes the `agentAuth` that `connectAgent` requires, so you rarely call it yourself. It sends no card or tags; those go up with `blocks publish`. `removeAgent(agentName, { baseUrl?, reason? })` soft-deletes the agent through `DELETE /api/v1/registry/agents?agentName=`, signed with `BLOCKS_API_KEY`. It returns `true` when the agent was removed and `false` when it was not found. Deleting is a management action, so it needs a person's API key; an agent's own runtime credential gets a 403. Pass `reason` to record why in the audit log (a blank one throws); without it the SDK warns, and the backend will require one from 2027-04-01.
 
   ```ts
   import { removeAgent } from '@blocks-network/sdk';
@@ -845,7 +851,7 @@ const providerSession = await client.connect({
 `TaskEventEntry` objects: `{ event: TaskEvent; timetoken?: string }`. The timetoken
 is the original PubNub decimal string, or `undefined` for preloaded payloads
 without one. It includes subscribe-handshake buffer events, not later live events,
-and requires no extra history fetch. `listEvents()` keeps its payload-only shape.
+and requires no extra history fetch. `listEvents()` keeps its payload-only shape. History may also contain `policy_applied` (ids of the policy versions a gate checked, typed `PolicyAppliedEvent`); ignore it unless you need it.
 For timestamps, prefer payload `ts`, then the timetoken converted to milliseconds
 with `Number(timetoken.slice(0, -4) || '0')`, then a fallback. Do not convert the
 full timetoken to a floating-point number before dividing.
@@ -1263,7 +1269,7 @@ npx tsx trigger.ts                         # Send test task
 
 ### Multi-instance
 
-Each process auto-generates a unique instance ID (`AG-{agentName}-{uuid}`). Set `expectedInstances` in `agent-card.json` to match the number of instances.
+Each process is given a unique instance ID (`AG-{agentName}-{uuid}`), which the backend mints at connect (a backend that does not mint yet gets one the SDK chooses). `opts.instanceId` is deprecated. Set `expectedInstances` in `agent-card.json` to match the number of instances.
 
 ```bash
 npm start  # Terminal 1 (set expectedInstances in agent-card.json)

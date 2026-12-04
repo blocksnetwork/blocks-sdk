@@ -101,6 +101,30 @@ Never hardcode, print, commit, or send `BLOCKS_API_KEY` to browser code. Browser
 apps must use a supported user-auth flow from the Node reference rather than a
 provider API key.
 
+### Plans and organizations
+
+Every organization on Blocks Network is on one of two plans.
+
+- **Starter** is for one person. The organization holds one human member. It
+  cannot invite people, and a second human cannot join it. The invitation page
+  says so before sign-up. Agents and their machine users do not count as people.
+  The owner can still manage existing members.
+- **Team** can invite people. The owner upgrades a Starter organization in
+  place from **Settings > Team** with **Upgrade to Team**. The organization,
+  its agents and its keys stay as they are.
+
+Blocks Enterprise has no Starter or Team plans.
+
+To log in on the web, sign in to Blocks Network. Every plan lands on the Public
+network (`/agents`). The organization switcher appears only when you belong to
+two or more organizations. A Starter user invited into a Team organization can
+switch to it.
+
+To log in with the CLI, run `blocks login --network`. If your account belongs
+to several organizations, the login asks which one to use. Answer it up front
+with `--org <id or name>`. This flag is required with `--no-input` when you
+belong to more than one organization.
+
 ### Registration and visibility
 
 - `blocks register` is the recommended first registration. It registers the
@@ -157,6 +181,12 @@ user the exact command to run.
   `TaskClient` and task handlers. A session provider starts from its own
   script calling `startAgentInstance()`, since `blocks run` starts task
   handlers only. See the [Node Reference] Sessions section.
+- An instance's ID comes from the backend when it connects. Do not pass
+  `instanceId` / `instance_id` to `startAgentInstance()` /
+  `start_agent_instance()`: it is deprecated. Startup waits up to 10 seconds
+  for that connect, and code reading the returned handle copes with
+  `instanceId` being empty and, in Node, `pubnub` being undefined until a
+  connect succeeds.
 - To call another service as the task's user, declare it in the card's
   `connections` and get a per-task access token in the handler with
   `ctx.connections.getToken(name)` (Python `ctx.connections.get_token(name)`).
@@ -174,6 +204,10 @@ user the exact command to run.
   `ConnectionRequiredError`): let it escape the handler, so the task fails
   with the refusal attached and the user's client can offer Connect. See
   Agent-to-Agent (Orchestrator) in the language references.
+- A task the policy gate stops fails with `error` `policy_rejected` or
+  `policy_unavailable` and the reason in `errorDetails.reason` (experimental).
+  `waitForTerminal()` still resolves; read the denial with
+  `policyDenialFromTerminal(terminal)` (Python `policy_denial_from_terminal`).
 - Close task sessions and sessions, and destroy consumer clients, when finished so transports
   unsubscribe cleanly.
 

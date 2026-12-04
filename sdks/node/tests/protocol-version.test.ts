@@ -8,6 +8,8 @@ import {
   DEPRECATED_PROTOCOL_VERSIONS,
   PROTOCOL_VERSION_HEADER,
   SDK_VERSION,
+  SESSION_WIRE_PROTOCOL_VERSION,
+  connectProtocolVersions,
   isProtocolVersionSupported,
 } from '../src/runtime/protocol-version.js';
 
@@ -20,6 +22,12 @@ describe('protocol-version module', () => {
   it('SUPPORTED_PROTOCOL_VERSIONS includes CURRENT_PROTOCOL_VERSION', () => {
     expect(SUPPORTED_PROTOCOL_VERSIONS).toContain(CURRENT_PROTOCOL_VERSION);
     expect(SUPPORTED_PROTOCOL_VERSIONS.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('declares the session wire as 2026-12-01, the literal the backend and the Python SDK use', () => {
+    expect(SESSION_WIRE_PROTOCOL_VERSION).toBe('2026-12-01');
+    expect(connectProtocolVersions(false)).toEqual(['2026-05-01', '2026-12-01']);
+    expect(connectProtocolVersions(true)).toEqual(['2026-05-01']);
   });
 
   it('DEPRECATED_PROTOCOL_VERSIONS is an array', () => {

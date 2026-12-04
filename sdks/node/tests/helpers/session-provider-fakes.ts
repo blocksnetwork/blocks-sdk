@@ -1,30 +1,22 @@
 import { vi } from 'vitest';
 import { CURRENT_PROTOCOL_VERSION } from '../../src/runtime/protocol-version.js';
 
-export const ROUTE_ID = 'route1';
-export const ROUTE_CHANNEL = `sess.${ROUTE_ID}.*`;
-export const PROVIDER_UUID = 'uuid-provider';
+export const INSTANCE_ID = 'AG-echo_agent-7f6c1f5e-6b1d-4c63-9f1e-3f8a2b1c0d9e';
 export const CONSUMER_UUID = 'uuid-consumer';
 export const BACKEND_UUID = 'uuid-backend';
 
-export const sessionChannel = (sessionId: string) => `sess.${ROUTE_ID}.${sessionId}`;
+export const sessionChannel = (sessionId: string) => `sess.${sessionId}`;
 
-export function routeGrant(routeId = ROUTE_ID) {
+/** The backend's `session_new` on the instance channel. */
+export function sessionNew(sessionId: string) {
   return {
-    routeId,
-    routeChannel: `sess.${routeId}.*`,
-    pamToken: `token-${routeId}`,
-    ttlMinutes: 720,
-    providerTransportUuid: PROVIDER_UUID,
-    backendTransportUuid: BACKEND_UUID,
-  };
-}
-
-export function manifest(sessionId: string, routeId = ROUTE_ID) {
-  return {
+    type: 'session_new',
     sessionId,
-    routeId,
-    consumerTransportUuid: CONSUMER_UUID,
+    channel: sessionChannel(sessionId),
+    pamToken: `token-${sessionId}`,
+    ttlMinutes: 43_200,
+    creatorId: CONSUMER_UUID,
+    backendId: BACKEND_UUID,
     agentName: 'echo_agent',
     orgId: 'org-1',
     ownerId: 'user-1',
@@ -50,14 +42,23 @@ export function fakeRouteClient(userId: string, { autoConnect = true } = {}) {
   };
   const connect = () => status('PNConnectedCategory');
   const published: Published[] = [];
+  /** What PubNub History holds, per channel; `fetchMessages` serves it. */
+  const history: Record<string, Array<{ uuid: string; message: unknown; timetoken: string }>> = {};
   const client = {
     userId,
     published,
+    history,
+    fetchMessages: vi.fn(async ({ channels }: { channels: string[] }) => ({
+      channels: { [channels[0]]: history[channels[0]] ?? [] },
+    })),
     addListener: vi.fn(
       (l: { message?: (event: unknown) => void; status?: (event: unknown) => void }) =>
         listeners.push(l),
     ),
-    removeListener: vi.fn(),
+    removeListener: vi.fn((l: unknown) => {
+      const at = listeners.indexOf(l as (typeof listeners)[number]);
+      if (at >= 0) listeners.splice(at, 1);
+    }),
     subscribe: vi.fn(() => {
       if (autoConnect) queueMicrotask(connect);
     }),
@@ -65,14 +66,15 @@ export function fakeRouteClient(userId: string, { autoConnect = true } = {}) {
     status,
     reconnect: vi.fn(),
     unsubscribe: vi.fn(),
+    unsubscribeAll: vi.fn(),
     setToken: vi.fn(),
     destroy: vi.fn(),
     publish: vi.fn(async (params: Published) => {
       published.push(params);
       return { timetoken: '1' };
     }),
-    deliver(channel: string, publisher: string, message: unknown) {
-      for (const l of listeners) l.message?.({ channel, publisher, message });
+    deliver(channel: string, publisher: string, message: unknown, userMetadata?: unknown) {
+      for (const l of listeners) l.message?.({ channel, publisher, message, userMetadata });
     },
     ofType(type: string) {
       return published.map((p) => p.message).filter((m) => m.type === type);

@@ -381,6 +381,27 @@ describe('Agent Registry (unit)', () => {
       expect(result.pamToken).toBe('pam-xyz');
     });
 
+    it.each([
+      [1440, 1440],
+      [0, undefined],
+      ['1440', undefined],
+    ])('passes on pamTokenTtlMinutes %j as %j', async (ttl, expected) => {
+      const auth = mockAgentAuth({
+        pamToken: 'pam-xyz',
+        accessToken: 'jwt',
+        refreshToken: 'rt',
+        pamTokenTtlMinutes: ttl,
+      } as never);
+
+      const result = await connectAgent('test_agent', {
+        instanceId: TEST_INSTANCE_ID,
+        baseUrl: TEST_BASE_URL,
+        agentAuth: auth as any,
+      });
+
+      expect(result.pamTokenTtlMinutes).toBe(expected);
+    });
+
     // The legacy `skills` field must fail fast at the SDK boundary with an
     // actionable error and no leaked internal references.
     it('throws when card uses legacy `skills` field instead of `tags`', async () => {

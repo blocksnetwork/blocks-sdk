@@ -9,7 +9,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { startAgentInstance } from '../src/runtime/agent-instance.js';
 import type { StartTaskMessage } from '../src/runtime/agent-instance.js';
 import { AgentAuthFatalError } from '../src/runtime/agent-auth.js';
-import { connectAgent } from '../src/runtime/agent-registry.js';
+import { connectAgent, getAgent } from '../src/runtime/agent-registry.js';
+import { createPubNubClient } from '../src/runtime/pubnub-client.js';
 import { RateLimitedError } from '../src/runtime/rate-limit.js';
 import { makeTestCard, makePipeTestCard } from './helpers/test-card.js';
 
@@ -51,11 +52,13 @@ function createMockPubNub(overrides: Record<string, unknown> = {}) {
 // The connect response must include controlChannel so the agent instance
 // knows which channel to subscribe on.
 const TEST_AGENT_ID_P3 = 'dddddddd-4444-4444-4444-444444444444';
+const MINTED_ID_P3 = 'AG-echo-00000000-0000-4000-8000-000000000000';
 vi.mock('../src/runtime/agent-registry.js', () => ({
   connectAgent: vi.fn(async () => ({
     pamToken: undefined,
     agentId: 'dddddddd-4444-4444-4444-444444444444',
     controlChannel: 'agent.dddddddd-4444-4444-4444-444444444444.control',
+    instanceId: 'AG-echo-00000000-0000-4000-8000-000000000000',
   })),
   fetchAgentRegistry: vi.fn(async () => ({})),
   getAgent: vi.fn(async () => null),
@@ -66,6 +69,15 @@ vi.mock('../src/runtime/agent-registry.js', () => ({
 
 // Track all created PubNub clients for inspection
 const allCreatedPubNubs: ReturnType<typeof createMockPubNub>[] = [];
+
+vi.mock('../src/runtime/cdm-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/runtime/cdm-config.js')>()),
+  fetchCdmConfig: vi.fn(async () => ({
+    playground: { publishKey: 'pub-pg', subscribeKey: 'sub-pg' },
+    network: { publishKey: 'pub-nw', subscribeKey: 'sub-nw' },
+    api: { baseUrl: 'http://backend.test' },
+  })),
+}));
 
 // Mock createPubNubClient to return our mock
 vi.mock('../src/runtime/pubnub-client.js', () => ({
@@ -343,6 +355,24 @@ describe('Phase 3 Agent Instance Runtime', () => {
     });
   });
 
+  it('gives each instance its own inter-agent TaskClient identity, from its minted id', async () => {
+    const ids = ['AG-echo-aaaaaaaa-0000-4000-8000-000000000000', 'AG-echo-bbbbbbbb-0000-4000-8000-000000000000'];
+    for (const instanceId of ids) {
+      vi.mocked(connectAgent).mockResolvedValueOnce({ controlChannel: 'agent.x.control', instanceId });
+    }
+    const handles = [];
+    for (let i = 0; i < ids.length; i++) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      handles.push(await startAgentInstance({ agentName: 'echo', card: makeTestCard(), pubnub: createMockPubNub() as any, handler: async () => {} }));
+    }
+
+    for (const handle of handles) handle.taskClient.subscribeToTask('task-1', 'org-1', {});
+
+    const userIds = vi.mocked(createPubNubClient).mock.calls.map(([cfg]) => cfg.userId);
+    expect(userIds).toEqual(ids.map((id) => `${id}-taskclient`));
+    for (const handle of handles) handle.stop();
+  });
+
   describe('rate-limited connect', () => {
     const startRateLimited = async () => {
       vi.mocked(connectAgent).mockRejectedValueOnce(
@@ -372,6 +402,7 @@ describe('Phase 3 Agent Instance Runtime', () => {
       const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {}) as never);
       const { handle, mockPn } = await startRateLimited();
       expect(connectAgent).toHaveBeenCalledTimes(1);
+      expect(handle.instanceId).toBe('');
 
       await vi.advanceTimersByTimeAsync(29_999);
       expect(connectAgent).toHaveBeenCalledTimes(1);
@@ -381,9 +412,93 @@ describe('Phase 3 Agent Instance Runtime', () => {
       expect(mockPn.subscribe).toHaveBeenCalledWith({
         channels: ['agent.dddddddd-4444-4444-4444-444444444444.control'],
       });
+      expect(handle.instanceId).toBe(MINTED_ID_P3);
+      expect(mockPn.setFilterExpression).toHaveBeenCalledWith(
+        `meta.instance == '${MINTED_ID_P3}' || meta.broadcast == "true"`,
+      );
       expect(exitSpy).not.toHaveBeenCalled();
 
       exitSpy.mockRestore();
+      handle.stop();
+    });
+
+    it('subscribes nothing when stopped while a retried connect is in flight', async () => {
+      let answer!: (result: Awaited<ReturnType<typeof connectAgent>>) => void;
+      vi.mocked(connectAgent)
+        .mockRejectedValueOnce(new RateLimitedError('Agent connect rate limited (HTTP 429)', 1_000))
+        .mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+      const mockPn = createMockPubNub();
+      const handle = await startAgentInstance({
+        agentName: 'echo',
+        card: makeTestCard(),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        pubnub: mockPn as any,
+        handler: async () => {},
+      });
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(connectAgent).toHaveBeenCalledTimes(2);
+
+      handle.stop();
+      answer({ controlChannel: 'agent.x.control', instanceId: MINTED_ID_P3 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(mockPn.subscribe).not.toHaveBeenCalled();
+      expect(handle.instanceId).toBe('');
+    });
+
+    it('exposes the control client it builds once a delayed connect succeeds', async () => {
+      vi.mocked(getAgent).mockResolvedValueOnce({ agentName: 'echo', billingMode: 'free', listing: 'public' } as never);
+      vi.mocked(connectAgent).mockRejectedValueOnce(
+        new RateLimitedError('Agent connect rate limited (HTTP 429)', 1_000),
+      );
+      const handle = await startAgentInstance({ agentName: 'echo', card: makeTestCard(), handler: async () => {} });
+      expect(handle.pubnub).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(1_200);
+
+      const created = vi.mocked(createPubNubClient).mock.calls.findIndex(([cfg]) => cfg.userId === MINTED_ID_P3);
+      expect(created).toBeGreaterThanOrEqual(0);
+      expect(handle.pubnub).toBe(allCreatedPubNubs[created]);
+      handle.stop();
+    });
+
+    it('does not exit the process for a fatal connect reply that lands after stop', async () => {
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {}) as never);
+      let refuse!: (err: Error) => void;
+      vi.mocked(connectAgent)
+        .mockRejectedValueOnce(new RateLimitedError('Agent connect rate limited (HTTP 429)', 1_000))
+        .mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }));
+      const handle = await startAgentInstance({
+        agentName: 'echo',
+        card: makeTestCard(),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        pubnub: createMockPubNub() as any,
+        handler: async () => {},
+      });
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(connectAgent).toHaveBeenCalledTimes(2);
+
+      handle.stop();
+      refuse(new AgentAuthFatalError('API key invalid or revoked'));
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(exitSpy).not.toHaveBeenCalled();
+      exitSpy.mockRestore();
+    });
+
+    it('returns after the wait deadline when the first connect hangs', async () => {
+      vi.mocked(connectAgent).mockImplementationOnce(() => new Promise(() => {}));
+      const started = startAgentInstance({
+        agentName: 'echo',
+        card: makeTestCard(),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        pubnub: createMockPubNub() as any,
+        handler: async () => {},
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      const handle = await started;
+      expect(handle.instanceId).toBe('');
       handle.stop();
     });
 
@@ -688,6 +803,47 @@ describe('Phase 3 Agent Instance Runtime', () => {
       expect(mockPn.unsubscribe).toHaveBeenCalledWith({
         channels: [`agent.${TEST_AGENT_ID_P3}.control`],
       });
+    });
+  });
+
+  describe('control token from StartTask', () => {
+    async function runTask(connectResult: Record<string, unknown>) {
+      vi.mocked(connectAgent).mockResolvedValueOnce({
+        agentId: TEST_AGENT_ID_P3,
+        controlChannel: `agent.${TEST_AGENT_ID_P3}.control`,
+        instanceId: MINTED_ID_P3,
+        ...connectResult,
+      });
+      const mockPn = createMockPubNub();
+      const handle = await startAgentInstance({
+        agentName: 'echo',
+        pubnub: mockPn as never,
+        handler: async () => ({}),
+      });
+      mockPn._simulateMessage(`agent.${TEST_AGENT_ID_P3}.control`, {
+        type: 'StartTask',
+        taskId: 'task-control-token',
+        ownerId: 'alice',
+        taskKind: 'request',
+        hasStream: false,
+        writeToken: 'write-tok',
+        controlToken: 'start-task-30-day',
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      handle.stop();
+      return mockPn.setToken.mock.calls.map((c) => c[0]);
+    }
+
+    it('an instance from before the session wire installs it once idle', async () => {
+      const tokens = await runTask({ pamToken: 'connect-30-day' });
+
+      expect(tokens).toEqual(['connect-30-day', 'start-task-30-day']);
+    });
+
+    it('a session-wire instance keeps its own renewable token', async () => {
+      const tokens = await runTask({ pamToken: 'instance-24h', pamTokenTtlMinutes: 1440 });
+
+      expect(tokens).toEqual(['instance-24h']);
     });
   });
 

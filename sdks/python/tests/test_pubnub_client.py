@@ -71,6 +71,7 @@ class TestCreatePubnubClientConfig:
         assert mock_config_instance.subscribe_key == "sub-c-test"
         assert mock_config_instance.publish_key == "pub-c-test"
         assert mock_config_instance.user_id == "my-user"
+        assert mock_config_instance.origin == "pubsub.pubnub.com"
         mock_pubnub_cls.assert_called_once_with(mock_config_instance)
 
     def test_does_not_accept_secret_key(self, monkeypatch) -> None:

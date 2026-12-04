@@ -1,7 +1,11 @@
 import type { HandlerResult, RequestPart } from '../agent-instance.js';
 import type { JsonValue } from '../pubnub-types.js';
 
-/** The session an `onSessionOpen` / `onExchange` / `onSessionClose` call belongs to. */
+/**
+ * The session an `onSessionOpen` / `onExchange` / `onSessionClose` call belongs to.
+ *
+ * @experimental Part of the sessions preview; see {@link SessionProviderOptions}.
+ */
 export interface SessionContext {
   readonly sessionId: string;
   readonly agentName: string;
@@ -13,13 +17,18 @@ export interface SessionContext {
   close(): Promise<void>;
 }
 
+/** @experimental Part of the sessions preview; see {@link SessionProviderOptions}. */
 export interface PublishArtifactOptions {
   mimeType?: string;
   fileName?: string;
   outputId?: string;
 }
 
-/** One exchange inside a session. */
+/**
+ * One exchange inside a session.
+ *
+ * @experimental Part of the sessions preview; see {@link SessionProviderOptions}.
+ */
 export interface ExchangeContext {
   readonly exchangeId: string;
   readonly requestParts: RequestPart[];
@@ -45,6 +54,6 @@ export interface SessionProviderOptions {
   ) => Promise<HandlerResult> | HandlerResult;
   /** Runs once when a session whose `onSessionOpen` returned ends. Errors are logged. */
   onSessionClose?: (ctx: SessionContext, reason: string) => Promise<void> | void;
-  /** Sessions this instance serves at once. Defaults to `concurrency`. */
+  /** Sessions this instance serves at once. Defaults to the card's `runtime.maxSessions`, then `concurrency`. */
   maxSessions?: number;
 }

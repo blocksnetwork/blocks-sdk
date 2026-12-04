@@ -13,6 +13,7 @@ import { AUTH_REQUIRED_CODE } from './auth-required-terminal.js';
 import type { AuthProvider } from './auth-provider.js';
 import { preflightAuthOrThrow } from './auth-provider.js';
 import { CURRENT_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER } from './protocol-version.js';
+import { PUBNUB_ORIGIN } from './pubnub-origin.js';
 import { captureAffinity, injectAffinity } from './write-affinity.js';
 
 // ============================================================================
@@ -93,7 +94,7 @@ export function rpcEndpoint(subscribeKey: string, baseUrl?: string): string {
     return `${baseUrl.replace(/\/+$/, '')}/api/v1/rpc`;
   }
   // Fallback to PubNub Functions RPC gateway when no backend baseUrl is configured
-  return `https://ps.pndsn.com/v1/blocks/sub-key/${subscribeKey}/rpc`;
+  return `https://${PUBNUB_ORIGIN}/v1/blocks/sub-key/${subscribeKey}/rpc`;
 }
 
 // ============================================================================

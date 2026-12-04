@@ -14,14 +14,33 @@ interface AcceptRule {
   backend: Accepted;
 }
 
+// The managed (Connector) wire's rules, which the shared fixtures also hold.
 const ACCEPTS: Record<SessionRole, AcceptRule> = {
   consumer: {
     counterpart: '*',
-    backend: new Set(['session_closed', 'session_failed']),
+    backend: new Set(['session_closed', 'session_failed', 'session_end']),
   },
   provider: {
     counterpart: new Set(['session_open', 'exchange', 'exchange_cancel', 'session_close']),
-    backend: new Set(['session_closed', 'session_failed', 'route_probe']),
+    backend: new Set(['session_closed', 'session_failed', 'session_end', 'route_probe']),
+  },
+};
+
+const NEW_WIRE_ACCEPTS: Record<SessionRole, AcceptRule> = {
+  consumer: {
+    counterpart: new Set([
+      'session_ready',
+      'exchange_progress',
+      'exchange_artifact',
+      'exchange_outcome',
+      'stream_started',
+      'session_end',
+    ]),
+    backend: new Set(['session_end']),
+  },
+  provider: {
+    counterpart: new Set(['exchange', 'exchange_cancel', 'session_close']),
+    backend: new Set(['session_end']),
   },
 };
 
@@ -39,7 +58,7 @@ export function acceptsFromCounterpart(
   publisher: string,
   type: string,
 ): boolean {
-  const rule = ACCEPTS[role];
+  const rule = (parties.newWire ? NEW_WIRE_ACCEPTS : ACCEPTS)[role];
   if (publisher === parties.counterpartUuid) return allows(rule.counterpart, type);
   if (publisher === parties.backendUuid) return allows(rule.backend, type);
   return false;
@@ -64,7 +83,9 @@ export function classifyInbound(
   if (message.type === 'route_probe') return { kind: role === 'provider' ? 'notice' : 'drop' };
   if (message.sessionId !== parties.sessionId) return { kind: 'drop' };
   if (publisher === parties.backendUuid) {
-    return message.seq === BACKEND_NOTICE_SEQ ? { kind: 'notice' } : { kind: 'drop' };
+    // The backend's `session_end` carries no `seq`.
+    const unsequenced = message.type === 'session_end' && message.seq === undefined;
+    return message.seq === BACKEND_NOTICE_SEQ || unsequenced ? { kind: 'notice' } : { kind: 'drop' };
   }
   return isCounterpartSeq(message.seq) ? { kind: 'sequenced', seq: message.seq } : { kind: 'drop' };
 }
