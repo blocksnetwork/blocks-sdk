@@ -1,5 +1,6 @@
 import PubNub from 'pubnub';
 import { createLogger, isDebugSubsystemEnabled } from './logger.js';
+import { PUBNUB_ORIGIN } from './pubnub-origin.js';
 
 export interface PubNubClientConfig {
   subscribeKey: string;
@@ -176,6 +177,7 @@ const KEEP_ALIVE_IDLE_TIMEOUT_MS = 30_000;
 /** Spread into every SDK `new PubNub(...)`; the Node transport leaves keep-alive off by default. */
 export function buildPubNubClientDefaults() {
   return {
+    origin: PUBNUB_ORIGIN,
     keepAlive: true,
     keepAliveSettings: { timeout: KEEP_ALIVE_IDLE_TIMEOUT_MS },
     ...buildPubNubLogConfig(),
@@ -195,10 +197,10 @@ const newPubNubClient = (config: PubNubClientOptions) => {
   return new PubNub({
     ...(config.publishKey !== undefined ? { publishKey: config.publishKey } : {}),
     subscribeKey: config.subscribeKey,
-    ...(config.origin !== undefined ? { origin: config.origin } : {}),
     userId: config.userId ?? 'blocks-agent',
     enableEventEngine: true,
     ...transportDefaults,
+    ...(config.origin !== undefined ? { origin: config.origin } : {}),
     ...(config.keepAlive === false ? { keepAlive: false } : {}),
     ...(config.presenceTimeout !== undefined ? { presenceTimeout: config.presenceTimeout } : {}),
     ...(config.announceSuccessfulHeartbeats === true
@@ -225,7 +227,7 @@ export const createPubNubClient = (config: PubNubClientConfig) => {
 export interface SubscribeOnlyPubNubClientConfig {
   subscribeKey: string;
   userId: string;
-  /** Omitted when `null`: PubNub's default origin. */
+  /** `null` or omitted: {@link PUBNUB_ORIGIN}. */
   origin?: string | null;
 }
 

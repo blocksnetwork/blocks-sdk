@@ -62,16 +62,18 @@ import {
   type CdmKeyset,
   type PnEnvironment,
 } from './cdm-config.js';
-import { AgentAuth, AgentAuthFatalError } from './agent-auth.js';
+import { AgentAuth, AgentAuthFatalError, controlTokenOf, type ControlToken } from './agent-auth.js';
+import { ControlTokenRenewal } from './control-token-renewal.js';
 import { RateLimitedError, connectRetryDelayMs } from './rate-limit.js';
 import {
   CURRENT_PROTOCOL_VERSION,
-  SUPPORTED_PROTOCOL_VERSIONS,
+  presenceProtocolVersions,
   isProtocolVersionSupported,
 } from './protocol-version.js';
 import { isProfilingEnabled, logDispatchTiming } from './profiling.js';
-import { ProviderSessionApi } from './sessions/provider-api.js';
-import { SessionProviderRuntime } from './sessions/provider-route.js';
+import { InstanceSessions } from './sessions/instance-sessions.js';
+import type { OpenSessions } from './sessions/open-sessions.js';
+import { sessionPresenceState } from './sessions/presence-state.js';
 import type { SessionProviderOptions } from './sessions/provider-types.js';
 
 const profileReceivedAt = new Map<string, number>();
@@ -128,7 +130,11 @@ export interface AgentInstanceOptions extends SessionProviderOptions {
   handler?: HandlerFn;
   onError?: (taskId: string, error: Error) => Promise<void>;
   logChannel?: string;
-  /** @internal Used by tests only — not a public API. Always auto-generated at runtime. */
+  /**
+   * @deprecated Omit it: the backend mints the instance id at connect. A
+   * caller-chosen id is still honoured, with a warning, and connects the way
+   * an SDK from before the session wire did.
+   */
   instanceId?: string;
   concurrency?: number;
   expectedInstances?: number;
@@ -333,7 +339,7 @@ const log = (
  * API_KEY_INVALID. Those calls run inside task handling,
  * where the surrounding catch merely logs — so without this the process would
  * keep running as a banned zombie. Centralizes the connect-path `process.exit`
- * so every fatal-auth surface converges on the same shutdown. (BLOCKS-553.)
+ * so every fatal-auth surface converges on the same shutdown.
  */
 function exitIfFatalAuthError(err: unknown, context: string): boolean {
   if (!(err instanceof AgentAuthFatalError)) return false;
@@ -521,9 +527,11 @@ async function performStreamSetup(
 export interface AgentInstanceHandle {
   stop: () => void;
   agentName: string;
+  /** The id this instance runs under, minted by the backend at connect; empty while no connect has succeeded. */
   instanceId: string;
   controlChannel: string | undefined;
-  pubnub: PubNub;
+  /** The control client: undefined while no connect has succeeded, unless `opts.pubnub` was injected. */
+  pubnub: PubNub | undefined;
   subscribeKey: string;
   taskClient: TaskClient;
   publishTerminal: (taskId: string, event: Record<string, JsonValue>) => Promise<void>;
@@ -531,9 +539,38 @@ export interface AgentInstanceHandle {
   cdmConfig: CdmConfig | null;
 }
 
+const REJOIN_RETRY_MIN_MS = 1_000;
+const REJOIN_RETRY_MAX_MS = 60_000;
+
+/** The longest startAgentInstance waits for the first connect before it returns. */
+const FIRST_CONNECT_WAIT_MS = 10_000;
+/** The longest stop() holds the control-channel leave for the `draining` state to land. */
+const DRAIN_STATE_WAIT_MS = 2_000;
+/**
+ * How long an owned control client outlives its unsubscribe on a drain, so the leave goes out
+ * before the client is destroyed: the PubNub SDK reports no completion for a leave.
+ */
+const LEAVE_SETTLE_MS = 1_000;
+
+/**
+ * What startAgentInstance returns: a handle that can also wait for its own shutdown.
+ * @experimental Part of the sessions preview; the shape may change before general availability.
+ */
+export interface StoppableAgentInstanceHandle extends AgentInstanceHandle {
+  /**
+   * Stops, and resolves once the instance has left its control channel; await it before exiting.
+   * @experimental Part of the sessions preview; the shape may change before general availability.
+   */
+  stopAndWait: () => Promise<void>;
+}
+
+/** An instance the backend names (no instanceId of its own) that serves sessions (onExchange). */
+const isSessionWireProvider = (opts: AgentInstanceOptions): boolean =>
+  opts.instanceId === undefined && opts.onExchange !== undefined;
+
 export const startAgentInstance = async (
   opts: AgentInstanceOptions,
-): Promise<AgentInstanceHandle> => {
+): Promise<StoppableAgentInstanceHandle> => {
   const agentName = opts.agentName;
   if (!agentName) throw new Error('agentName is required: provide opts.agentName');
   if (!/^[a-zA-Z0-9_]+$/.test(agentName)) {
@@ -541,7 +578,13 @@ export const startAgentInstance = async (
   }
 
   const cm = createChannelManager(agentName);
-  const instanceId = opts.instanceId ?? `AG-${agentName}-${crypto.randomUUID()}`;
+  if (opts.instanceId !== undefined) {
+    log('warn', 'opts.instanceId is deprecated: omit it and the backend mints the instance id at connect', {
+      event: 'instance_id_option_deprecated',
+    });
+  }
+  // Set from the connect response; nothing that names this instance runs before it.
+  let instanceId = opts.instanceId ?? '';
   const token = opts.token;
 
   // -- Fetch CDM config -------------------------------------------------------
@@ -831,16 +874,20 @@ export const startAgentInstance = async (
   };
 
   // === TIER 1: Single Active Control Client ===
-  let controlClient: PubNub;
+  // Its userId is the instanceId, so an SDK-owned client is created only once
+  // connect has returned that id; until then it is unset.
+  let controlClient: PubNub | undefined;
+  // Control messages arrive only on the control client, so every handler
+  // that calls this runs after the client exists.
+  const requireControlClient = (): PubNub => {
+    if (!controlClient) throw new Error('control client is not connected');
+    return controlClient;
+  };
   let ownsControlClient = false;
 
-  if (opts.pubnub) {
-    controlClient = opts.pubnub;
-    ownsControlClient = false;
-    if (token) controlClient.setToken(token);
-  } else {
-    const ks = envKeysets[activeEnv];
-    controlClient = createPubNubClient({
+  const createControlClient = (env: PnEnvironment): PubNub => {
+    const ks = envKeysets[env];
+    return createPubNubClient({
       publishKey: ks.publishKey,
       subscribeKey: ks.subscribeKey,
       userId: instanceId,
@@ -848,7 +895,10 @@ export const startAgentInstance = async (
       announceSuccessfulHeartbeats: _resolveLogLevel() >= _LOG_LEVEL_ORDER.debug,
       subscribeRetryUnbounded: true,
     });
-    ownsControlClient = true;
+  };
+
+  if (opts.pubnub) {
+    controlClient = opts.pubnub;
     if (token) controlClient.setToken(token);
   }
   // NOTE: trackClient('control', ...) is invoked after the main listener
@@ -900,7 +950,14 @@ export const startAgentInstance = async (
   // Instance-level state
   let activeTaskCount = 0;
   const streamRegistry = new StreamRegistry();
-  const credentialCache = new CredentialCache();
+  // A pipe task stays live after its handler returns, until its terminal removes its entry.
+  const credentialCache = new (class extends CredentialCache {
+    override remove(taskId: string): void {
+      const live = this.has(taskId);
+      super.remove(taskId);
+      if (live) afterTaskEnded();
+    }
+  })();
   // Per-agent idempotent handle cache for shared-affinity streams.
   // Keyed by streamId -> taskId -> StreamObject so a second
   // `createStream()` call from the SAME task for the SAME shared stream
@@ -921,11 +978,44 @@ export const startAgentInstance = async (
 
   void opts.logChannel;
 
+  // StartTask's control token is taken until connect gives a renewable one; Presence declares which.
   let latestControlToken: string | undefined;
+  let renewsControlToken = false;
   let controlChannel: string | undefined;
+  // Set from the connect response when the backend places sessions here; used verbatim.
+  let instanceChannel: string | undefined;
+  let sessionProvider: InstanceSessions | undefined;
+  /** Set by `instance_ended` until the rejoin connects: no sessions, and full in Presence. */
+  let rejoinWanted = false;
+  /** Presence says `offered` only once the subscription that carries the instance channel is up. */
+  let receivesSessions = false;
+  const sessionMaxSessions = opts.maxSessions ?? opts.card?.runtime?.maxSessions ?? concurrency;
+  const controlChannels = (): string[] =>
+    [controlChannel, sessionProvider ? instanceChannel : undefined].filter(
+      (channel): channel is string => channel !== undefined,
+    );
 
-  const updatePresenceState = async (): Promise<void> => {
-    if (typeof controlClient.setState !== 'function') return;
+  // A task-only instance writes as it always has. A session provider coalesces: the latest state
+  // wins, one write is in flight, and no caller waits for it; only the drain does.
+  // From the options, so writes made before the session provider starts are coalesced too.
+  const sessionCapable = isSessionWireProvider(opts);
+  let presenceDirty = false;
+  let presenceWriter: Promise<void> | null = null;
+  const updatePresenceState = (): Promise<void> => {
+    if (!sessionCapable) return writePresenceState();
+    presenceDirty = true;
+    presenceWriter ??= (async () => {
+      while (presenceDirty && !stopped) {
+        presenceDirty = false;
+        await writePresenceState();
+      }
+      presenceWriter = null;
+    })();
+    return Promise.resolve();
+  };
+  const presenceSettled = (): Promise<void> => presenceWriter ?? Promise.resolve();
+  const writePresenceState = async (): Promise<void> => {
+    if (typeof controlClient?.setState !== 'function') return;
     if (!controlChannel) return;
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -938,7 +1028,8 @@ export const startAgentInstance = async (
           concurrency,
           startedAt,
           preferredProtocolVersion: CURRENT_PROTOCOL_VERSION,
-          protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
+          protocolVersions: presenceProtocolVersions(renewsControlToken),
+          ...sessionPresence(),
         },
       });
     } catch {
@@ -1874,14 +1965,15 @@ export const startAgentInstance = async (
       return;
     }
 
-    const previousControlClient = controlClient;
+    const previousControlClient = requireControlClient();
     const previousControlClientOwned = ownsControlClient;
 
     // Remove listener and unsubscribe from current client
     try {
       previousControlClient.removeListener(listener);
       previousControlClient.removeListener(connectivityListener);
-      if (controlChannel) previousControlClient.unsubscribe({ channels: [controlChannel] });
+      const previousChannels = controlChannels();
+      if (previousChannels.length > 0) previousControlClient.unsubscribe({ channels: previousChannels });
     } catch {
       /* ignore */
     }
@@ -1889,14 +1981,7 @@ export const startAgentInstance = async (
 
     // Create new client with new environment's keys
     const ks = envKeysets[newEnv];
-    controlClient = createPubNubClient({
-      publishKey: ks.publishKey,
-      subscribeKey: ks.subscribeKey,
-      userId: instanceId,
-      presenceTimeout: 20,
-      announceSuccessfulHeartbeats: _resolveLogLevel() >= _LOG_LEVEL_ORDER.debug,
-      subscribeRetryUnbounded: true,
-    });
+    controlClient = createControlClient(newEnv);
     ownsControlClient = true;
 
     // Clear stale token from previous environment
@@ -1915,10 +2000,10 @@ export const startAgentInstance = async (
     // Add listener and subscribe; diag listener is registered after the
     // primary listener so listeners[0] still points at the message handler.
     connectivityListener = buildConnectivityListener();
-    controlClient.addListener(listener);
-    controlClient.addListener(connectivityListener);
-    trackClient('control', controlClient);
-    if (controlChannel) controlClient.subscribe({ channels: [controlChannel] });
+    attachControlListeners(controlClient);
+    if (controlChannel) controlClient.subscribe({ channels: controlChannels() });
+    // The message carries a 30-day token; the instance's own one for this keyset replaces it.
+    if (renewsControlToken) controlRenewal?.renewNow();
 
     if (previousControlClientOwned) {
       try {
@@ -1970,7 +2055,7 @@ export const startAgentInstance = async (
           return;
         }
         // Targeted unsupported: fail with unsupported_protocol_version
-        await publishTaskEvent(controlClient, msg.taskId, orgId, agentName, {
+        await publishTaskEvent(requireControlClient(), msg.taskId, orgId, agentName, {
           type: 'terminal',
           taskId: msg.taskId,
           state: 'failed',
@@ -2003,7 +2088,7 @@ export const startAgentInstance = async (
             taskId: msg.taskId,
             instanceId,
           });
-          await publishTaskEvent(controlClient, msg.taskId, orgId, agentName, {
+          await publishTaskEvent(requireControlClient(), msg.taskId, orgId, agentName, {
             type: 'terminal',
             taskId: msg.taskId,
             state: 'failed',
@@ -2027,7 +2112,7 @@ export const startAgentInstance = async (
           );
           return;
         }
-        await publishTaskEvent(controlClient, msg.taskId, orgId, agentName, {
+        await publishTaskEvent(requireControlClient(), msg.taskId, orgId, agentName, {
           type: 'terminal',
           taskId: msg.taskId,
           state: 'failed',
@@ -2046,7 +2131,7 @@ export const startAgentInstance = async (
       inflight.add(msg.taskId);
       activeTaskCount++;
 
-      if (msg.controlToken) latestControlToken = msg.controlToken;
+      if (msg.controlToken && !renewsControlToken) latestControlToken = msg.controlToken;
 
       const controller = new AbortController();
       taskCancelControllers.set(msg.taskId, controller);
@@ -2097,7 +2182,7 @@ export const startAgentInstance = async (
         // failed terminal — otherwise a banned runtime keeps handling tasks.
         if (exitIfFatalAuthError(e, 'task-handler')) return;
         const errMsg = (e as Error)?.message ?? 'Agent instance error';
-        const errPubNub = taskPubNub ?? controlClient;
+        const errPubNub = taskPubNub ?? requireControlClient();
         // Release any streams this task acquired before we published
         // the failed terminal. Belt-and-suspenders with the rollback
         // inside `createStream` itself: if a createStream call
@@ -2110,16 +2195,19 @@ export const startAgentInstance = async (
         } catch {
           /* best-effort cleanup */
         }
-        await publishTaskEvent(errPubNub, msg.taskId, orgId, agentName, {
-          type: 'terminal',
-          taskId: msg.taskId,
-          state: 'failed',
-          error: errMsg,
-          ...authRequiredTerminalFields(e),
-        });
-        if (opts.onError) await opts.onError(msg.taskId, e as Error);
-        log('error', errMsg, { taskId: msg.taskId });
-        credentialCache.remove(msg.taskId);
+        try {
+          await publishTaskEvent(errPubNub, msg.taskId, orgId, agentName, {
+            type: 'terminal',
+            taskId: msg.taskId,
+            state: 'failed',
+            error: errMsg,
+            ...authRequiredTerminalFields(e),
+          });
+          if (opts.onError) await opts.onError(msg.taskId, e as Error);
+          log('error', errMsg, { taskId: msg.taskId });
+        } finally {
+          credentialCache.remove(msg.taskId);
+        }
       } finally {
         const pendingTimer = durationTimers.get(msg.taskId);
         if (pendingTimer) {
@@ -2144,8 +2232,9 @@ export const startAgentInstance = async (
         }
         activeTaskCount--;
         if (activeTaskCount === 0 && latestControlToken) {
-          controlClient.setToken(latestControlToken);
+          controlClient?.setToken(latestControlToken);
         }
+        afterTaskEnded();
         await updatePresenceState();
       }
     } else if (msg.type === 'CancelTask') {
@@ -2197,7 +2286,7 @@ export const startAgentInstance = async (
     } else if (msg.type === 'PauseTask') {
       if (inflight.has(msg.taskId)) {
         const pauseOrgId = taskOrgMap.get(msg.taskId) ?? 'anonymous';
-        await publishTaskEvent(controlClient, msg.taskId, pauseOrgId, agentName, {
+        await publishTaskEvent(requireControlClient(), msg.taskId, pauseOrgId, agentName, {
           type: 'system',
           taskId: msg.taskId,
           status: 'paused',
@@ -2206,7 +2295,7 @@ export const startAgentInstance = async (
     } else if (msg.type === 'ResumeTask') {
       if (inflight.has(msg.taskId)) {
         const resumeOrgId = taskOrgMap.get(msg.taskId) ?? 'anonymous';
-        await publishTaskEvent(controlClient, msg.taskId, resumeOrgId, agentName, {
+        await publishTaskEvent(requireControlClient(), msg.taskId, resumeOrgId, agentName, {
           type: 'system',
           taskId: msg.taskId,
           status: 'resumed',
@@ -2243,26 +2332,44 @@ export const startAgentInstance = async (
       });
       if (isAccessDeniedStatus(payload) && !handled) {
         handled = true;
-        log('error', 'access denied — destroying control client (agent will go silent)', {
-          event: 'access_denied_destroy',
-          category,
-          operation: mapTransportOperation(operation),
-          statusCode,
-          instanceId,
-          controlChannel,
-        });
-        log('error', 'access token expired or revoked — agent is no longer receiving tasks. Re-register the agent to resume.', {
-          event: 'access_denied_user_message',
-          instanceId,
-        });
-        try {
-          controlClient.destroy();
-        } catch {
-          /* ignore */
+        // An instance token that lapsed while the host slept is renewed; a revoked one is refused.
+        if (renewsControlToken && controlRenewal) {
+          const client = controlClient;
+          void controlRenewal.recover().then((renewed) => {
+            if (stopped || client !== controlClient) return;
+            if (renewed) {
+              handled = false;
+              client?.reconnect();
+              return;
+            }
+            destroyRefusedControlClient(category, operation, statusCode);
+          });
+          return;
         }
+        destroyRefusedControlClient(category, operation, statusCode);
       }
     };
   })();
+
+  function destroyRefusedControlClient(category: string, operation: string | undefined, statusCode: number | null): void {
+    log('error', 'access denied — destroying control client (agent will go silent)', {
+      event: 'access_denied_destroy',
+      category,
+      operation: mapTransportOperation(operation),
+      statusCode,
+      instanceId,
+      controlChannel,
+    });
+    log('error', 'access token expired or revoked — agent is no longer receiving tasks. Re-register the agent to resume.', {
+      event: 'access_denied_user_message',
+      instanceId,
+    });
+    try {
+      controlClient?.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
 
   // === Single Message Listener ===
   // Status transitions and per-event echoes are emitted by the diag
@@ -2279,6 +2386,10 @@ export const startAgentInstance = async (
           event: 'control_connected',
           controlChannel,
         });
+        if (sessionProvider && !receivesSessions) {
+          receivesSessions = true;
+          updatePresenceState().catch(() => {});
+        }
       }
       accessDeniedHandler(e, operation);
     },
@@ -2286,10 +2397,11 @@ export const startAgentInstance = async (
       const raw = event.message as Record<string, unknown> | undefined;
       if (!raw) return;
 
-      if (raw.type === SESSION_MANIFEST_TYPE) {
-        sessionProvider?.acceptManifest(raw);
+      if (instanceChannel !== undefined && event.channel === instanceChannel) {
+        sessionProvider?.receive(raw);
         return;
       }
+      if (raw.type === SESSION_MANIFEST_TYPE) return;
 
       // Handle SwitchEnvironment before standard parsing
       if (raw.type === 'SwitchEnvironment') {
@@ -2318,9 +2430,12 @@ export const startAgentInstance = async (
     },
   };
 
-  controlClient.addListener(listener);
-  controlClient.addListener(connectivityListener);
-  trackClient('control', controlClient);
+  const attachControlListeners = (client: PubNub): void => {
+    client.addListener(listener);
+    client.addListener(connectivityListener);
+    trackClient('control', client);
+  };
+  if (controlClient) attachControlListeners(controlClient);
 
   startDiagAliveTimer();
   if (diagEnabled) {
@@ -2332,43 +2447,154 @@ export const startAgentInstance = async (
     });
   }
 
-  let sessionProvider: SessionProviderRuntime | undefined;
   let stopped = false;
+  let draining = false;
+  // Only a session-capable instance has open sessions; an instance that brings its own instanceId
+  // speaks the task wire only. It is offered only once a session can reach it.
+  let openSessions: OpenSessions | undefined;
+  const sessionPresence = () => {
+    if (!sessionCapable || (!openSessions && !draining)) return {};
+    if (!draining && !receivesSessions) return {};
+    return {
+      ...sessionPresenceState(draining, openSessions?.openSessionCount ?? 0),
+      // For the dashboard: placement reads the maximum connect recorded.
+      ...(openSessions ? { maxSessions: sessionMaxSessions } : {}),
+    };
+  };
   const startSessionProvider = (): void => {
     const onExchange = opts.onExchange;
-    if (!onExchange || stopped) return;
-    if (!agentAuth || !baseUrl) {
-      log('warn', 'onExchange is set but agent auth is unavailable (no baseUrl); serving tasks only', {
+    if (!onExchange || stopped || sessionProvider) return;
+    if (!instanceChannel) {
+      log('info', 'sessions are not available for this instance; serving tasks only', {
         event: 'session_provider_unavailable',
       });
       return;
     }
-    const auth = agentAuth;
-    sessionProvider = new SessionProviderRuntime({
-      api: new ProviderSessionApi(baseUrl, (url, init) =>
-        auth.authenticatedFetch(url, init).catch((err: unknown) => {
-          exitIfFatalAuthError(err, 'session-route');
-          throw err;
-        }),
-      ),
-      instanceId,
-      maxSessions: opts.maxSessions ?? concurrency,
+    const provider = new InstanceSessions({
+      maxSessions: sessionMaxSessions,
       handlers: {
         onSessionOpen: opts.onSessionOpen,
         onExchange,
         onSessionClose: opts.onSessionClose,
       },
-      createClient: (userId) => {
+      createClient: () => {
         const ks = envKeysets[activeEnv];
         return createPubNubClient({
           publishKey: ks.publishKey,
           subscribeKey: ks.subscribeKey,
-          userId,
+          userId: instanceId,
           subscribeRetryUnbounded: true,
         });
       },
+      onInstanceEnded: () => rejoinAsNewInstance(),
     });
-    void sessionProvider.start();
+    provider.onSessionCountChange(() => {
+      if (!stopped) updatePresenceState().catch(() => {});
+    });
+    sessionProvider = provider;
+    openSessions = provider;
+  };
+
+  // Rejoin after `instance_ended`, never holding two control subscriptions.
+  let rejoining = false;
+  let rejoinDelayMs = REJOIN_RETRY_MIN_MS;
+  let rejoinTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Running handlers, plus pipe tasks whose handler returned but which have not ended. */
+  const liveTaskCount = (): number => new Set([...inflight, ...credentialCache.taskIds()]).size;
+
+  const rejoinAsNewInstance = (): void => {
+    if (stopped || draining || rejoinWanted) return;
+    if (opts.instanceId !== undefined || !ownsControlClient || !controlClient) {
+      log('warn', 'the backend ended this instance; it takes no new sessions until it restarts', {
+        event: 'session_instance_ended',
+        instanceId,
+      });
+      return;
+    }
+    rejoinWanted = true;
+    log('warn', 'the backend ended this instance; it rejoins under a new instance id once no task is live', {
+      event: 'session_instance_rejoin',
+      instanceId,
+      liveTasks: liveTaskCount(),
+    });
+    withdrawSessions();
+    maybeRejoin();
+  };
+
+  const withdrawSessions = (): void => {
+    const provider = sessionProvider;
+    const channel = instanceChannel;
+    sessionProvider = undefined;
+    openSessions = undefined;
+    provider?.stop();
+    if (channel) {
+      try {
+        controlClient?.unsubscribe({ channels: [channel] });
+      } catch {
+        /* the client may already be torn down */
+      }
+    }
+    instanceChannel = undefined;
+    receivesSessions = false;
+    updatePresenceState().catch(() => {});
+  };
+
+  const maybeRejoin = (): void => {
+    if (!rejoinWanted || rejoining || rejoinTimer || stopped || draining || liveTaskCount() > 0) return;
+    void rejoin();
+  };
+
+  const releaseControlClient = (): void => {
+    const client = controlClient;
+    if (!client) return;
+    controlClient = undefined;
+    try {
+      client.removeListener(listener);
+      client.removeListener(connectivityListener);
+      if (controlChannel) client.unsubscribe({ channels: [controlChannel] });
+      untrackClient(client);
+      client.destroy();
+    } catch {
+      /* the client may already be torn down */
+    }
+  };
+
+  const rejoin = async (): Promise<void> => {
+    rejoining = true;
+    releaseControlClient();
+    renewsControlToken = false;
+    latestControlToken = undefined;
+    try {
+      const result = await connectAgent(agentName, connectOptions());
+      if (stopped || draining) return;
+      rejoinWanted = false;
+      rejoinDelayMs = REJOIN_RETRY_MIN_MS;
+      applyConnected(result);
+    } catch (err) {
+      if (stopped) return;
+      if (exitIfFatalAuthError(err, 'rejoin')) return;
+      const waitMs =
+        err instanceof RateLimitedError
+          ? connectRetryDelayMs(rateLimitedConnects++, err.retryAfterMs)
+          : rejoinDelayMs;
+      rejoinDelayMs = Math.min(rejoinDelayMs * 2, REJOIN_RETRY_MAX_MS);
+      log('warn', 'rejoin under a new instance id failed; retrying', {
+        event: 'session_instance_rejoin_failed',
+        retryInMs: Math.round(waitMs),
+        error: err instanceof Error ? err.message : String(err),
+      });
+      rejoinTimer = setTimeout(() => {
+        rejoinTimer = undefined;
+        maybeRejoin();
+      }, waitMs);
+    } finally {
+      rejoining = false;
+    }
+  };
+
+  /** Called as any task ends, a pipe's terminal included. */
+  const afterTaskEnded = (): void => {
+    maybeRejoin();
   };
 
   // Register and subscribe — use registryListing (from DB) so the backend mints
@@ -2382,8 +2608,33 @@ export const startAgentInstance = async (
   // any other non-fatal failure is not retried.
   let connectRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let rateLimitedConnects = 0;
-  const connect = (): Promise<void> => connectAgent(agentName, {
-    instanceId,
+  const installControlToken = (token: ControlToken): void => {
+    renewsControlToken = true;
+    latestControlToken = undefined;
+    controlClient?.setToken(token.pamToken);
+    controlRenewal?.schedule(token.ttlMinutes);
+  };
+  const renewingAuth = agentAuth;
+  const controlRenewal = renewingAuth
+    ? new ControlTokenRenewal({
+        renew: () => renewingAuth.renewControlToken(instanceId),
+        onFatal: (err) => {
+          exitIfFatalAuthError(err, 'control-token-renewal');
+        },
+        onGiveUp: (reason) =>
+          log('error', `${reason}; the control client stops when PubNub refuses it`, {
+            event: 'control_token_renewal_failed',
+            instanceId,
+          }),
+      })
+    : undefined;
+  renewingAuth?.onControlToken((t) => {
+    const declared = renewsControlToken;
+    installControlToken(t);
+    if (!declared) updatePresenceState().catch(() => {});
+  });
+  const connectOptions = () => ({
+    instanceId: opts.instanceId,
     billingMode: effectiveBillingMode,
     description: opts.description,
     scaling: {
@@ -2396,37 +2647,56 @@ export const startAgentInstance = async (
     cardRef: opts.cardRef,
     cardSummary: opts.cardSummary,
     listing: registryListing ?? opts.listing,
-    actor: `agent-instance:${instanceId}`,
+    ...(opts.onExchange ? { maxSessions: sessionMaxSessions } : {}),
     baseUrl: opts.baseUrl ?? cdmConfig?.api.baseUrl,
     agentAuth,
-  })
+  });
+  const applyConnected = (result: Awaited<ReturnType<typeof connectAgent>>): void => {
+    instanceId = result.instanceId;
+    log('info', `registered agent: ${agentName} (instance: ${instanceId})`, {
+      event: 'agent_registered',
+      agentName,
+      instanceId,
+    });
+    if (!result.controlChannel) {
+      throw new Error('Connect response missing controlChannel — server may be outdated');
+    }
+    controlChannel = result.controlChannel;
+    const renewable = controlTokenOf(result);
+    // Decided once, here: a later renewal may carry a 30-day token after sessions are turned off.
+    instanceChannel = renewable ? result.instanceChannel : undefined;
+    startSessionProvider();
+    if (!controlClient) {
+      controlClient = createControlClient(activeEnv);
+      ownsControlClient = true;
+      if (token) controlClient.setToken(token);
+      attachControlListeners(controlClient);
+    }
+    if (renewable) {
+      installControlToken(renewable);
+    } else if (result.pamToken) {
+      controlClient.setToken(result.pamToken);
+    }
+    // Set subscribe filter for instance routing (skip when expectedInstances === 0, agent manages its own routing)
+    if (expectedInstances !== 0 && typeof controlClient.setFilterExpression === 'function') {
+      controlClient.setFilterExpression(
+        `meta.instance == '${instanceId}' || meta.broadcast == "true"`,
+      );
+    }
+    controlClient.subscribe({ channels: controlChannels() });
+    updatePresenceState().catch(() => {});
+  };
+  const connect = (): Promise<void> => connectAgent(agentName, connectOptions())
     .then((result) => {
-      log('info', `registered agent: ${agentName} (instance: ${instanceId})`, {
-        event: 'agent_registered',
-        agentName,
-        instanceId,
-      });
-      if (!result.controlChannel) {
-        throw new Error('Connect response missing controlChannel — server may be outdated');
-      }
-      controlChannel = result.controlChannel;
-      if (result.pamToken) {
-        controlClient.setToken(result.pamToken);
-      }
-      // Set subscribe filter for instance routing (skip when expectedInstances === 0, agent manages its own routing)
-      if (expectedInstances !== 0 && typeof controlClient.setFilterExpression === 'function') {
-        controlClient.setFilterExpression(
-          `meta.instance == '${instanceId}' || meta.broadcast == "true"`,
-        );
-      }
-      controlClient.subscribe({ channels: [controlChannel!] });
-      updatePresenceState().catch(() => {});
-      startSessionProvider();
+      // A rate-limited retry can land after stop(), which had no client to release.
+      if (stopped) return;
+      applyConnected(result);
     })
     .catch((err) => {
+      // Past the bounded first-connect wait, a stopped host must not be exited.
+      if (stopped) return;
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof RateLimitedError) {
-        if (stopped) return;
         const retryInMs = connectRetryDelayMs(rateLimitedConnects++, err.retryAfterMs);
         log('warn', `agent connect rate limited: ${agentName}; retrying`, {
           event: 'agent_connect_rate_limited',
@@ -2448,7 +2718,17 @@ export const startAgentInstance = async (
       });
       exitIfFatalAuthError(err, 'connect');
     });
-  void connect();
+  // Waited on, for at most FIRST_CONNECT_WAIT_MS, so the handle carries the
+  // minted id. A failed connect still resolves: it is logged, and a
+  // rate-limited one retries in the background.
+  let firstConnectDeadline: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    connect(),
+    new Promise<void>((resolve) => {
+      firstConnectDeadline = setTimeout(resolve, FIRST_CONNECT_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(firstConnectDeadline);
 
   log('info', `Agent instance ${instanceId} started (agent name: ${agentName})`, {
     agentName,
@@ -2456,9 +2736,85 @@ export const startAgentInstance = async (
     instanceId,
   });
 
+  /**
+   * Placement stops offering a draining instance, and the leave carries the state, so `draining`
+   * is written before anything stops: the instance keeps serving until then, at most
+   * DRAIN_STATE_WAIT_MS, so no task reaches it without a listener.
+   */
+  const publishDraining = (): Promise<void> => {
+    draining = true;
+    void updatePresenceState();
+    // The instance ends its own sessions provider_closed; the backend ends only what is left.
+    const sessions = openSessions;
+    // A session still opening defers its close, so the count, not the promise, says when it ended.
+    // The poll ends at the deadline too, so a count that never reaches 0 does not outlive the drain.
+    let pastDeadline = false;
+    const closing = sessions
+      ? sessions.closeSessions().then(async () => {
+          while (sessions.openSessionCount > 0 && !pastDeadline) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        })
+      : Promise.resolve();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        pastDeadline = true;
+        resolve();
+      }, DRAIN_STATE_WAIT_MS);
+    });
+    return Promise.race([Promise.all([closing, presenceSettled()]).then(() => {}), waited]).finally(
+      () => clearTimeout(timer),
+    );
+  };
+
+  let stopping: Promise<void> | undefined;
+  // An instance with nothing to drain tears down at once, as it always has.
+  const beginStop = (): Promise<void> => {
+    if (!stopping) {
+      stopping =
+        sessionCapable && controlChannel
+          ? publishDraining().then(() => tearDown(true))
+          : tearDown(false);
+    }
+    return stopping;
+  };
   const stop = (): void => {
+    void beginStop();
+  };
+
+  /** Takes no message from now on and leaves; resolves once a drained leave has had its time. */
+  const leaveControlChannel = (drained: boolean): Promise<void> => {
+    if (!controlClient) return Promise.resolve();
+    controlClient.removeListener(listener);
+    controlClient.removeListener(connectivityListener);
+    const channels = controlChannels();
+    if (channels.length > 0) controlClient.unsubscribe({ channels });
+    const client = controlClient;
+    const owned = ownsControlClient;
+    const destroyOwned = (): void => {
+      if (!owned) return;
+      try {
+        client.destroy();
+      } catch {
+        /* ignore */
+      }
+    };
+    // An injected client is the caller's to destroy, but its leave still needs the time.
+    if (!drained) {
+      destroyOwned();
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => setTimeout(resolve, LEAVE_SETTLE_MS)).then(destroyOwned);
+  };
+
+  /** Resolves once a drained instance's leave has had its time; see LEAVE_SETTLE_MS. */
+  const tearDown = (drained: boolean): Promise<void> => {
+    let left: Promise<void> = Promise.resolve();
     stopped = true;
     clearTimeout(connectRetryTimer);
+    clearTimeout(rejoinTimer);
+    controlRenewal?.stop();
     try {
       if (diagAliveTimer !== null) {
         clearInterval(diagAliveTimer);
@@ -2485,12 +2841,7 @@ export const startAgentInstance = async (
       sessionProvider?.stop();
       consumerAuth?.destroy();
       consumerTaskClient.destroy();
-      controlClient.removeListener(listener);
-      controlClient.removeListener(connectivityListener);
-      if (controlChannel) controlClient.unsubscribe({ channels: [controlChannel] });
-      if (ownsControlClient) {
-        controlClient.destroy();
-      }
+      left = leaveControlChannel(drained);
       // End all streams
       for (const sid of streamRegistry.streamIds()) {
         const entry = streamRegistry.get(sid);
@@ -2508,12 +2859,16 @@ export const startAgentInstance = async (
     } catch {
       /* ignore */
     }
+    return left;
   };
 
   return {
     stop,
+    stopAndWait: beginStop,
     agentName,
-    instanceId,
+    get instanceId() {
+      return instanceId;
+    },
     get controlChannel() {
       return controlChannel;
     },

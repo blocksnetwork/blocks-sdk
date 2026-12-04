@@ -7,6 +7,8 @@ from typing import Any, Callable, Dict, Optional
 SESSIONS_DISABLED = "SESSIONS_DISABLED"
 SESSION_PAID_AGENT_UNSUPPORTED = "SESSION_PAID_AGENT_UNSUPPORTED"
 SESSION_NO_ROUTE = "SESSION_NO_ROUTE"
+SESSION_AGENT_BUSY = "SESSION_AGENT_BUSY"
+SESSIONS_NEED_NODE_SDK = "sessions_need_node_sdk"
 SESSION_NOT_FOUND = "SESSION_NOT_FOUND"
 ROUTE_LOST = "ROUTE_LOST"
 
@@ -44,6 +46,15 @@ class SessionNoRouteError(SessionError):
         )
 
 
+class SessionAgentBusyError(SessionError):
+    """Every instance of the agent is at its session maximum."""
+
+    def __init__(self, message: Optional[str] = None) -> None:
+        super().__init__(
+            SESSION_AGENT_BUSY, message or "Every instance of the agent is at its session maximum"
+        )
+
+
 class SessionNotFoundError(SessionError):
     """Unknown session, or one the caller is not a party to."""
 
@@ -71,6 +82,7 @@ _HTTP_ERRORS: Dict[str, Callable[[Optional[str]], SessionError]] = {
     SESSIONS_DISABLED: SessionsDisabledError,
     SESSION_PAID_AGENT_UNSUPPORTED: SessionPaidAgentError,
     SESSION_NO_ROUTE: SessionNoRouteError,
+    SESSION_AGENT_BUSY: SessionAgentBusyError,
     SESSION_NOT_FOUND: SessionNotFoundError,
 }
 

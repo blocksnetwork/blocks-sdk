@@ -26,6 +26,7 @@ beforeAll(() => {
       expiresIn: 3600,
       agentId: TEST_AGENT_ID,
       controlChannel: `agent.${TEST_AGENT_ID}.control`,
+      instanceId: 'AG-minted-00000000-0000-4000-8000-000000000000',
     }),
   }) as unknown as typeof fetch;
 });
@@ -368,6 +369,7 @@ describe('presence state includes protocol version fields', () => {
       state: expect.objectContaining({
         instanceId,
         preferredProtocolVersion: CURRENT_PROTOCOL_VERSION,
+        // Connect gave no renewable control token, so StartTask's is still taken.
         protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
       }),
     });

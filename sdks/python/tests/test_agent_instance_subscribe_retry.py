@@ -81,13 +81,12 @@ def _bootstrap_construction_path(monkeypatch):
         return _make_mock_pn()
     monkeypatch.setattr(ai, "create_pubnub_client", fake_create)
 
-    # The connect-agent thread runs as a daemon AFTER create_pubnub_client
-    # returns, so its outcome can't change captured_calls. Stub it to a
-    # benign no-op so the daemon thread doesn't spew warning logs.
+    # The control client is built once connect has returned the minted id.
     fake_connect_result = ConnectAgentResult(
         pam_token=None,
         agent_id="acme_echo",
         control_channel="agent.test.control",
+        instance_id="AG-acme_echo-00000000-0000-4000-8000-000000000000",
     )
     monkeypatch.setattr(
         "blocks_network.agent_registry.connect_agent",
@@ -112,15 +111,8 @@ def _minimal_card() -> dict:
 
 
 def _find_control_call(captured_calls):
-    """The control-client call uses instance_id as user_id; instance_id
-    starts with 'AG-{agent_name}-'. The TaskClient call uses
-    f'{instance_id}-taskclient'. Discriminate on the suffix.
-    """
-    control = [
-        c for c in captured_calls
-        if c.get("user_id", "").startswith("AG-acme_echo-")
-        and not c.get("user_id", "").endswith("-taskclient")
-    ]
+    """The control client runs under the id the backend minted, not one made locally."""
+    control = [c for c in captured_calls if c.get("user_id") == "AG-acme_echo-00000000-0000-4000-8000-000000000000"]
     assert len(control) >= 1, (
         f"No control-client call captured. captured_calls={captured_calls}"
     )

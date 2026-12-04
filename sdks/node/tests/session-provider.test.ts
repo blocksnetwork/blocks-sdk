@@ -1,35 +1,32 @@
-// The provider session runtime at its route boundary: HTTP and PubNub are faked.
+// The provider session runtime at the instance-channel boundary: PubNub is faked.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type PubNub from 'pubnub';
 import { DEFAULTS } from '../src/defaults.js';
-import { AgentAuth } from '../src/runtime/agent-auth.js';
 import { CURRENT_PROTOCOL_VERSION } from '../src/runtime/protocol-version.js';
-import { ProviderApiError, ProviderSessionApi } from '../src/runtime/sessions/provider-api.js';
-import { CHECKPOINT_FLUSH_MS } from '../src/runtime/sessions/provider-checkpoints.js';
-import { SessionProviderRuntime } from '../src/runtime/sessions/provider-route.js';
+import {
+  InstanceSessions,
+  SESSION_CONNECT_TIMEOUT_MS,
+} from '../src/runtime/sessions/instance-sessions.js';
 import {
   MAX_PENDING_EXCHANGES,
   MAX_SETTLED_EXCHANGE_IDS,
   SESSION_OPEN_TIMEOUT_MS,
 } from '../src/runtime/sessions/provider-session.js';
-import { MAX_SESSION_READY_TIMEOUT_MS } from '../src/runtime/sessions/session.js';
 import type { SessionProviderOptions } from '../src/runtime/sessions/provider-types.js';
 import {
   BACKEND_UUID,
   CONSUMER_UUID,
+  INSTANCE_ID,
   type FakeRouteClient,
   fakeRouteClient,
   fromConsumer,
-  manifest,
-  ROUTE_CHANNEL,
-  routeGrant,
   sessionChannel,
+  sessionNew,
   textParts,
 } from './helpers/session-provider-fakes.js';
 
 const SESSION = 's1';
 const CHANNEL = sessionChannel(SESSION);
-const PROBE_CHANNEL = 'sess.route1.probe';
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
@@ -39,62 +36,62 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
-function fakeApi() {
-  return {
-    registerRoute: vi.fn(async () => routeGrant()),
-    refreshRouteToken: vi.fn(),
-    getSession: vi.fn(async (sessionId: string) => manifest(sessionId)),
-    postCheckpoint: vi.fn(async () => {}),
-  };
-}
-
 type Handlers = SessionProviderOptions & Required<Pick<SessionProviderOptions, 'onExchange'>>;
 
-const runtimes: SessionProviderRuntime[] = [];
+const runtimes: InstanceSessions[] = [];
 afterEach(() => {
   for (const r of runtimes.splice(0)) r.stop();
   vi.useRealTimers();
 });
 
+/** One shared fake client: it delivers by channel, so a test reads every session's publishes in one place. */
 async function startRuntime(
   handlers: Handlers,
-  opts: { maxSessions?: number; api?: ReturnType<typeof fakeApi> } = {},
+  opts: { maxSessions?: number; onSessionCountChange?: (count: number) => void } = {},
 ) {
-  const api = opts.api ?? fakeApi();
-  const clients: FakeRouteClient[] = [];
-  const runtime = new SessionProviderRuntime({
-    api: api as unknown as ProviderSessionApi,
-    instanceId: 'AG-echo_agent-1',
+  const shared = fakeRouteClient(INSTANCE_ID);
+  const created: string[] = [];
+  const runtime = new InstanceSessions({
     maxSessions: opts.maxSessions ?? 4,
     handlers,
-    createClient: (userId) => {
-      const client = fakeRouteClient(userId);
-      clients.push(client);
-      return client as unknown as PubNub;
+    createClient: () => {
+      created.push(shared.userId);
+      return shared as unknown as PubNub;
     },
   });
+  const onCount = opts.onSessionCountChange;
+  if (onCount) runtime.onSessionCountChange(() => onCount(runtime.openSessionCount));
   runtimes.push(runtime);
-  await runtime.start();
-  const client = () => clients[clients.length - 1];
-  const open = (exchange?: { exchangeId: string; requestParts: unknown[] }) =>
-    client().deliver(
-      CHANNEL,
-      CONSUMER_UUID,
-      fromConsumer(SESSION, 1, 'session_open', exchange ? { exchange } : {}),
-    );
-  return { api, runtime, clients, client, open };
+  const client = () => shared;
+  const offer = (sessionId: string, fields: Record<string, unknown> = {}) =>
+    runtime.receive({ ...sessionNew(sessionId), ...fields });
+  const open = (exchange?: { exchangeId: string; requestParts: unknown[] }) => {
+    offer(SESSION);
+    if (exchange) client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'exchange', exchange));
+  };
+  return { runtime, client, created, offer, open };
 }
 
 const exchangeMsg = (seq: number, exchangeId: string, text = exchangeId) =>
   fromConsumer(SESSION, seq, 'exchange', { exchangeId, requestParts: textParts(text) });
 
-const checkpointedEvents = (api: ReturnType<typeof fakeApi>) =>
-  (api.postCheckpoint.mock.calls as unknown as [{ events: Record<string, unknown>[] }][]).flatMap(
-    ([batch]) => batch.events,
-  );
-
 const outcomes = (client: FakeRouteClient) =>
   client.ofType('exchange_outcome').map((m) => [m.exchangeId, m.state, m.error]);
+
+const failures = (client: FakeRouteClient) =>
+  client.ofType('session_end').filter((m) => m.state === 'failed');
+
+const closes = (client: FakeRouteClient) =>
+  client.ofType('session_end').filter((m) => m.state === 'closed');
+
+/** The backend's `session_end` carries no `seq`. */
+const backendEnd = (state: string, reason: string, sessionId = SESSION) => ({
+  type: 'session_end',
+  sessionId,
+  state,
+  reason,
+  ts: 0,
+});
 
 const failing = (client: FakeRouteClient, type: string, times: number) => {
   let left = times;
@@ -106,14 +103,6 @@ const failing = (client: FakeRouteClient, type: string, times: number) => {
 };
 
 describe('session provider runtime', () => {
-  it('subscribes once to the route channel as the issued transport UUID', async () => {
-    const { client } = await startRuntime({ onExchange: () => ({}) });
-    expect(client().userId).toBe('uuid-provider');
-    expect(client().setToken).toHaveBeenCalledWith('token-route1');
-    expect(client().subscribe).toHaveBeenCalledTimes(1);
-    expect(client().subscribe).toHaveBeenCalledWith({ channels: [ROUTE_CHANNEL] });
-  });
-
   it('opens, answers the inline exchange after session_ready, and keeps context across turns', async () => {
     const turns = new Map<string, number>();
     const { client, open } = await startRuntime({
@@ -164,42 +153,17 @@ describe('session provider runtime', () => {
     ]);
   });
 
-  it('fetches the session when no manifest is held, and uses a held manifest without fetching', async () => {
-    const { api, runtime, client, open } = await startRuntime({ onExchange: () => ({}) });
-    open();
-    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
-    expect(api.getSession).toHaveBeenCalledWith(SESSION);
-
-    runtime.acceptManifest({ type: 'SessionManifest', ...manifest('s2') });
-    client().deliver(sessionChannel('s2'), CONSUMER_UUID, fromConsumer('s2', 1, 'session_open'));
-    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(2));
-    expect(api.getSession).toHaveBeenCalledTimes(1);
-  });
-
-  it('serves a session whose control-channel manifest has no org', async () => {
+  it('serves a session whose offer has no org', async () => {
     let orgId: string | null | undefined;
-    const { api, runtime, client, open } = await startRuntime({
+    const { client, offer } = await startRuntime({
       onSessionOpen: (ctx) => {
         orgId = ctx.orgId;
       },
       onExchange: () => ({}),
     });
-    runtime.acceptManifest({ type: 'SessionManifest', ...manifest(SESSION), orgId: null });
-    open();
+    offer(SESSION, { orgId: null });
     await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
     expect(orgId).toBeNull();
-    expect(api.getSession).not.toHaveBeenCalled();
-  });
-
-  it('drops session_open silently when the backend does not know the session', async () => {
-    const onSessionOpen = vi.fn();
-    const { api, client, open } = await startRuntime({ onSessionOpen, onExchange: () => ({}) });
-    api.getSession.mockRejectedValueOnce(new ProviderApiError(404, 'SESSION_NOT_FOUND', 'nope'));
-    open({ exchangeId: 'ex1', requestParts: [] });
-    await vi.waitFor(() => expect(api.getSession).toHaveBeenCalled());
-    await new Promise((r) => setTimeout(r, 0));
-    expect(onSessionOpen).not.toHaveBeenCalled();
-    expect(client().published).toEqual([]);
   });
 
   it('runs exchanges one at a time: the next handler starts after the previous outcome', async () => {
@@ -274,8 +238,8 @@ describe('session provider runtime', () => {
     outcomeGate.resolve();
 
     await vi.waitFor(() =>
-      expect(client().ofType('session_failed')).toEqual([
-        expect.objectContaining({ error: 'provider_error' }),
+      expect(failures(client())).toEqual([
+        expect.objectContaining({ reason: 'provider_error' }),
       ]),
     );
     const states = outcomes(client()).map(([, state, error]) => `${state}:${error ?? ''}`);
@@ -416,9 +380,9 @@ describe('session provider runtime', () => {
     await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex1', 'canceled', undefined]]));
   });
 
-  it('on session_close cancels the in-flight exchange, runs onSessionClose, publishes session_closed, and stays closed', async () => {
+  it('on session_close cancels the in-flight exchange, runs onSessionClose, publishes session_end, and stays closed', async () => {
     const order: string[] = [];
-    const { client, open } = await startRuntime({
+    const { client, open, offer } = await startRuntime({
       onExchange: () => new Promise(() => {}),
       onSessionClose: (_ctx, reason) => {
         order.push(`onSessionClose:${reason}`);
@@ -432,19 +396,19 @@ describe('session provider runtime', () => {
     open({ exchangeId: 'ex1', requestParts: [] });
     await vi.waitFor(() => expect(order).toContain('session_ready'));
     client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
-    await vi.waitFor(() => expect(order).toContain('session_closed'));
+    await vi.waitFor(() => expect(order).toContain('session_end'));
 
     expect(order).toEqual([
       'session_ready',
       'exchange_outcome',
       'onSessionClose:consumer_closed',
-      'session_closed',
+      'session_end',
     ]);
     expect(outcomes(client())).toEqual([['ex1', 'canceled', undefined]]);
-    expect(client().ofType('session_closed')[0]).toMatchObject({ reason: 'consumer_closed' });
+    expect(closes(client())[0]).toMatchObject({ reason: 'consumer_closed' });
 
     client().deliver(CHANNEL, CONSUMER_UUID, exchangeMsg(3, 'ex2'));
-    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_open'));
+    offer(SESSION);
     await new Promise((r) => setTimeout(r, 0));
     expect(client().published).toHaveLength(3);
   });
@@ -471,8 +435,8 @@ describe('session provider runtime', () => {
       onSessionClose,
     });
     open({ exchangeId: 'ex1', requestParts: [] });
-    await vi.waitFor(() => expect(client().ofType('session_failed')).toHaveLength(1));
-    expect(client().ofType('session_failed')[0]).toMatchObject({ error: 'provider_error' });
+    await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+    expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
     expect(client().ofType('session_ready')).toEqual([]);
     // The inline exchange never started, so the consumer settles it failed/provider_error.
     expect(outcomes(client())).toEqual([]);
@@ -481,14 +445,12 @@ describe('session provider runtime', () => {
   });
 
   it('fails a session beyond maxSessions with provider_at_capacity', async () => {
-    const { client } = await startRuntime({ onExchange: () => ({}) }, { maxSessions: 1 });
-    for (const id of ['s1', 's2']) {
-      client().deliver(sessionChannel(id), CONSUMER_UUID, fromConsumer(id, 1, 'session_open'));
-    }
-    await vi.waitFor(() => expect(client().ofType('session_failed')).toHaveLength(1));
-    expect(client().ofType('session_failed')[0]).toMatchObject({
+    const { client, offer } = await startRuntime({ onExchange: () => ({}) }, { maxSessions: 1 });
+    for (const id of ['s1', 's2']) offer(id);
+    await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+    expect(failures(client())[0]).toMatchObject({
       sessionId: 's2',
-      error: 'provider_at_capacity',
+      reason: 'provider_at_capacity',
     });
     expect(client().ofType('session_ready').map((m) => m.sessionId)).toEqual(['s1']);
   });
@@ -501,63 +463,27 @@ describe('session provider runtime', () => {
     });
     open({ exchangeId: 'ex1', requestParts: [] });
     await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
-    client().deliver(CHANNEL, BACKEND_UUID, {
-      ...fromConsumer(SESSION, 0, 'session_closed'),
-      reason: 'idle_timeout',
-    });
+    client().deliver(CHANNEL, BACKEND_UUID, backendEnd('closed', 'idle_timeout'));
     await vi.waitFor(() => expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'idle_timeout'));
     expect(client().published.map((p) => p.message.type)).toEqual(['session_ready']);
   });
 
-  it('echoes a backend route_probe in the next checkpoint, and no one else’s, without opening a session', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const { api, client } = await startRuntime({ onExchange: () => ({}) });
-    const probe = (nonce: string) => ({ type: 'route_probe', protocolVersion: CURRENT_PROTOCOL_VERSION, nonce });
-    client().deliver(PROBE_CHANNEL, BACKEND_UUID, probe('n-backend'));
-    client().deliver(PROBE_CHANNEL, CONSUMER_UUID, probe('n-consumer'));
-
-    await vi.advanceTimersByTimeAsync(CHECKPOINT_FLUSH_MS);
-
-    const echoes = (api.postCheckpoint.mock.calls as unknown as [{ probeEchoes: string[] }][]).flatMap(
-      ([batch]) => batch.probeEchoes,
-    );
-    expect(echoes).toEqual(['n-backend']);
-    expect(api.getSession).not.toHaveBeenCalled();
-    expect(client().published).toEqual([]);
-  });
-
-  it('checkpoints a session end at once, so its seat frees without waiting for a tick', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const { api, client, open } = await startRuntime({ onExchange: () => ({}) });
-    open();
-    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
-    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
-
-    await vi.waitFor(() =>
-      expect(
-        (api.postCheckpoint.mock.calls as unknown as [{ events: { type: string }[] }][]).some(
-          ([b]) => b.events.some((e) => e.type === 'session_closed'),
-        ),
-      ).toBe(true),
-    );
-  });
-
   it('frees a closing session’s place before its slow onSessionClose returns', async () => {
     const slowClose = deferred();
-    const { client } = await startRuntime(
+    const { client, offer } = await startRuntime(
       { onExchange: () => ({}), onSessionClose: () => slowClose.promise },
       { maxSessions: 1 },
     );
-    client().deliver(sessionChannel('s1'), CONSUMER_UUID, fromConsumer('s1', 1, 'session_open'));
+    offer('s1');
     await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
     client().deliver(sessionChannel('s1'), CONSUMER_UUID, fromConsumer('s1', 2, 'session_close'));
 
-    client().deliver(sessionChannel('s2'), CONSUMER_UUID, fromConsumer('s2', 1, 'session_open'));
+    offer('s2');
 
     await vi.waitFor(() =>
       expect(client().ofType('session_ready').map((m) => m.sessionId)).toEqual(['s1', 's2']),
     );
-    expect(client().ofType('session_failed')).toEqual([]);
+    expect(failures(client())).toEqual([]);
     slowClose.resolve();
   });
 
@@ -571,14 +497,11 @@ describe('session provider runtime', () => {
     await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
     client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
 
-    client().deliver(CHANNEL, BACKEND_UUID, {
-      ...fromConsumer(SESSION, 0, 'session_failed'),
-      error: 'route_lost',
-    });
+    client().deliver(CHANNEL, BACKEND_UUID, backendEnd('failed', 'route_lost'));
     slowClose.resolve();
     await new Promise((r) => setTimeout(r, 20));
 
-    expect(client().ofType('session_closed')).toEqual([]);
+    expect(closes(client())).toEqual([]);
   });
 
   it('drops a publish queued behind a slow one once a backend notice ends the session', async () => {
@@ -603,44 +526,11 @@ describe('session provider runtime', () => {
     open({ exchangeId: 'ex1', requestParts: [] });
     await vi.waitFor(() => expect(client().ofType('exchange_artifact')).toHaveLength(1));
 
-    client().deliver(CHANNEL, BACKEND_UUID, {
-      ...fromConsumer(SESSION, 0, 'session_failed'),
-      error: 'route_lost',
-    });
+    client().deliver(CHANNEL, BACKEND_UUID, backendEnd('failed', 'route_lost'));
     firstArtifact.resolve({ timetoken: '1' });
     await new Promise((r) => setTimeout(r, 20));
 
     expect(client().ofType('exchange_artifact')).toHaveLength(1);
-  });
-
-  it('checkpoints lifecycle facts and no artifact data', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval'] });
-    const { api, client, open } = await startRuntime({
-      onExchange: () => ({ artifacts: [{ data: 'small', mimeType: 'text/plain' }] }),
-    });
-    open({ exchangeId: 'ex1', requestParts: textParts('secret input') });
-    await vi.waitFor(() => expect(outcomes(client())).toHaveLength(1));
-    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
-    await vi.waitFor(() => expect(client().ofType('session_closed')).toHaveLength(1));
-
-    vi.advanceTimersByTime(CHECKPOINT_FLUSH_MS);
-    await vi.waitFor(() => expect(api.postCheckpoint).toHaveBeenCalled());
-    // The first call is the heartbeat sent on connect; this one carries the session's facts.
-    const batch = (api.postCheckpoint.mock.calls as unknown as [Record<string, unknown>][])
-      .map(([b]) => b)
-      .find((b) => (b.events as unknown[]).length > 0) as Record<string, unknown>;
-    expect(batch).toMatchObject({ routeId: 'route1', openSessions: [], probeEchoes: [] });
-    expect(batch.events).toEqual([
-      { type: 'session_ready', sessionId: SESSION },
-      {
-        type: 'exchange_outcome',
-        sessionId: SESSION,
-        exchangeId: 'ex1',
-        state: 'completed',
-        artifactRefs: [],
-      },
-      { type: 'session_closed', sessionId: SESSION, reason: 'consumer_closed' },
-    ]);
   });
 
   it('fails the exchange for an artifact over the inline limit, publishing no artifact', async () => {
@@ -667,333 +557,6 @@ describe('session provider runtime', () => {
     });
   });
 
-  it('on ROUTE_LOST ends the route sessions locally and registers a new route', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval'] });
-    const onSessionClose = vi.fn();
-    const { api, clients, open } = await startRuntime({
-      onExchange: () => new Promise(() => {}),
-      onSessionClose,
-    });
-    open({ exchangeId: 'ex1', requestParts: [] });
-    await vi.waitFor(() => expect(clients[0].ofType('session_ready')).toHaveLength(1));
-
-    api.registerRoute.mockResolvedValueOnce(routeGrant('route2'));
-    api.postCheckpoint.mockRejectedValueOnce(new ProviderApiError(409, 'ROUTE_LOST', 'lost'));
-    vi.advanceTimersByTime(CHECKPOINT_FLUSH_MS);
-
-    await vi.waitFor(() => expect(clients).toHaveLength(2));
-    expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'route_lost');
-    expect(clients[0].destroy).toHaveBeenCalled();
-    expect(clients[1].subscribe).toHaveBeenCalledWith({ channels: ['sess.route2.*'] });
-    expect(clients[0].ofType('exchange_outcome')).toEqual([]);
-  });
-
-  describe('when the backend refuses the agent credential', () => {
-    const BASE_URL = 'https://blocks.test';
-    const INSTANCE_ID = 'AG-echo_agent-1';
-    const tokens = (n: number) => ({ accessToken: `jwt${n}`, refreshToken: `r${n}`, expiresIn: 900 });
-
-    /** The backend over HTTP: real AgentAuth and ProviderSessionApi run against it. */
-    function fakeBackend() {
-      const backend = {
-        agentDeleted: false,
-        staleJwt: '',
-        refreshStatus: 0,
-        refusesEveryJwt: false,
-        issued: 1,
-        calls: [] as string[],
-      };
-      const answer = (status: number, body: unknown) =>
-        new Response(JSON.stringify(body), {
-          status,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      const handle = (path: string, init: RequestInit): Response => {
-        if (path === '/api/v1/auth/agent/connect') {
-          return backend.agentDeleted
-            ? answer(404, { error: 'Agent not found' })
-            : answer(200, tokens(backend.issued));
-        }
-        if (path === '/api/v1/auth/agent/refresh') {
-          if (backend.refreshStatus) return answer(backend.refreshStatus, { error: 'unavailable' });
-          return backend.agentDeleted
-            ? answer(401, { code: 'REFRESH_TOKEN_INVALID', error: 'invalid' })
-            : answer(200, tokens(++backend.issued));
-        }
-        const jwt = new Headers(init.headers).get('Authorization');
-        if (backend.agentDeleted || backend.refusesEveryJwt || jwt === `Bearer ${backend.staleJwt}`) {
-          return answer(401, { error: 'Unauthorized' });
-        }
-        if (path === '/api/v1/provider/routes') return answer(200, routeGrant());
-        if (path === `/api/v1/provider/sessions/${SESSION}`) return answer(200, manifest(SESSION));
-        if (path === '/api/v1/provider/checkpoints') {
-          const { routeId, idempotencyKey } = JSON.parse(String(init.body));
-          return answer(200, { routeId, idempotencyKey });
-        }
-        return answer(404, { error: 'not found' });
-      };
-      vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
-        const path = new URL(url).pathname;
-        backend.calls.push(path);
-        return handle(path, init);
-      });
-      return backend;
-    }
-
-    async function startOverHttp() {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-      const backend = fakeBackend();
-      const auth = new AgentAuth('api-key', BASE_URL);
-      await auth.init({ agentName: 'echo_agent', instanceId: INSTANCE_ID, billingMode: 'free' });
-      const onSessionClose = vi.fn();
-      const clients: FakeRouteClient[] = [];
-      const runtime = new SessionProviderRuntime({
-        api: new ProviderSessionApi(BASE_URL, (url, init) => auth.authenticatedFetch(url, init)),
-        instanceId: INSTANCE_ID,
-        maxSessions: 4,
-        handlers: { onExchange: () => new Promise(() => {}), onSessionClose },
-        createClient: (userId) => {
-          const client = fakeRouteClient(userId);
-          clients.push(client);
-          return client as unknown as PubNub;
-        },
-      });
-      runtimes.push(runtime);
-      await runtime.start();
-      clients[0].deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_open'));
-      await vi.waitFor(() => expect(clients[0].ofType('session_ready')).toHaveLength(1));
-      backend.calls.length = 0;
-      return { backend, clients, onSessionClose };
-    }
-
-    afterEach(() => {
-      vi.unstubAllGlobals();
-    });
-
-    it('ends the route once a deleted agent cannot refresh, then re-registers on backoff', async () => {
-      const { backend, clients, onSessionClose } = await startOverHttp();
-      backend.agentDeleted = true;
-
-      await vi.advanceTimersByTimeAsync(60_000);
-
-      const count = (path: string) => backend.calls.filter((p) => p === path).length;
-      expect(count('/api/v1/provider/checkpoints')).toBe(1);
-      expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'route_lost');
-      expect(clients[0].destroy).toHaveBeenCalled();
-      // At once, then 1, 2, 4, 8, 16 s later: the registration backoff, not the 2 s tick.
-      expect(count('/api/v1/provider/routes')).toBe(6);
-      // Each refused call costs a refresh and a connect beside it.
-      expect(backend.calls).toHaveLength((1 + 6) * 3);
-    });
-
-    it('ends the route when the checkpoint is still refused after a successful refresh', async () => {
-      const { backend, clients, onSessionClose } = await startOverHttp();
-      backend.refusesEveryJwt = true;
-
-      await vi.advanceTimersByTimeAsync(CHECKPOINT_FLUSH_MS * 5);
-
-      // The first post and its retry after the refresh, then no more.
-      expect(backend.calls.filter((p) => p === '/api/v1/provider/checkpoints')).toHaveLength(2);
-      expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'route_lost');
-      expect(clients[0].destroy).toHaveBeenCalled();
-    });
-
-    it.each([408, 503])('keeps retrying the route while a refresh answers %s', async (status) => {
-      const { backend, clients, onSessionClose } = await startOverHttp();
-      backend.staleJwt = `jwt${backend.issued}`;
-      backend.refreshStatus = status;
-
-      await vi.advanceTimersByTimeAsync(CHECKPOINT_FLUSH_MS * 3);
-
-      expect(backend.calls.filter((p) => p === '/api/v1/provider/checkpoints')).toHaveLength(3);
-      expect(backend.calls).not.toContain('/api/v1/provider/routes');
-      expect(onSessionClose).not.toHaveBeenCalled();
-      expect(clients).toHaveLength(1);
-    });
-
-    it('keeps the route and holds checkpoints while a refresh answers 429', async () => {
-      const { backend, clients, onSessionClose } = await startOverHttp();
-      backend.staleJwt = `jwt${backend.issued}`;
-      backend.refreshStatus = 429;
-
-      await vi.advanceTimersByTimeAsync(CHECKPOINT_FLUSH_MS * 3);
-
-      // The first post meets the 429; the next fails fast inside the hold and starts the
-      // loop's own wait, so no third post goes out within the 30 s hold.
-      expect(backend.calls.filter((p) => p === '/api/v1/auth/agent/refresh')).toHaveLength(1);
-      expect(backend.calls.filter((p) => p === '/api/v1/provider/checkpoints')).toHaveLength(2);
-      expect(backend.calls).not.toContain('/api/v1/provider/routes');
-      expect(onSessionClose).not.toHaveBeenCalled();
-      expect(clients).toHaveLength(1);
-    });
-
-    it('keeps the route when a refresh clears the 401', async () => {
-      const { backend, clients, onSessionClose } = await startOverHttp();
-      backend.staleJwt = `jwt${backend.issued}`;
-
-      await vi.advanceTimersByTimeAsync(CHECKPOINT_FLUSH_MS * 3);
-
-      expect(backend.calls.slice(0, 3)).toEqual([
-        '/api/v1/provider/checkpoints',
-        '/api/v1/auth/agent/refresh',
-        '/api/v1/provider/checkpoints',
-      ]);
-      expect(backend.calls.filter((p) => p === '/api/v1/provider/checkpoints')).toHaveLength(4);
-      expect(backend.calls).not.toContain('/api/v1/provider/routes');
-      expect(onSessionClose).not.toHaveBeenCalled();
-      expect(clients).toHaveLength(1);
-    });
-  });
-
-  it.each([
-    [0, 1],
-    [5000, 256],
-    [Number.NaN, 1],
-  ])('registers maxSessions %s as %s, the backend range', async (requested, sent) => {
-    const { api } = await startRuntime({ onExchange: () => ({}) }, { maxSessions: requested });
-    expect(api.registerRoute).toHaveBeenCalledWith('AG-echo_agent-1', sent);
-  });
-
-  describe('route readiness', () => {
-    const unconnectedRuntime = () => {
-      const api = fakeApi();
-      const clients: FakeRouteClient[] = [];
-      const runtime = new SessionProviderRuntime({
-        api: api as unknown as ProviderSessionApi,
-        instanceId: 'AG-echo_agent-1',
-        maxSessions: 1,
-        handlers: { onExchange: () => ({}) },
-        createClient: (userId) => {
-          const client = fakeRouteClient(userId, { autoConnect: false });
-          clients.push(client);
-          return client as unknown as PubNub;
-        },
-      });
-      runtimes.push(runtime);
-      return { api, clients, runtime };
-    };
-
-    it('sends no heartbeat until the route channel is subscribed, then one at once', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-      const { api, clients, runtime } = unconnectedRuntime();
-      await runtime.start();
-
-      await vi.advanceTimersByTimeAsync(CHECKPOINT_FLUSH_MS * 3);
-      expect(api.postCheckpoint).not.toHaveBeenCalled();
-
-      clients[0].connect();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(api.postCheckpoint).toHaveBeenCalledTimes(1);
-    });
-
-    it('replaces a route that does not subscribe in time, backing off while none does', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-      const { api, clients, runtime } = unconnectedRuntime();
-      await runtime.start();
-
-      // Connect timeout (10 s), then the backoff: 1 s, 2 s, 4 s between registrations.
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(clients[0].destroy).toHaveBeenCalled();
-      expect(api.registerRoute).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(api.registerRoute).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(10_000 + 2_000);
-      expect(api.registerRoute).toHaveBeenCalledTimes(3);
-      await vi.advanceTimersByTimeAsync(10_000 + 2_000);
-      expect(api.registerRoute).toHaveBeenCalledTimes(3);
-      expect(api.postCheckpoint).not.toHaveBeenCalled();
-    });
-  });
-
-  it.each([
-    [403, 2],
-    [404, 2],
-    [429, 1],
-  ])('on a route token refresh answered %d, registers a new route %d time(s) in all', async (status, registrations) => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const api = fakeApi();
-    api.registerRoute.mockResolvedValueOnce({ ...routeGrant(), ttlMinutes: 1 });
-    api.refreshRouteToken.mockRejectedValueOnce(new ProviderApiError(status, undefined, 'refused'));
-    await startRuntime({ onExchange: () => ({}) }, { api });
-
-    // 80% of the 1-minute TTL, then the first retry backoff (5 s) for a transient answer.
-    await vi.advanceTimersByTimeAsync(48_000 + 5_000);
-
-    expect(api.registerRoute).toHaveBeenCalledTimes(registrations);
-    if (registrations === 1) expect(api.refreshRouteToken).toHaveBeenCalledTimes(2);
-  });
-
-  it('replaces the route when a token refresh answers ROUTE_LOST', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const api = fakeApi();
-    api.registerRoute.mockResolvedValueOnce({ ...routeGrant(), ttlMinutes: 1 });
-    api.refreshRouteToken.mockRejectedValueOnce(new ProviderApiError(409, 'ROUTE_LOST', 'lost'));
-    const { clients } = await startRuntime({ onExchange: () => ({}) }, { api });
-
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledWith('route1');
-    expect(api.registerRoute).toHaveBeenCalledTimes(2);
-    expect(clients[0].destroy).toHaveBeenCalled();
-    expect(clients).toHaveLength(2);
-  });
-
-  describe('on a route token denial', () => {
-    it('refreshes once and resumes the same route', async () => {
-      const { api, clients, client } = await startRuntime({ onExchange: () => ({}) });
-      api.refreshRouteToken.mockResolvedValueOnce({ pamToken: 'fresh', ttlMinutes: 60 });
-
-      client().status('PNAccessDeniedCategory');
-
-      await vi.waitFor(() => expect(client().reconnect).toHaveBeenCalledTimes(1));
-      expect(client().setToken).toHaveBeenLastCalledWith('fresh');
-      expect(api.registerRoute).toHaveBeenCalledTimes(1);
-      expect(clients).toHaveLength(1);
-    });
-
-    it('replaces the route when denied again before reconnecting, refreshing only once', async () => {
-      const { api, clients } = await startRuntime({ onExchange: () => ({}) });
-      api.refreshRouteToken.mockResolvedValue({ pamToken: 'fresh', ttlMinutes: 60 });
-
-      clients[0].status('PNAccessDeniedCategory');
-      await vi.waitFor(() => expect(clients[0].reconnect).toHaveBeenCalledTimes(1));
-      clients[0].status('PNAccessDeniedCategory');
-
-      await vi.waitFor(() => expect(api.registerRoute).toHaveBeenCalledTimes(2));
-      expect(api.refreshRouteToken).toHaveBeenCalledTimes(1);
-      expect(clients[0].destroy).toHaveBeenCalled();
-    });
-
-    it('refreshes again on a denial after the route reconnected', async () => {
-      const { api, clients } = await startRuntime({ onExchange: () => ({}) });
-      api.refreshRouteToken.mockResolvedValue({ pamToken: 'fresh', ttlMinutes: 60 });
-
-      clients[0].status('PNAccessDeniedCategory');
-      await vi.waitFor(() => expect(clients[0].reconnect).toHaveBeenCalledTimes(1));
-      clients[0].status('PNReconnectedCategory');
-      clients[0].status('PNAccessDeniedCategory');
-
-      await vi.waitFor(() => expect(clients[0].reconnect).toHaveBeenCalledTimes(2));
-      expect(api.registerRoute).toHaveBeenCalledTimes(1);
-    });
-
-    it('replaces the route when the refresh fails, ending its sessions with route_lost', async () => {
-      const onSessionClose = vi.fn();
-      const { api, clients, client, open } = await startRuntime({
-        onExchange: () => ({}),
-        onSessionClose,
-      });
-      open();
-      await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
-      api.refreshRouteToken.mockRejectedValueOnce(new ProviderApiError(403, undefined, 'revoked'));
-
-      clients[0].status('PNAccessDeniedCategory');
-
-      await vi.waitFor(() => expect(api.registerRoute).toHaveBeenCalledTimes(2));
-      expect(clients[0].destroy).toHaveBeenCalled();
-      expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'route_lost');
-    });
-  });
-
   describe('when a publish fails', () => {
     const reply = () => ({ artifacts: [{ data: 'hi', mimeType: 'text/plain' }] });
 
@@ -1012,21 +575,12 @@ describe('session provider runtime', () => {
       await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex1', 'failed', 'handler_error']]));
     });
 
-    it('fails the session, recording no outcome, when an exchange outcome cannot be published', async () => {
-      vi.useFakeTimers({ toFake: ['setInterval'] });
-      const { api, client, open } = await startRuntime({ onExchange: () => ({}) });
+    it('fails the session when an exchange outcome cannot be published', async () => {
+      const { client, open } = await startRuntime({ onExchange: () => ({}) });
       failing(client(), 'exchange_outcome', 2);
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(client().ofType('session_failed')).toHaveLength(1));
-      expect(client().ofType('session_failed')[0]).toMatchObject({ error: 'provider_error' });
-
-      vi.advanceTimersByTime(CHECKPOINT_FLUSH_MS);
-      await vi.waitFor(() =>
-        expect(checkpointedEvents(api)).toContainEqual(
-          expect.objectContaining({ type: 'session_failed', error: 'provider_error' }),
-        ),
-      );
-      expect(checkpointedEvents(api).map((e) => e.type)).not.toContain('exchange_outcome');
+      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
     });
 
     it('fails the session when session_ready cannot be published', async () => {
@@ -1034,8 +588,8 @@ describe('session provider runtime', () => {
       const { client, open } = await startRuntime({ onExchange });
       failing(client(), 'session_ready', 2);
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(client().ofType('session_failed')).toHaveLength(1));
-      expect(client().ofType('session_failed')[0]).toMatchObject({ error: 'provider_error' });
+      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
       expect(onExchange).not.toHaveBeenCalled();
     });
   });
@@ -1056,20 +610,22 @@ describe('session provider runtime', () => {
       return { timetoken: '1' };
     });
     open();
+    // The session opens once its channel is subscribed, a microtask after the offer.
+    await new Promise((r) => setTimeout(r, 0));
     client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
     await new Promise((r) => setTimeout(r, 0));
     expect(order).toEqual([]);
 
     opening.resolve();
-    await vi.waitFor(() => expect(order).toContain('session_closed'));
-    expect(order).toEqual(['onSessionClose:consumer_closed', 'session_closed']);
+    await vi.waitFor(() => expect(order).toContain('session_end'));
+    expect(order).toEqual(['onSessionClose:consumer_closed', 'session_end']);
   });
 
   it('fails a session whose onSessionOpen never returns, freeing its seat, and runs onSessionClose only if it returns', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const opening = deferred();
     const onSessionClose = vi.fn();
-    const { client } = await startRuntime(
+    const { client, offer } = await startRuntime(
       {
         onSessionOpen: (ctx) => (ctx.sessionId === 's1' ? opening.promise : undefined),
         onExchange: () => ({}),
@@ -1077,15 +633,16 @@ describe('session provider runtime', () => {
       },
       { maxSessions: 1 },
     );
-    client().deliver(sessionChannel('s1'), CONSUMER_UUID, fromConsumer('s1', 1, 'session_open'));
+    offer('s1');
+    await vi.advanceTimersByTimeAsync(0);
     client().deliver(sessionChannel('s1'), CONSUMER_UUID, fromConsumer('s1', 2, 'session_close'));
 
     await vi.advanceTimersByTimeAsync(SESSION_OPEN_TIMEOUT_MS);
-    expect(client().ofType('session_failed')).toEqual([
-      expect.objectContaining({ sessionId: 's1', error: 'provider_error' }),
+    expect(failures(client())).toEqual([
+      expect.objectContaining({ sessionId: 's1', reason: 'provider_error' }),
     ]);
     expect(onSessionClose).not.toHaveBeenCalled();
-    client().deliver(sessionChannel('s2'), CONSUMER_UUID, fromConsumer('s2', 1, 'session_open'));
+    offer('s2');
     await vi.waitFor(() =>
       expect(client().ofType('session_ready').map((m) => m.sessionId)).toEqual(['s2']),
     );
@@ -1097,157 +654,28 @@ describe('session provider runtime', () => {
         'provider_error',
       ),
     );
-    expect(client().ofType('session_closed')).toEqual([]);
+    expect(closes(client())).toEqual([]);
   });
 
   it('still runs onSessionClose when a backend notice ends a session whose close was deferred', async () => {
     const opening = deferred();
     const onSessionClose = vi.fn();
+    const onSessionOpen = vi.fn(() => opening.promise);
     const { client, open } = await startRuntime({
-      onSessionOpen: () => opening.promise,
+      onSessionOpen,
       onExchange: () => ({}),
       onSessionClose,
     });
     open();
+    await vi.waitFor(() => expect(onSessionOpen).toHaveBeenCalled());
     client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
-    client().deliver(CHANNEL, BACKEND_UUID, {
-      ...fromConsumer(SESSION, 0, 'session_failed'),
-      error: 'route_lost',
-    });
+    client().deliver(CHANNEL, BACKEND_UUID, backendEnd('failed', 'route_lost'));
 
     opening.resolve();
 
     await vi.waitFor(() => expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'route_lost'));
     expect(onSessionClose).toHaveBeenCalledTimes(1);
-    expect(client().ofType('session_closed')).toEqual([]);
-  });
-
-  it('backs off between failed token refreshes', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const api = fakeApi();
-    api.registerRoute.mockResolvedValueOnce({ ...routeGrant(), ttlMinutes: 1 });
-    api.refreshRouteToken.mockRejectedValue(new Error('503'));
-    await startRuntime({ onExchange: () => ({}) }, { api });
-
-    await vi.advanceTimersByTimeAsync(48_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledTimes(3);
-  });
-
-  it('waits out a rate-limited token refresh’s Retry-After', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const api = fakeApi();
-    api.registerRoute.mockResolvedValueOnce({ ...routeGrant(), ttlMinutes: 1 });
-    api.refreshRouteToken
-      .mockRejectedValueOnce(new ProviderApiError(429, undefined, 'rate limited', 30_000))
-      .mockResolvedValue({ pamToken: 'fresh', ttlMinutes: 60 });
-    await startRuntime({ onExchange: () => ({}) }, { api });
-
-    await vi.advanceTimersByTimeAsync(48_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledTimes(1);
-    // The 5 s backoff alone would retry here.
-    await vi.advanceTimersByTimeAsync(29_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(api.refreshRouteToken).toHaveBeenCalledTimes(2);
-    expect(api.registerRoute).toHaveBeenCalledTimes(1);
-  });
-
-  it('waits out a rate-limited route registration’s Retry-After', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const api = fakeApi();
-    api.registerRoute.mockRejectedValueOnce(
-      new ProviderApiError(429, undefined, 'rate limited', 20_000),
-    );
-    await startRuntime({ onExchange: () => ({}) }, { api });
-
-    expect(api.registerRoute).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(19_000);
-    expect(api.registerRoute).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(api.registerRoute).toHaveBeenCalledTimes(2);
-  });
-
-  describe('a session lookup the backend rate-limits', () => {
-    const rateLimited = (retryAfterMs: number) =>
-      new ProviderApiError(429, undefined, 'rate limited', retryAfterMs);
-
-    it('waits out each Retry-After without spending the lookup’s retries', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      const { api, client, open } = await startRuntime({ onExchange: () => ({}) });
-      // More rate-limited answers than the lookup has retries.
-      for (let i = 0; i < 5; i++) api.getSession.mockRejectedValueOnce(rateLimited(5_000));
-      open();
-      await vi.advanceTimersByTimeAsync(0);
-
-      for (let attempt = 1; attempt <= 5; attempt++) {
-        expect(api.getSession).toHaveBeenCalledTimes(attempt);
-        await vi.advanceTimersByTimeAsync(4_999);
-        expect(api.getSession).toHaveBeenCalledTimes(attempt);
-        await vi.advanceTimersByTimeAsync(1);
-      }
-      expect(client().ofType('session_ready')).toHaveLength(1);
-    });
-
-    it('backs off a 429 without Retry-After without spending the lookup’s retries', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      const { api, client, open } = await startRuntime({ onExchange: () => ({}) });
-      const transient = new ProviderApiError(503, undefined, 'unavailable');
-      for (const err of [transient, new ProviderApiError(429, undefined, 'rate limited'), transient, transient]) {
-        api.getSession.mockRejectedValueOnce(err);
-      }
-      open();
-      await vi.advanceTimersByTimeAsync(0);
-
-      for (const [attempt, delayMs] of [250, 30_000, 1_000, 3_000].entries()) {
-        expect(api.getSession).toHaveBeenCalledTimes(attempt + 1);
-        await vi.advanceTimersByTimeAsync(delayMs - 1);
-        expect(api.getSession).toHaveBeenCalledTimes(attempt + 1);
-        await vi.advanceTimersByTimeAsync(1);
-      }
-      expect(api.getSession).toHaveBeenCalledTimes(5);
-      expect(client().ofType('session_ready')).toHaveLength(1);
-    });
-
-    it('leaves no lookup wait pending once the runtime stops', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      const { api, runtime, open } = await startRuntime({ onExchange: () => ({}) });
-      api.getSession.mockRejectedValueOnce(rateLimited(60_000));
-      open();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(api.getSession).toHaveBeenCalledTimes(1);
-
-      await runtime.stop();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(vi.getTimerCount()).toBe(0);
-      expect(api.getSession).toHaveBeenCalledTimes(1);
-    });
-
-    it('drops session_open when the wait would outlast the consumer’s wait for session_ready', async () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      const onSessionOpen = vi.fn();
-      const { api, client, open } = await startRuntime({ onSessionOpen, onExchange: () => ({}) });
-      api.getSession.mockRejectedValueOnce(rateLimited(MAX_SESSION_READY_TIMEOUT_MS));
-      open();
-
-      await vi.advanceTimersByTimeAsync(MAX_SESSION_READY_TIMEOUT_MS * 2);
-      expect(api.getSession).toHaveBeenCalledTimes(1);
-      expect(onSessionOpen).not.toHaveBeenCalled();
-      expect(client().published).toEqual([]);
-    });
-  });
-
-  it('retries a session lookup that fails transiently', async () => {
-    const { api, client, open } = await startRuntime({ onExchange: () => ({}) });
-    api.getSession.mockRejectedValueOnce(new ProviderApiError(503, undefined, 'unavailable'));
-    open();
-    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
-    expect(api.getSession).toHaveBeenCalledTimes(2);
+    expect(closes(client())).toEqual([]);
   });
 
   it('settles canceled when the cancel arrives while an artifact is publishing', async () => {
@@ -1278,33 +706,6 @@ describe('session provider runtime', () => {
     expect(client().ofType('exchange_artifact')).toHaveLength(1);
   });
 
-  it('admits no session for a session_open from anyone but the manifest consumer', async () => {
-    const { client } = await startRuntime({ onExchange: () => ({}) }, { maxSessions: 1 });
-    client().deliver(sessionChannel('s1'), 'uuid-intruder', fromConsumer('s1', 1, 'session_open'));
-    await new Promise((r) => setTimeout(r, 0));
-    client().deliver(sessionChannel('s2'), CONSUMER_UUID, fromConsumer('s2', 1, 'session_open'));
-    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
-    expect(client().ofType('session_ready')[0]).toMatchObject({ sessionId: 's2' });
-    expect(client().ofType('session_failed')).toEqual([]);
-  });
-
-  it.each([0, -1, '1', undefined])(
-    'admits no session for a session_open with seq %j, which the session would drop',
-    async (seq) => {
-      const { api, client } = await startRuntime({ onExchange: () => ({}) }, { maxSessions: 1 });
-      client().deliver(sessionChannel('s1'), CONSUMER_UUID, {
-        ...fromConsumer('s1', 1, 'session_open'),
-        seq,
-      });
-      await vi.waitFor(() => expect(api.getSession).toHaveBeenCalledWith('s1'));
-      await new Promise((r) => setTimeout(r, 0));
-      client().deliver(sessionChannel('s2'), CONSUMER_UUID, fromConsumer('s2', 1, 'session_open'));
-      await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
-      expect(client().ofType('session_ready')[0]).toMatchObject({ sessionId: 's2' });
-      expect(client().ofType('session_failed')).toEqual([]);
-    },
-  );
-
   describe('when an exchange outcome is not delivered', () => {
     const holdThenFailOutcomes = (client: FakeRouteClient) => {
       const release = deferred();
@@ -1327,9 +728,9 @@ describe('session provider runtime', () => {
       client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
       release.resolve();
 
-      await vi.waitFor(() => expect(client().ofType('session_failed')).toHaveLength(1));
-      expect(client().ofType('session_failed')[0]).toMatchObject({ error: 'provider_error' });
-      expect(client().ofType('session_closed')).toEqual([]);
+      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
+      expect(closes(client())).toEqual([]);
     });
 
     it('fails a close whose canceled outcome cannot be published', async () => {
@@ -1339,9 +740,9 @@ describe('session provider runtime', () => {
       await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
       client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
 
-      await vi.waitFor(() => expect(client().ofType('session_failed')).toHaveLength(1));
-      expect(client().ofType('session_failed')[0]).toMatchObject({ error: 'provider_error' });
-      expect(client().ofType('session_closed')).toEqual([]);
+      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
+      expect(closes(client())).toEqual([]);
     });
 
     it('does not retry the publish once a backend notice ends the session', async () => {
@@ -1355,15 +756,343 @@ describe('session provider runtime', () => {
       const release = holdThenFailOutcomes(client());
       open({ exchangeId: 'ex1', requestParts: [] });
       await vi.waitFor(() => expect(outcomeAttempts(client())).toBe(1));
-      client().deliver(CHANNEL, BACKEND_UUID, {
-        ...fromConsumer(SESSION, 0, 'session_failed'),
-        error: 'route_lost',
-      });
+      client().deliver(CHANNEL, BACKEND_UUID, backendEnd('failed', 'route_lost'));
       await vi.waitFor(() => expect(reasons).toEqual(['route_lost']));
       release.resolve();
       await new Promise((r) => setTimeout(r, 20));
 
       expect(outcomeAttempts(client())).toBe(1);
     });
+  });
+});
+
+describe('instance sessions', () => {
+  it('runs each session on its own client, as the instance id, with that session’s token, on its channel only', async () => {
+    const clients: FakeRouteClient[] = [];
+    const runtime = new InstanceSessions({
+      maxSessions: 4,
+      handlers: { onExchange: () => ({}) },
+      createClient: () => {
+        const client = fakeRouteClient(INSTANCE_ID);
+        clients.push(client);
+        return client as unknown as PubNub;
+      },
+    });
+    runtimes.push(runtime);
+    runtime.receive(sessionNew('s1'));
+    runtime.receive(sessionNew('s2'));
+    await vi.waitFor(() => expect(clients.map((c) => c.ofType('session_ready').length)).toEqual([1, 1]));
+
+    expect(clients.map((c) => c.userId)).toEqual([INSTANCE_ID, INSTANCE_ID]);
+    expect(clients.map((c) => c.setToken.mock.calls)).toEqual([[['token-s1']], [['token-s2']]]);
+    expect(clients.map((c) => c.subscribe.mock.calls)).toEqual([
+      [[{ channels: ['sess.s1'] }]],
+      [[{ channels: ['sess.s2'] }]],
+    ]);
+    expect(clients[0].published.every((p) => p.channel === 'sess.s1')).toBe(true);
+  });
+
+  it('releases a session’s client once the session ends', async () => {
+    const { client, open } = await startRuntime({ onExchange: () => ({}) });
+    open();
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
+    await vi.waitFor(() => expect(client().destroy).toHaveBeenCalledTimes(1));
+    expect(client().unsubscribeAll).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no channel', { channel: undefined }],
+    ['no token', { pamToken: '' }],
+    ['no creator', { creatorId: undefined }],
+    ['a zero TTL', { ttlMinutes: 0 }],
+    ['another type', { type: 'SessionManifest' }],
+    ['an org id that is not a string or null', { orgId: 7 }],
+  ])('ignores an offer with %s', async (_what, fields) => {
+    const { client, created, offer } = await startRuntime({ onExchange: () => ({}) });
+    offer(SESSION, fields);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(created).toEqual([]);
+    expect(client().published).toEqual([]);
+  });
+
+
+
+  it('opens a session once however often it is offered, and not again after it ends', async () => {
+    const onSessionOpen = vi.fn();
+    const { client, offer } = await startRuntime({ onSessionOpen, onExchange: () => ({}) });
+    offer(SESSION);
+    offer(SESSION);
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
+    await vi.waitFor(() => expect(closes(client())).toHaveLength(1));
+    offer(SESSION);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onSessionOpen).toHaveBeenCalledTimes(1);
+    expect(client().ofType('session_ready')).toHaveLength(1);
+  });
+
+  it('acts only on the creator’s exchanges and close, and on no one’s ending but the backend’s', async () => {
+    const onExchange = vi.fn(() => ({}));
+    const { client, open } = await startRuntime({ onExchange });
+    open();
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+    client().deliver(CHANNEL, 'uuid-intruder', exchangeMsg(1, 'ex1'));
+    client().deliver(CHANNEL, 'uuid-intruder', fromConsumer(SESSION, 2, 'session_close'));
+    client().deliver(CHANNEL, CONSUMER_UUID, backendEnd('failed', 'route_lost'));
+    client().deliver(CHANNEL, 'uuid-intruder', backendEnd('failed', 'route_lost'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(onExchange).not.toHaveBeenCalled();
+
+    client().deliver(CHANNEL, CONSUMER_UUID, exchangeMsg(1, 'ex2'));
+    await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex2', 'completed', undefined]]));
+    expect(client().ofType('session_end')).toEqual([]);
+  });
+
+  it('ends with the last turn’s outcome as the session’s result', async () => {
+    const { client, open } = await startRuntime({ onExchange: () => new Promise(() => {}) });
+    open({ exchangeId: 'ex1', requestParts: [] });
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
+    await vi.waitFor(() => expect(closes(client())).toHaveLength(1));
+    expect(closes(client())[0]).toMatchObject({
+      type: 'session_end',
+      sessionId: SESSION,
+      state: 'closed',
+      reason: 'consumer_closed',
+      result: 'canceled',
+    });
+  });
+
+  it('ends without a result when no turn ran', async () => {
+    const { client, open } = await startRuntime({ onExchange: () => ({}) });
+    open();
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
+    await vi.waitFor(() => expect(closes(client())).toHaveLength(1));
+    expect(closes(client())[0]).not.toHaveProperty('result');
+  });
+
+  it('fails a session whose channel does not subscribe in time, without opening it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const onSessionOpen = vi.fn();
+    const client = fakeRouteClient(INSTANCE_ID, { autoConnect: false });
+    const runtime = new InstanceSessions({
+      maxSessions: 1,
+      handlers: { onSessionOpen, onExchange: () => ({}) },
+      createClient: () => client as unknown as PubNub,
+    });
+    runtimes.push(runtime);
+    runtime.receive(sessionNew(SESSION));
+    await vi.advanceTimersByTimeAsync(SESSION_CONNECT_TIMEOUT_MS);
+    expect(failures(client)).toEqual([expect.objectContaining({ reason: 'provider_error' })]);
+    expect(onSessionOpen).not.toHaveBeenCalled();
+    expect(runtime.openSessionCount).toBe(0);
+  });
+
+  it('reports the open session count as sessions open and end', async () => {
+    const counts: number[] = [];
+    const { client, offer } = await startRuntime(
+      { onExchange: () => ({}) },
+      { onSessionCountChange: (count) => counts.push(count) },
+    );
+    offer('s1');
+    offer('s2');
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(2));
+    client().deliver(sessionChannel('s1'), CONSUMER_UUID, fromConsumer('s1', 1, 'session_close'));
+    await vi.waitFor(() => expect(counts).toEqual([1, 2, 1]));
+  });
+
+  it('closes every session provider_closed on a graceful stop, resolving once all have ended', async () => {
+    const reasons: string[] = [];
+    const { runtime, client, offer } = await startRuntime({
+      onExchange: () => ({}),
+      onSessionClose: (_ctx, reason) => {
+        reasons.push(reason);
+      },
+    });
+    offer('s1');
+    offer('s2');
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(2));
+    await runtime.closeSessions();
+    expect(closes(client()).map((m) => [m.sessionId, m.reason])).toEqual([
+      ['s1', 'provider_closed'],
+      ['s2', 'provider_closed'],
+    ]);
+    expect(reasons).toEqual(['provider_closed', 'provider_closed']);
+    expect(runtime.openSessionCount).toBe(0);
+  });
+
+  it('on a hard stop ends its sessions locally, publishing nothing, and takes no new ones', async () => {
+    const reasons: string[] = [];
+    const { runtime, client, created, open, offer } = await startRuntime({
+      onExchange: () => ({}),
+      onSessionClose: (_ctx, reason) => {
+        reasons.push(reason);
+      },
+    });
+    open();
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+    runtime.stop();
+    await vi.waitFor(() => expect(reasons).toEqual(['route_lost']));
+    offer('s2');
+    expect(client().ofType('session_end')).toEqual([]);
+    expect(created).toHaveLength(1);
+  });
+
+  it('reports an instance_ended from the backend', async () => {
+    const onInstanceEnded = vi.fn();
+    const runtime = new InstanceSessions({
+      maxSessions: 1,
+      handlers: { onExchange: () => ({}) },
+      createClient: () => fakeRouteClient(INSTANCE_ID) as unknown as PubNub,
+      onInstanceEnded,
+    });
+    runtimes.push(runtime);
+    runtime.receive({ type: 'instance_ended' });
+    expect(onInstanceEnded).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a session_end that cannot be published, then ends', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { client, open } = await startRuntime({ onExchange: () => ({}) });
+    open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client().ofType('session_ready')).toHaveLength(1);
+    // Two publish attempts per round: the first two rounds fail.
+    failing(client(), 'session_end', 4);
+    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
+
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(closes(client())).toEqual([expect.objectContaining({ reason: 'consumer_closed' })]);
+    expect(client().destroy).toHaveBeenCalled();
+  });
+
+  describe.each([
+    ['the instance stops', (r: InstanceSessions) => r.stop()],
+    [
+      'the backend ends the session',
+      (_r: InstanceSessions, c: FakeRouteClient) => c.deliver(CHANNEL, BACKEND_UUID, backendEnd('failed', 'route_lost')),
+    ],
+    ['its token is refused', (_r: InstanceSessions, c: FakeRouteClient) => c.status('PNAccessDeniedCategory')],
+  ] as const)('when %s while a session_end waits to be retried', (_name, end) => {
+    it('cancels the wait, leaving no timer behind', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const { runtime, client, open } = await startRuntime({ onExchange: () => ({}) });
+      open();
+      await vi.advanceTimersByTimeAsync(0);
+      failing(client(), 'session_end', Number.POSITIVE_INFINITY);
+      client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+      end(runtime, client());
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(vi.getTimerCount()).toBe(0);
+      expect(client().destroy).toHaveBeenCalled();
+    });
+  });
+
+  it('honours a close the creator published before the session’s channel was subscribed', async () => {
+    const onSessionOpen = vi.fn();
+    const { client, offer } = await startRuntime({ onSessionOpen, onExchange: () => ({}) });
+    client().history[CHANNEL] = [
+      { uuid: CONSUMER_UUID, message: fromConsumer(SESSION, 1, 'session_close'), timetoken: '1' },
+    ];
+
+    offer(SESSION);
+
+    await vi.waitFor(() => expect(closes(client())).toHaveLength(1));
+    expect(closes(client())[0]).toMatchObject({ reason: 'consumer_closed' });
+    expect(onSessionOpen).not.toHaveBeenCalled();
+    expect(client().ofType('session_ready')).toEqual([]);
+  });
+
+  it('ends a session locally when its token is refused, releasing its client', async () => {
+    const reasons: string[] = [];
+    const { client, open } = await startRuntime({
+      onExchange: () => ({}),
+      onSessionClose: (_ctx, reason) => {
+        reasons.push(reason);
+      },
+    });
+    open();
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+
+    client().status('PNAccessDeniedCategory');
+
+    await vi.waitFor(() => expect(reasons).toEqual(['session_access_revoked']));
+    await vi.waitFor(() => expect(client().destroy).toHaveBeenCalled());
+  });
+
+  it('refuses an offer that arrives while it drains', async () => {
+    const onSessionOpen = vi.fn();
+    const { runtime, client, offer } = await startRuntime({ onSessionOpen, onExchange: () => ({}) });
+    await runtime.closeSessions();
+
+    offer(SESSION);
+
+    await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+    expect(failures(client())[0]).toMatchObject({ reason: 'provider_at_capacity' });
+    expect(onSessionOpen).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unsent ending and its client through a long outage, and publishes it once it can', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { client, open } = await startRuntime({ onExchange: () => ({}) });
+    open();
+    await vi.advanceTimersByTimeAsync(0);
+    failing(client(), 'session_end', 40);
+    client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(closes(client())).toEqual([]);
+    expect(client().destroy).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(closes(client())).toEqual([expect.objectContaining({ reason: 'consumer_closed' })]);
+    expect(client().destroy).toHaveBeenCalled();
+  });
+
+  it('publishes no second ending for a repeated offer while it drains, held or ended', async () => {
+    const closing = deferred();
+    const { runtime, client, offer } = await startRuntime({
+      onExchange: () => ({}),
+      onSessionClose: () => closing.promise,
+    });
+    offer('s1');
+    offer('s2');
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(2));
+    client().deliver(sessionChannel('s2'), CONSUMER_UUID, fromConsumer('s2', 1, 'session_close'));
+    closing.resolve();
+    await vi.waitFor(() => expect(closes(client())).toHaveLength(1));
+    const draining = runtime.closeSessions();
+
+    offer('s1');
+    offer('s2');
+    await draining;
+
+    const ends = client().ofType('session_end').map((m) => [m.sessionId, m.state, m.reason]);
+    expect(ends).toEqual([
+      ['s2', 'closed', 'consumer_closed'],
+      ['s1', 'closed', 'provider_closed'],
+    ]);
+  });
+
+  it('acts on no managed-wire ending from the backend, only on session_end', async () => {
+    const { client, open } = await startRuntime({ onExchange: () => ({}) });
+    open();
+    await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+
+    client().deliver(CHANNEL, BACKEND_UUID, { type: 'session_closed', sessionId: SESSION, seq: 0, reason: 'idle_timeout' });
+    client().deliver(CHANNEL, BACKEND_UUID, { type: 'session_failed', sessionId: SESSION, seq: 0, error: 'route_lost' });
+    client().deliver(CHANNEL, CONSUMER_UUID, exchangeMsg(1, 'ex1'));
+    await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex1', 'completed', undefined]]));
+
+    client().deliver(CHANNEL, BACKEND_UUID, backendEnd('failed', 'route_lost'));
+    await vi.waitFor(() => expect(client().destroy).toHaveBeenCalled());
+    expect(client().ofType('session_end')).toEqual([]);
   });
 });

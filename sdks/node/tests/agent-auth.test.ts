@@ -119,7 +119,7 @@ describe('AgentAuth', () => {
 
     it('throws a non-fatal Error (NOT AgentAuthFatalError) on a transient connect failure', async () => {
       // A 5xx (or any failure without a fatal code) is retryable and MUST stay
-      // non-blocking — the caller only exits on AgentAuthFatalError. BLOCKS-553.
+      // non-blocking — the caller only exits on AgentAuthFatalError.
       fetchSpy.mockResolvedValueOnce({
         ok: false,
         status: 503,
@@ -303,6 +303,46 @@ describe('AgentAuth', () => {
       expect(reRegUrl).toBe(`${TEST_BASE_URL}/api/v1/auth/agent/connect`);
     });
 
+    it('re-connects with the instanceId the first connect was minted', async () => {
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => registrationResponse({ instanceId: 'AG-test_agent-minted' }),
+      });
+      const auth = new AgentAuth(TEST_API_KEY, TEST_BASE_URL);
+      const { instanceId: _own, ...sessionWirePayload } = TEST_REGISTRATION_PAYLOAD;
+      await auth.init(sessionWirePayload);
+
+      fetchSpy.mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: 'Refresh token invalid', code: 'REFRESH_TOKEN_INVALID' }),
+      });
+      fetchSpy.mockResolvedValueOnce({ ok: true, json: async () => registrationResponse() });
+      await auth.refresh();
+
+      expect(JSON.parse(fetchSpy.mock.calls[0][1].body)).not.toHaveProperty('instanceId');
+      expect(JSON.parse(fetchSpy.mock.calls[2][1].body).instanceId).toBe('AG-test_agent-minted');
+    });
+
+    it('shuts down when a re-connect is refused as INSTANCE_ID_NOT_MINTED', async () => {
+      fetchSpy.mockResolvedValueOnce({ ok: true, json: async () => registrationResponse() });
+      const auth = new AgentAuth(TEST_API_KEY, TEST_BASE_URL);
+      await auth.init(TEST_REGISTRATION_PAYLOAD);
+
+      fetchSpy.mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: 'Refresh token invalid', code: 'REFRESH_TOKEN_INVALID' }),
+      });
+      fetchSpy.mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        json: async () => ({ error: 'not issued', code: 'INSTANCE_ID_NOT_MINTED' }),
+      });
+
+      await expect(auth.refresh()).rejects.toBeInstanceOf(AgentAuthFatalError);
+    });
+
     it('throws AgentAuthFatalError on AGENT_FORCED_OFFLINE without re-registering', async () => {
       // init (registration)
       fetchSpy.mockResolvedValueOnce({
@@ -441,6 +481,84 @@ describe('AgentAuth', () => {
   // ==========================================================================
   // authenticatedFetch() — adds bearer token, retries on 401
   // ==========================================================================
+
+  describe('renewControlToken()', () => {
+    const MINTED = 'AG-test_agent-00000000-0000-4000-8000-000000000000';
+    const refreshed = (body: Record<string, unknown> = {}) => ({
+      ok: true,
+      json: async () => ({ accessToken: 'jwt-2', refreshToken: 'rt-2', expiresIn: 60, ...body }),
+    });
+
+    async function connected() {
+      fetchSpy.mockResolvedValueOnce({ ok: true, json: async () => registrationResponse() });
+      const auth = new AgentAuth(TEST_API_KEY, TEST_BASE_URL);
+      await auth.init(TEST_REGISTRATION_PAYLOAD);
+      const tokens: unknown[] = [];
+      auth.onControlToken((t) => tokens.push(t));
+      return { auth, tokens };
+    }
+
+    const bodyOf = (call: number) => JSON.parse(fetchSpy.mock.calls[call][1].body as string);
+
+    it('names the instance in the refresh and hands the renewed token to the listener', async () => {
+      const { auth, tokens } = await connected();
+      fetchSpy.mockResolvedValueOnce(refreshed({ pamToken: 'inst-2', pamTokenTtlMinutes: 1440 }));
+
+      await expect(auth.renewControlToken(MINTED)).resolves.toBe(true);
+
+      expect(bodyOf(1)).toEqual({ refreshToken: 'rt-token-1', instanceId: MINTED });
+      expect(tokens).toEqual([{ pamToken: 'inst-2', ttlMinutes: 1440 }]);
+    });
+
+    it('resolves false when the refresh brings no renewable token, and a plain refresh names no instance', async () => {
+      const { auth, tokens } = await connected();
+      fetchSpy.mockResolvedValueOnce(refreshed({ pamToken: 'thirty-day' }));
+      fetchSpy.mockResolvedValueOnce(refreshed());
+
+      await expect(auth.renewControlToken(MINTED)).resolves.toBe(false);
+      await auth.refresh();
+
+      expect(tokens).toEqual([]);
+      expect(bodyOf(2)).toEqual({ refreshToken: 'rt-2' });
+    });
+
+    it('hands over the token of the re-connect a rejected refresh token falls back to', async () => {
+      const { auth, tokens } = await connected();
+      fetchSpy.mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: 'invalid', code: 'REFRESH_TOKEN_INVALID' }),
+      });
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => registrationResponse({ pamToken: 'inst-3', pamTokenTtlMinutes: 1440 }),
+      });
+
+      await expect(auth.renewControlToken(MINTED)).resolves.toBe(true);
+
+      expect(fetchSpy.mock.calls[2][0]).toBe(`${TEST_BASE_URL}/api/v1/auth/agent/connect`);
+      expect(tokens).toEqual([{ pamToken: 'inst-3', ttlMinutes: 1440 }]);
+    });
+
+    it('waits out an in-flight plain refresh instead of sharing it', async () => {
+      const { auth } = await connected();
+      let release!: () => void;
+      fetchSpy.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = () => resolve(refreshed());
+        }),
+      );
+      fetchSpy.mockResolvedValueOnce(refreshed({ pamToken: 'inst-2', pamTokenTtlMinutes: 1440 }));
+
+      const plain = auth.refresh();
+      const renewal = auth.renewControlToken(MINTED);
+      release();
+      await plain;
+
+      await expect(renewal).resolves.toBe(true);
+      expect(bodyOf(2)).toEqual({ refreshToken: 'rt-2', instanceId: MINTED });
+    });
+  });
 
   describe('authenticatedFetch()', () => {
     it('adds Authorization header to requests', async () => {

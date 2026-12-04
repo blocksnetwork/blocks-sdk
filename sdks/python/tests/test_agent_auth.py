@@ -34,11 +34,13 @@ def _mock_registration_response(
     refresh_token: str = "rt-xyz",
     expires_in: int = 60,
     agent_name: str = "echo",
+    instance_id: str = "AG-echo-1",
 ):
     """Create a mock urlopen that returns a registration response with tokens."""
     resp_data = {
         "agentName": agent_name,
         "name": agent_name,
+        "instanceId": instance_id,
         "accessToken": access_token,
         "refreshToken": refresh_token,
         "expiresIn": expires_in,
@@ -167,7 +169,7 @@ class TestAgentAuthExchange:
             return _mock_registration_response()(req, **kwargs)
 
         auth = AgentAuth(api_key="bk_testkey", base_url="http://localhost:8080")
-        payload = {"agentName": "echo"}
+        payload = {"agentName": "echo", "instanceId": "AG-echo-1"}
         with patch("urllib.request.urlopen", side_effect=mock_urlopen):
             auth.init(registration_payload=payload)
             auth.init()  # No payload -- reuses stored
@@ -194,7 +196,7 @@ class TestAgentAuthExchange:
 
         A 5xx / no-fatal-code response must NOT raise AgentAuthFatalError,
         so it stays non-blocking and the caller does not terminate the
-        process. BLOCKS-553.
+        process.
         """
         auth = AgentAuth(api_key="bk_ok", base_url="http://localhost:8080")
         with patch(
@@ -316,6 +318,47 @@ class TestAgentAuthRefresh:
 
         assert captured_body["agentName"] == "echo"
         assert captured_body["instanceId"] == "AG-echo-1"
+
+    def test_re_connection_resends_the_minted_instance_id(self) -> None:
+        """A connect that sent no instanceId resends the minted one on re-connection."""
+        auth = AgentAuth(api_key="bk_test", base_url="http://localhost:8080")
+        bodies: list = []
+
+        def mock_urlopen(req, **kwargs):
+            if "/auth/agent/connect" in req.full_url:
+                bodies.append(json.loads(req.data.decode("utf-8")))
+                return _mock_registration_response(instance_id="AG-echo-minted")(req, **kwargs)
+            return _mock_error_response(
+                401,
+                {"error": "Refresh token invalid", "code": ERROR_CODE_REFRESH_TOKEN_INVALID},
+            )(req, **kwargs)
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            auth.init(registration_payload={"agentName": "echo"})
+            auth.refresh()
+
+        assert "instanceId" not in bodies[0]
+        assert bodies[1]["instanceId"] == "AG-echo-minted"
+
+    def test_re_connection_refused_as_not_minted_is_fatal(self) -> None:
+        """A re-connect whose stored minted id the backend no longer has must shut down."""
+        auth = AgentAuth(api_key="bk_test", base_url="http://localhost:8080")
+        auth._refresh_token = "old-rt"
+        auth._registration_payload = {"agentName": "echo", "instanceId": "AG-echo-minted"}
+
+        def mock_urlopen(req, **kwargs):
+            if "/auth/agent/connect" in req.full_url:
+                return _mock_error_response(
+                    400, {"error": "not issued", "code": "INSTANCE_ID_NOT_MINTED"}
+                )(req, **kwargs)
+            return _mock_error_response(
+                401,
+                {"error": "Refresh token invalid", "code": ERROR_CODE_REFRESH_TOKEN_INVALID},
+            )(req, **kwargs)
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            with pytest.raises(AgentAuthFatalError, match="restart the instance"):
+                auth.refresh()
 
     def test_refresh_raises_fatal_on_api_key_invalid(self) -> None:
         """When refresh returns API_KEY_INVALID, raises AgentAuthFatalError."""
@@ -666,3 +709,121 @@ class TestNoLegacyEndpoints:
         assert "/agent/token" not in captured_urls[0]
         assert "/registry/agents" not in captured_urls[0]
         assert "/auth/agent/connect" in captured_urls[0]
+
+
+# ---------------------------------------------------------------------------
+# Control token renewal
+# ---------------------------------------------------------------------------
+
+
+def _json_response(data: dict, status: int = 200):
+    resp = MagicMock()
+    resp.read.return_value = json.dumps(data).encode("utf-8")
+    resp.status = status
+    resp.__enter__ = lambda s: s
+    resp.__exit__ = MagicMock(return_value=False)
+    return resp
+
+
+def _refreshed_auth() -> AgentAuth:
+    auth = AgentAuth(api_key="bk_test", base_url="http://localhost:8080")
+    auth._access_token = "old-jwt"
+    auth._refresh_token = "old-rt"
+    auth._registration_payload = {"agentName": "echo", "instanceId": "inst-1"}
+    return auth
+
+
+class TestControlTokenRenewal:
+    def test_renewal_sends_instance_id_and_hands_the_token_to_the_listener(self) -> None:
+        auth = _refreshed_auth()
+        received = []
+        auth.on_control_token(received.append)
+        bodies = []
+
+        def mock_urlopen(req, **kwargs):
+            bodies.append(json.loads(req.data))
+            return _json_response({
+                "accessToken": "new-jwt", "refreshToken": "new-rt",
+                "pamToken": "ctl-24h", "pamTokenTtlMinutes": 1440,
+            })
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            assert auth.renew_control_token("inst-1") is True
+
+        assert bodies == [{"refreshToken": "old-rt", "instanceId": "inst-1"}]
+        assert [(t.pam_token, t.ttl_minutes) for t in received] == [("ctl-24h", 1440)]
+        assert auth.get_access_token() == "new-jwt"
+
+    @pytest.mark.parametrize(
+        "extra",
+        [{}, {"pamToken": "ctl"}, {"pamToken": "ctl", "pamTokenTtlMinutes": 0},
+         {"pamToken": "", "pamTokenTtlMinutes": 1440}],
+    )
+    def test_renewal_without_a_control_token_returns_false(self, extra: dict) -> None:
+        auth = _refreshed_auth()
+        received = []
+        auth.on_control_token(received.append)
+        response = {"accessToken": "new-jwt", "refreshToken": "new-rt", **extra}
+
+        with patch("urllib.request.urlopen", side_effect=lambda req, **kw: _json_response(response)):
+            assert auth.renew_control_token("inst-1") is False
+
+        assert received == []
+
+    def test_plain_refresh_sends_no_instance_id(self) -> None:
+        auth = _refreshed_auth()
+        bodies = []
+
+        def mock_urlopen(req, **kwargs):
+            bodies.append(json.loads(req.data))
+            return _json_response({"accessToken": "new-jwt", "refreshToken": "new-rt"})
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            auth.refresh()
+
+        assert bodies == [{"refreshToken": "old-rt"}]
+
+    def test_rejected_refresh_token_reconnects_and_hands_over_the_connects_token(self) -> None:
+        auth = _refreshed_auth()
+        received = []
+        auth.on_control_token(received.append)
+        urls = []
+
+        def mock_urlopen(req, **kwargs):
+            urls.append(req.full_url)
+            if req.full_url.endswith("/refresh"):
+                return _mock_error_response(
+                    401, {"error": "invalid", "code": ERROR_CODE_REFRESH_TOKEN_INVALID},
+                )(req, **kwargs)
+            return _json_response({
+                "accessToken": "reinit-jwt", "refreshToken": "reinit-rt",
+                "instanceId": "inst-1", "pamToken": "ctl-new", "pamTokenTtlMinutes": 1440,
+            }, status=201)
+
+        with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+            assert auth.renew_control_token("inst-1") is True
+
+        assert [u.rsplit("/", 1)[-1] for u in urls] == ["refresh", "connect"]
+        assert [t.pam_token for t in received] == ["ctl-new"]
+
+    def test_first_connect_does_not_call_the_listener(self) -> None:
+        auth = AgentAuth(api_key="bk_test", base_url="http://localhost:8080")
+        received = []
+        auth.on_control_token(received.append)
+        response = {
+            "accessToken": "jwt", "refreshToken": "rt", "instanceId": "inst-1",
+            "pamToken": "ctl", "pamTokenTtlMinutes": 1440,
+        }
+
+        with patch("urllib.request.urlopen", side_effect=lambda req, **kw: _json_response(response, 201)):
+            auth.init({"agentName": "echo"})
+
+        assert received == []
+
+    def test_renewal_raises_fatal_on_forced_offline(self) -> None:
+        auth = _refreshed_auth()
+        offline = _mock_error_response(403, {"error": "off", "code": ERROR_CODE_AGENT_FORCED_OFFLINE})
+
+        with patch("urllib.request.urlopen", side_effect=offline):
+            with pytest.raises(AgentAuthFatalError):
+                auth.renew_control_token("inst-1")

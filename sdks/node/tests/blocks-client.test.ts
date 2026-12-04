@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   BlocksClient,
   SessionBackpressureError,
   SessionError,
   SessionFailedError,
+  SessionAgentBusyError,
   SessionNoRouteError,
   SessionPaidAgentError,
   SessionsDisabledError,
@@ -94,34 +95,39 @@ function connect(pn = latest()) {
   for (const l of pn.listeners) l.status?.({ category: 'PNConnectedCategory' });
 }
 
-let providerSeq = 0;
-function fromProvider(fields: Record<string, unknown>, pn = latest()) {
-  const message = {
-    protocolVersion: '2026-05-01',
-    sessionId: OPENED.sessionId,
-    seq: ++providerSeq,
-    ...fields,
-  };
+function deliver(publisher: string, message: Record<string, unknown>, timetoken?: string, pn = latest()) {
   for (const l of pn.listeners) {
-    l.message?.({
-      channel: OPENED.sessionChannel,
-      publisher: OPENED.providerTransportUuid,
-      timetoken: String(17000000000000000n + BigInt(message.seq as number)),
-      message,
-    });
+    l.message?.({ channel: OPENED.sessionChannel, publisher, timetoken, message });
   }
 }
 
-function fromBackend(fields: Record<string, unknown>, pn = latest()) {
-  const message = { protocolVersion: '2026-05-01', sessionId: OPENED.sessionId, seq: 0, ...fields };
-  for (const l of pn.listeners) {
-    l.message?.({
-      channel: OPENED.sessionChannel,
-      publisher: OPENED.backendTransportUuid,
-      message,
-    });
-  }
+const envelope = (fields: Record<string, unknown>) => ({
+  protocolVersion: '2026-05-01',
+  sessionId: OPENED.sessionId,
+  ...fields,
+});
+
+const timetokenOf = (seq: number) => String(17000000000000000n + BigInt(seq));
+
+let providerSeq = 0;
+function fromProvider(fields: Record<string, unknown>, pn = latest()) {
+  const seq = ++providerSeq;
+  deliver(OPENED.providerTransportUuid, envelope({ seq, ...fields }), timetokenOf(seq), pn);
 }
+
+/** A backend notice carries no `seq` unless `fields` gives one, as a managed session's `seq: 0` does. */
+function fromBackend(fields: Record<string, unknown>, pn = latest()) {
+  deliver(OPENED.backendTransportUuid, envelope(fields), undefined, pn);
+}
+
+const providerMessage = (seq: number, fields: Record<string, unknown>) => ({
+  timetoken: timetokenOf(seq),
+  uuid: OPENED.providerTransportUuid,
+  message: envelope({ seq, ...fields }),
+});
+
+const onlyOpenRequested = () =>
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://api.test/api/v1/sessions']);
 
 const published = (pn = latest()) =>
   pn.publish.mock.calls.map(([p]) => (p as { message: Record<string, unknown> }).message);
@@ -160,7 +166,7 @@ afterEach(() => {
 });
 
 describe('BlocksClient.openSession', () => {
-  it('opens on the backend, connects as the issued UUID, and publishes session_open only once connected', async () => {
+  it('opens on the backend, connects as the issued UUID, and publishes nothing before the instance is ready', async () => {
     const client = await createClient();
     const opening = client.openSession('echo-agent', { idempotencyKey: 'k1' });
     await flush();
@@ -184,25 +190,12 @@ describe('BlocksClient.openSession', () => {
     expect(pn.config.userId).toBe(OPENED.consumerTransportUuid);
     expect(pn.setToken).toHaveBeenCalledWith(OPENED.pamToken);
     expect(pn.subscribe).toHaveBeenCalledWith({ channels: [OPENED.sessionChannel] });
-    expect(pn.publish).not.toHaveBeenCalled();
+    expect(pn.fetchMessages).not.toHaveBeenCalled();
 
     connect();
     await flush();
-    expect(pn.publish).toHaveBeenCalledWith(
-      expect.objectContaining({
-        channel: OPENED.sessionChannel,
-        storeInHistory: true,
-        meta: { sessionId: OPENED.sessionId, protocolVersion: '2026-05-01' },
-      }),
-    );
-    expect(published()).toEqual([
-      expect.objectContaining({ type: 'session_open', sessionId: OPENED.sessionId, seq: 1 }),
-    ]);
-    expect(published()[0]).not.toHaveProperty('exchange');
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://api.test/api/v1/sessions/ses1/beacons',
-      expect.objectContaining({ body: JSON.stringify({ beacon: 'opened' }) }),
-    );
+    expect(pn.fetchMessages).toHaveBeenCalledTimes(1);
+    expect(pn.fetchMessages.mock.calls[0][0]).toMatchObject({ channels: [OPENED.sessionChannel] });
 
     let resolved = false;
     void opening.then(() => (resolved = true));
@@ -213,6 +206,35 @@ describe('BlocksClient.openSession', () => {
     const session = await opening;
     expect(session.sessionId).toBe(OPENED.sessionId);
     expect(session.state).toBe('ready');
+    expect(pn.publish).not.toHaveBeenCalled();
+    onlyOpenRequested();
+  });
+
+  it('opens on a session_ready the instance published before the subscription connected', async () => {
+    const client = await createClient();
+    const opening = client.openSession('echo-agent');
+    await flush();
+    latest().fetchMessages.mockResolvedValueOnce({
+      channels: { [OPENED.sessionChannel]: [providerMessage(1, { type: 'session_ready' })] },
+    });
+    providerSeq = 1;
+
+    connect();
+
+    await expect(opening).resolves.toMatchObject({ state: 'ready' });
+  });
+
+  it('still opens on a live session_ready when the History read at open fails', async () => {
+    const client = await createClient();
+    const opening = client.openSession('echo-agent');
+    await flush();
+    latest().fetchMessages.mockRejectedValueOnce(new Error('history 503'));
+    connect();
+    await flush();
+
+    fromProvider({ type: 'session_ready' });
+
+    await expect(opening).resolves.toMatchObject({ state: 'ready' });
   });
 
   it.each([
@@ -229,19 +251,74 @@ describe('BlocksClient.openSession', () => {
     expect(pubnubs).toHaveLength(0);
   });
 
+  describe('an open every instance is too full to take', () => {
+    const busy = () => json(503, { error: 'full', code: 'SESSION_AGENT_BUSY' });
+    const opens = () =>
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/v1/sessions')).length;
+
+    it('retries after about 1, 2 and 4 s, then rejects with SessionAgentBusyError', async () => {
+      vi.useFakeTimers();
+      const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+      onTestFinished(() => random.mockRestore());
+      openResponse = busy;
+      const client = await createClient();
+      const err = client.openSession('echo-agent', { readyTimeoutMs: 60_000 }).catch((e: unknown) => e);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(opens()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(opens()).toBe(2);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(opens()).toBe(3);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(opens()).toBe(4);
+
+      expect(await err).toBeInstanceOf(SessionAgentBusyError);
+      expect(pubnubs).toHaveLength(0);
+    });
+
+    it('opens once an instance has room', async () => {
+      vi.useFakeTimers();
+      let answers = 0;
+      openResponse = () => (answers++ === 0 ? busy() : json(201, OPENED));
+      const client = await createClient();
+      const opening = client.openSession('echo-agent', { readyTimeoutMs: 60_000 });
+
+      await vi.advanceTimersByTimeAsync(1_300);
+      expect(opens()).toBe(2);
+      connect();
+      await vi.advanceTimersByTimeAsync(0);
+      fromProvider({ type: 'session_ready' });
+
+      await expect(opening).resolves.toMatchObject({ state: 'ready' });
+    });
+
+    it('does not wait past the ready deadline for another try', async () => {
+      vi.useFakeTimers();
+      openResponse = busy;
+      const client = await createClient();
+      const err = client.openSession('echo-agent', { readyTimeoutMs: 1_500 }).catch((e: unknown) => e);
+
+      await vi.advanceTimersByTimeAsync(1_500);
+
+      expect(await err).toBeInstanceOf(SessionAgentBusyError);
+      expect(opens()).toBe(2);
+    });
+  });
+
   it('rejects with SessionFailedError when the session fails before it is ready, and releases the client', async () => {
     const client = await createClient();
     const opening = client.openSession('echo-agent');
     await flush();
     connect();
     await flush();
-    fromBackend({ type: 'session_failed', error: 'provider_at_capacity' });
+    fromBackend({ type: 'session_end', state: 'failed', reason: 'provider_at_capacity' });
 
     const err = await opening.catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SessionFailedError);
     expect((err as SessionError).code).toBe('provider_at_capacity');
     expect(latest().destroy).toHaveBeenCalled();
-    expect(published().map((m) => m.type)).toEqual(['session_open']);
+    expect(published()).toEqual([]);
   });
 
   it('rejects with the real failure when the session fails in the tick it became ready', async () => {
@@ -252,7 +329,7 @@ describe('BlocksClient.openSession', () => {
     await flush();
 
     fromProvider({ type: 'session_ready' });
-    fromBackend({ type: 'session_failed', error: 'route_lost' });
+    fromBackend({ type: 'session_end', state: 'failed', reason: 'route_lost' });
 
     const err = await opening.catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SessionFailedError);
@@ -267,8 +344,11 @@ describe('BlocksClient.openSession', () => {
 
     await expect(opening).rejects.toThrow(/not ready within 50 ms/);
     await flush();
-    expect(published().map((m) => m.type)).toEqual(['session_open', 'session_close']);
+    expect(published()).toEqual([
+      expect.objectContaining({ type: 'session_close', sessionId: OPENED.sessionId, seq: 1 }),
+    ]);
     expect(latest().destroy).toHaveBeenCalled();
+    onlyOpenRequested();
   });
 
   it('accepts readyTimeoutMs at its 2-minute ceiling and asks the backend', async () => {
@@ -322,7 +402,7 @@ describe('BlocksClient.openSession', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('gives up on an open whose session_open publish never completes', async () => {
+  it('waits 10 s for the session_close of an unready open to publish, then lets go', async () => {
     vi.useFakeTimers();
     const client = await createClient();
     const opening = client.openSession('echo-agent', { readyTimeoutMs: 50 });
@@ -333,6 +413,8 @@ describe('BlocksClient.openSession', () => {
 
     await vi.advanceTimersByTimeAsync(50);
     await rejected;
+    expect(published().map((m) => m.type)).toEqual(['session_close']);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(latest().destroy).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(5_000);
@@ -407,7 +489,7 @@ describe('A replayed open', () => {
 
     const closing = session.close();
     await flush();
-    fromProvider({ type: 'session_closed', reason: 'consumer_closed' });
+    fromProvider({ type: 'session_end', state: 'closed', reason: 'consumer_closed' });
     await closing;
     void again().catch(() => {});
     await flush();
@@ -428,7 +510,7 @@ describe('A replayed open', () => {
     await rejected;
 
     await expect(again()).rejects.toMatchObject({ code: 'session_already_open' });
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(latest().destroy).toHaveBeenCalled();
     void again().catch(() => {});
     await vi.advanceTimersByTimeAsync(0);
@@ -469,7 +551,7 @@ describe('A replayed open', () => {
     client.destroy();
   });
 
-  it('sends no closed beacon when a replay answers after its open was abandoned', async () => {
+  it('leaves alone a replay that answers after its open was abandoned, closing nothing', async () => {
     let answer = (_: Response) => {};
     openResponse = () =>
       new Promise<Response>((resolve) => {
@@ -483,7 +565,8 @@ describe('A replayed open', () => {
     await flush();
     await flush();
 
-    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/beacons'))).toHaveLength(0);
+    expect(pubnubs).toHaveLength(0);
+    onlyOpenRequested();
     client.destroy();
   });
 
@@ -511,7 +594,7 @@ describe('A replayed open', () => {
     const session = await openReady(client, { idempotencyKey: 'k1' });
 
     expect(session.state).toBe('ready');
-    expect(published().map((m) => m.type)).toContain('session_open');
+    expect(latest().subscribe).toHaveBeenCalledWith({ channels: [OPENED.sessionChannel] });
     client.destroy();
   });
 
@@ -532,9 +615,9 @@ describe('Session exchanges', () => {
     const session = await openReady(await createClient());
     const exchange = session.send('hello');
     await flush();
-    expect(published()[1]).toMatchObject({
+    expect(published()[0]).toMatchObject({
       type: 'exchange',
-      seq: 2,
+      seq: 1,
       exchangeId: exchange.exchangeId,
       requestParts: [{ partId: 'text', text: 'hello' }],
     });
@@ -590,17 +673,14 @@ describe('Session exchanges', () => {
     const closing = session.close();
     await flush();
     expect(session.state).toBe('closing');
-    expect(published().at(-1)).toMatchObject({ type: 'session_close', seq: 3 });
+    expect(published().at(-1)).toMatchObject({ type: 'session_close', seq: 2 });
 
-    fromProvider({ type: 'session_closed', reason: 'consumer_closed' });
+    fromProvider({ type: 'session_end', state: 'closed', reason: 'consumer_closed' });
     await closing;
     await expect(exchange.waitForOutcome()).resolves.toMatchObject({ state: 'canceled' });
     expect(session.state).toBe('closed');
     expect(latest().destroy).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith(
-      'https://api.test/api/v1/sessions/ses1/beacons',
-      expect.objectContaining({ body: JSON.stringify({ beacon: 'closed' }) }),
-    );
+    onlyOpenRequested();
     await session.close();
     expect(published().filter((m) => m.type === 'session_close')).toHaveLength(1);
   });
@@ -612,7 +692,7 @@ describe('Session exchanges', () => {
 
     expect(() => session.send('late')).toThrow(SessionError);
     await flush();
-    expect(published().map((m) => m.type)).toEqual(['session_open', 'session_close']);
+    expect(published().map((m) => m.type)).toEqual(['session_close']);
   });
 
   it('publishes one session_close when a state callback closes the session again', async () => {
@@ -623,30 +703,35 @@ describe('Session exchanges', () => {
 
     const closing = session.close();
     await flush();
-    fromProvider({ type: 'session_closed', reason: 'consumer_closed' });
+    fromProvider({ type: 'session_end', state: 'closed', reason: 'consumer_closed' });
     await closing;
 
     expect(published().filter((m) => m.type === 'session_close')).toHaveLength(1);
   });
 
-  it('ends the session locally when session_closed does not arrive within 5 s', async () => {
+  it("ends the session locally when the instance's session_end does not arrive within 10 s", async () => {
     const session = await openReady(await createClient());
     vi.useFakeTimers();
     const closing = session.close();
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(10_000 - 1);
+    expect(session.state).toBe('closing');
+    await vi.advanceTimersByTimeAsync(1);
     await closing;
     expect(session.state).toBe('closed');
     expect(latest().destroy).toHaveBeenCalled();
   });
 
-  it('reports a backend failure to onStateChange once and stops publishing', async () => {
+  it.each([
+    ['the backend, with no seq', fromBackend],
+    ['the instance', fromProvider],
+  ])('fails the session on a failed session_end from %s, once, with its reason', async (_, from) => {
     const session = await openReady(await createClient());
     const states: string[] = [];
     session.onStateChange((s) => states.push(s));
     const exchange = session.send('hello');
 
-    fromBackend({ type: 'session_failed', error: 'route_lost' });
-    fromBackend({ type: 'session_failed', error: 'route_lost' });
+    from({ type: 'session_end', state: 'failed', reason: 'route_lost' });
+    from({ type: 'session_end', state: 'failed', reason: 'route_lost' });
     await flush();
 
     expect(states).toEqual(['failed']);
@@ -657,33 +742,78 @@ describe('Session exchanges', () => {
     expect(latest().destroy).toHaveBeenCalled();
     expect(() => session.send('again')).toThrow(SessionError);
   });
+
+  it('ignores a session_end published by anyone but the instance', async () => {
+    const session = await openReady(await createClient());
+    const spoofed = envelope({ type: 'session_end', state: 'failed', reason: 'spoofed', seq: 2 });
+    for (const publisher of [OPENED.consumerTransportUuid, 'stranger-uuid']) {
+      deliver(publisher, spoofed, timetokenOf(2));
+    }
+    await flush();
+    expect(session.state).toBe('ready');
+
+    fromProvider({ type: 'session_end', state: 'closed', reason: 'provider_closed' });
+
+    expect(session.state).toBe('closed');
+  });
+
+  it('calls no backend route but the open across three exchanges, a reconnect and close', async () => {
+    const client = await createClient();
+    const session = await openReady(client);
+    const [first, second, third] = ['one', 'two', 'three'].map((text) => session.send(text));
+    await flush();
+    fromProvider({ type: 'exchange_outcome', exchangeId: first.exchangeId, state: 'completed' });
+    fromProvider({ type: 'exchange_outcome', exchangeId: second.exchangeId, state: 'completed' });
+    // The third outcome is lost live; the reconnect's History replay brings it.
+    latest().fetchMessages.mockResolvedValue({
+      channels: {
+        [OPENED.sessionChannel]: [
+          providerMessage(4, { type: 'exchange_outcome', exchangeId: third.exchangeId, state: 'completed' }),
+        ],
+      },
+    });
+    providerSeq = 4;
+    for (const l of latest().listeners) l.status?.({ category: 'PNReconnectedCategory' });
+
+    for (const exchange of [first, second, third]) {
+      await expect(exchange.waitForOutcome(1_000)).resolves.toMatchObject({ state: 'completed' });
+    }
+    const closing = session.close();
+    await flush();
+    fromProvider({ type: 'session_end', state: 'closed', reason: 'consumer_closed' });
+    await closing;
+
+    expect(session.state).toBe('closed');
+    onlyOpenRequested();
+  });
 });
 
 describe('BlocksClient.call', () => {
-  it('sends the input inline with session_open, returns the outcome, and closes the session', async () => {
+  it('sends the input as the first exchange once the instance is ready, returns the outcome, and closes', async () => {
     const client = await createClient();
     const calling = client.call('echo-agent', 'hi');
     await flush();
     connect();
     await flush();
-
-    const open = published()[0];
-    const inline = open.exchange as { exchangeId: string; requestParts: unknown[] };
-    expect(open.type).toBe('session_open');
-    expect(inline.requestParts).toEqual([{ partId: 'text', text: 'hi' }]);
+    expect(published()).toEqual([]);
 
     fromProvider({ type: 'session_ready' });
-    fromProvider({ type: 'exchange_outcome', exchangeId: inline.exchangeId, state: 'completed' });
     await flush();
-    fromProvider({ type: 'session_closed', reason: 'consumer_closed' });
-
-    await expect(calling).resolves.toEqual({
-      exchangeId: inline.exchangeId,
-      state: 'completed',
-      artifacts: [],
+    const [first] = published();
+    expect(first).toMatchObject({
+      type: 'exchange',
+      seq: 1,
+      requestParts: [{ partId: 'text', text: 'hi' }],
     });
-    expect(published().map((m) => m.type)).toEqual(['session_open', 'session_close']);
+    const exchangeId = first.exchangeId as string;
+    fromProvider({ type: 'exchange_outcome', exchangeId, state: 'completed' });
+    await flush();
+    fromProvider({ type: 'session_end', state: 'closed', reason: 'consumer_closed' });
+
+    await expect(calling).resolves.toEqual({ exchangeId, state: 'completed', artifacts: [] });
+    expect(published().map((m) => m.type)).toEqual(['exchange', 'session_close']);
     expect(latest().destroy).toHaveBeenCalled();
+    onlyOpenRequested();
   });
 
   it('rejects input it cannot send before opening anything on the backend', async () => {
@@ -696,12 +826,21 @@ describe('BlocksClient.call', () => {
 });
 
 describe('BlocksClient.destroy', () => {
-  const closedBeacon = () =>
-    fetchMock.mock.calls.filter(
-      ([url, init]) =>
-        url === 'https://api.test/api/v1/sessions/ses1/beacons' &&
-        (init as RequestInit).body === JSON.stringify({ beacon: 'closed' }),
+    function expectClosedOnChannel() {
+    expect(pubnubs).toHaveLength(1);
+    const pn = latest();
+    expect(pn.config.userId).toBe(OPENED.consumerTransportUuid);
+    expect(pn.setToken).toHaveBeenCalledWith(OPENED.pamToken);
+    expect(pn.subscribe).not.toHaveBeenCalled();
+    expect(pn.publish).toHaveBeenCalledWith(
+      expect.objectContaining({ channel: OPENED.sessionChannel, storeInHistory: true }),
     );
+    expect(published(pn)).toEqual([
+      expect.objectContaining({ type: 'session_close', sessionId: OPENED.sessionId, seq: 1 }),
+    ]);
+    expect(pn.destroy).toHaveBeenCalled();
+    onlyOpenRequested();
+  }
 
   it('rejects an open whose session_ready arrives while destroy() is closing it', async () => {
     const client = await createClient();
@@ -718,7 +857,7 @@ describe('BlocksClient.destroy', () => {
     await expect(opening).rejects.toMatchObject({ code: 'session_canceled' });
   });
 
-  it('ends a session still subscribing, publishing nothing and telling the backend', async () => {
+  it('closes a session still subscribing on its channel, so the instance frees its seat, and calls no backend route', async () => {
     const client = await createClient();
     const opening = client.openSession('echo-agent');
     await flush();
@@ -726,9 +865,50 @@ describe('BlocksClient.destroy', () => {
     client.destroy();
 
     await expect(opening).rejects.toMatchObject({ code: 'session_canceled' });
-    expect(latest().publish).not.toHaveBeenCalled();
+    expect(published()).toEqual([expect.objectContaining({ type: 'session_close', seq: 1 })]);
     expect(latest().destroy).toHaveBeenCalled();
-    expect(closedBeacon()).toHaveLength(1);
+    onlyOpenRequested();
+  });
+
+  it('continues after the seqs an earlier holder of its creator id published, when it reopens a session', async () => {
+    const replay = { ...OPENED, idempotent: true, state: 'open' };
+    openResponse = () => json(200, replay);
+    const client = await createClient();
+    const opening = client.openSession('echo-agent', { idempotencyKey: 'k' });
+    await flush();
+    latest().fetchMessages.mockResolvedValueOnce({
+      channels: {
+        [OPENED.sessionChannel]: [
+          { timetoken: '1', uuid: OPENED.consumerTransportUuid, message: envelope({ type: 'exchange', exchangeId: 'e1', requestParts: [], seq: 3 }) },
+          { timetoken: '2', uuid: OPENED.providerTransportUuid, message: envelope({ type: 'session_ready', seq: 1 }) },
+        ],
+      },
+    });
+    connect();
+    const session = await opening;
+
+    session.send('next');
+    await flush();
+
+    expect(published().at(-1)).toMatchObject({ type: 'exchange', seq: 4 });
+  });
+
+  it('ignores a managed-wire ending on a provider-served session', async () => {
+    const client = await createClient();
+    const opening = client.openSession('echo-agent');
+    await flush();
+    connect();
+    await flush();
+    fromProvider({ type: 'session_ready' });
+    const session = await opening;
+
+    fromBackend({ type: 'session_failed', error: 'route_lost', seq: 0 });
+    await flush();
+    expect(session.state).toBe('ready');
+
+    fromBackend({ type: 'session_end', state: 'failed', reason: 'route_lost' });
+    await flush();
+    expect(session.state).toBe('failed');
   });
 
   it('ends a session whose open request is still in flight', async () => {
@@ -742,12 +922,27 @@ describe('BlocksClient.destroy', () => {
     answer(json(201, OPENED));
 
     await expect(opening).rejects.toMatchObject({ code: 'session_canceled' });
-    expect(pubnubs).toHaveLength(0);
     await flush();
-    expect(closedBeacon()).toHaveLength(1);
+    expectClosedOnChannel();
     await expect(client.openSession('echo-agent')).rejects.toMatchObject({
       code: 'session_canceled',
     });
+  });
+
+  it('closes on the channel an open abandoned at its ready deadline whose request answers late', async () => {
+    let answer!: (response: Response) => void;
+    openResponse = () => new Promise<Response>((r) => (answer = r));
+    const client = await createClient();
+
+    await expect(client.openSession('echo-agent', { readyTimeoutMs: 20 })).rejects.toMatchObject({
+      code: 'session_canceled',
+    });
+    expect(pubnubs).toHaveLength(0);
+    answer(json(201, OPENED));
+    await flush();
+
+    expectClosedOnChannel();
+    client.destroy();
   });
 
   it('abandons an open request that has not answered', async () => {
@@ -773,7 +968,7 @@ describe('Session transport failures', () => {
     await flush();
     const calls = latest().publish.mock.calls.length;
 
-    fromBackend({ type: 'session_failed', error: 'route_lost' });
+    fromBackend({ type: 'session_end', state: 'failed', reason: 'route_lost' });
     await flush();
     resume();
     await flush();
@@ -1048,7 +1243,7 @@ describe('Session token rotation', () => {
     deny();
     await vi.advanceTimersByTimeAsync(0);
     const closing = session.close();
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(10_000);
     await closing;
     const calls = tokenCalls().length;
 
@@ -1113,7 +1308,7 @@ describe('Session token rotation', () => {
   it('stops rotating once the session is closed', async () => {
     const session = await openWithFakeTimers();
     const closing = session.close();
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(10_000);
     await closing;
 
     await vi.advanceTimersByTimeAsync(60 * 60_000);
@@ -1121,32 +1316,35 @@ describe('Session token rotation', () => {
   });
 });
 
+/** Serves `messages` the way PubNub history does: newest first, `start` exclusive, `end` inclusive. */
+function historyOf(messages: ReturnType<typeof providerMessage>[]) {
+  return async (params: { start?: string; end?: string; count?: number }) => {
+    const inSlice = messages.filter(
+      (m) =>
+        (params.start === undefined || BigInt(m.timetoken) < BigInt(params.start)) &&
+        (params.end === undefined || BigInt(m.timetoken) >= BigInt(params.end)),
+    );
+    const page = inSlice.slice(-(params.count ?? 100));
+    return { channels: { [OPENED.sessionChannel]: page } };
+  };
+}
+
+/** A ready session with one sent exchange; `historyReads` lists the History reads made since. */
+async function openWithExchange(auth?: AuthProvider) {
+  const client = await createClient(auth);
+  const session = await openReady(client);
+  const exchange = session.send('hi');
+  await flush();
+  const { exchangeId } = exchange;
+  const pn = latest();
+  const before = pn.fetchMessages.mock.calls.length;
+  const historyReads = () => pn.fetchMessages.mock.calls.slice(before).map(([params]) => params);
+  return { client, session, exchange, exchangeId, historyReads };
+}
+
 describe('Session recovery', () => {
-  let snapshot: Record<string, unknown>;
-
-  beforeEach(() => {
-    snapshot = { sessionId: OPENED.sessionId, state: 'ready', exchanges: [] };
-    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url.endsWith('/api/v1/sessions')) return openResponse(init);
-      if (url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET') {
-        return json(200, snapshot);
-      }
-      return new Response(null, { status: 204 });
-    });
-  });
-
-  const providerMessage = (seq: number, fields: Record<string, unknown>) => ({
-    timetoken: String(17000000000000000n + BigInt(seq)),
-    uuid: OPENED.providerTransportUuid,
-    message: { protocolVersion: '2026-05-01', sessionId: OPENED.sessionId, seq, ...fields },
-  });
-
   it('refills a gap from history, so a lost artifact and outcome still arrive', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    const exchange = session.send('hi');
-    await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
+    const { client, exchange, exchangeId, historyReads } = await openWithExchange();
     const artifactRef = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
     latest().fetchMessages.mockResolvedValue({
       channels: {
@@ -1163,17 +1361,208 @@ describe('Session recovery', () => {
 
     expect(outcome).toMatchObject({ state: 'completed', artifacts: [artifactRef] });
     // From session_ready, the last message before the gap, not the progress held behind it.
-    expect(latest().fetchMessages.mock.calls[0][0]).toMatchObject({ end: '17000000000000001' });
+    expect(historyReads()[0]).toMatchObject({ end: '17000000000000001' });
+    onlyOpenRequested();
     client.destroy();
   });
 
-  it('settles from the backend record an outcome history no longer holds, after a reconnect', async () => {
+  it('rejects a recovery whose History read fails, reading no backend record', async () => {
+    const { client, session } = await openWithExchange();
+    latest().fetchMessages.mockRejectedValue(new Error('history 503'));
+
+    await expect(session.recover()).rejects.toThrow(/history 503/);
+
+    onlyOpenRequested();
+    client.destroy();
+  });
+
+  it('does not move the replay point on a message it drops, such as its own echo', async () => {
     const client = await createClient();
     const session = await openReady(client);
-    const exchange = session.send('hi');
+    const before = latest().fetchMessages.mock.calls.length;
+    deliver(
+      OPENED.consumerTransportUuid,
+      { type: 'exchange', sessionId: OPENED.sessionId, seq: 1 },
+      '17000000000000005',
+    );
+
+    await session.recover();
+
+    expect(latest().fetchMessages.mock.calls[before][0]).toMatchObject({ end: '17000000000000001' });
+    client.destroy();
+  });
+
+  it('replays history in full before a session_end that arrives during recovery ends it', async () => {
+    const { client, session, exchange, exchangeId } = await openWithExchange();
+    const artifactRef = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
+    let releaseHistory = () => {};
+    latest().fetchMessages.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseHistory = () =>
+            resolve({
+              channels: {
+                [OPENED.sessionChannel]: [
+                  providerMessage(2, { type: 'exchange_artifact', exchangeId, artifactRef }),
+                  providerMessage(3, { type: 'exchange_outcome', exchangeId, state: 'completed' }),
+                ],
+              },
+            });
+        }),
+    );
+
+    const recovering = session.recover();
     await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
-    snapshot.exchanges = [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }];
+    fromBackend({ type: 'session_end', state: 'closed', reason: 'idle_timeout' });
+    expect(session.state).toBe('ready');
+    releaseHistory();
+    await recovering;
+
+    await expect(exchange.waitForOutcome(1_000)).resolves.toMatchObject({
+      state: 'completed',
+      artifacts: [artifactRef],
+    });
+    expect(session.state).toBe('closed');
+    client.destroy();
+  });
+
+  it('runs overlapping recoveries one after another', async () => {
+    const { client, session, historyReads } = await openWithExchange();
+    let inFlight = 0;
+    let most = 0;
+    latest().fetchMessages.mockImplementation(async () => {
+      most = Math.max(most, ++inFlight);
+      await flush();
+      inFlight--;
+      return { channels: {} };
+    });
+
+    await Promise.all([session.recover(), session.recover()]);
+
+    expect(historyReads()).toHaveLength(2);
+    expect(most).toBe(1);
+    client.destroy();
+  });
+
+  it('replays every history page in order, each message once', async () => {
+    const { client, session, exchange, exchangeId, historyReads } = await openWithExchange();
+    const progress = Array.from({ length: 250 }, (_, i) =>
+      providerMessage(i + 2, { type: 'exchange_progress', exchangeId, message: `p${i + 2}` }),
+    );
+    latest().fetchMessages.mockImplementation(
+      historyOf([
+        ...progress,
+        providerMessage(252, { type: 'exchange_outcome', exchangeId, state: 'completed' }),
+      ]),
+    );
+    const seen: string[] = [];
+    exchange.onProgress(({ message }) => seen.push(message as string));
+
+    await session.recover();
+
+    expect(historyReads()).toHaveLength(3);
+    expect(seen).toEqual(progress.map((m) => m.message.message));
+    await expect(exchange.waitForOutcome(1_000)).resolves.toMatchObject({ state: 'completed' });
+    await session.recover();
+    expect(historyReads()[3]).toMatchObject({ end: '17000000000000252' });
+    client.destroy();
+  });
+
+  it('stops after ten history pages', async () => {
+    const { client, session, exchangeId, historyReads } = await openWithExchange();
+    latest().fetchMessages.mockImplementation(
+      historyOf(
+        Array.from({ length: 1_500 }, (_, i) =>
+          providerMessage(i + 2, { type: 'exchange_progress', exchangeId, message: 'p' }),
+        ),
+      ),
+    );
+
+    await session.recover();
+
+    expect(historyReads()).toHaveLength(10);
+    client.destroy();
+  });
+
+  it('refuses a send from an artifact callback while the session is ending', async () => {
+    const { client, session, exchange, exchangeId } = await openWithExchange();
+    const inline = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
+    let sendError: unknown;
+    exchange.onArtifact(() => {
+      try {
+        session.send('more');
+      } catch (err) {
+        sendError = err;
+      }
+    });
+    // seq 2 is missing, so the artifact waits behind a gap until the session ends.
+    providerSeq = 2;
+    fromProvider({ type: 'exchange_artifact', exchangeId, artifactRef: inline });
+    const exchangesBefore = published().filter((m) => m.type === 'exchange').length;
+
+    fromBackend({ type: 'session_end', state: 'closed', reason: 'idle_timeout' });
+    await flush();
+
+    expect(sendError).toBeInstanceOf(SessionError);
+    expect(published().filter((m) => m.type === 'exchange')).toHaveLength(exchangesBefore);
+    await expect(exchange.waitForOutcome(0)).resolves.toMatchObject({ artifacts: [inline] });
+    client.destroy();
+  });
+
+  it('ends failed, not closed, when close() outlasts a recovery holding a failed session_end', async () => {
+    const { client, session, exchange } = await openWithExchange();
+    latest().fetchMessages.mockImplementation(() => new Promise(() => {}));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    const recovering = session.recover().catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    fromBackend({ type: 'session_end', state: 'failed', reason: 'route_lost' });
+    const closing = session.close();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await closing;
+
+    expect(session.state).toBe('failed');
+    await expect(exchange.waitForOutcome(0)).resolves.toMatchObject({
+      state: 'failed',
+      error: 'route_lost',
+    });
+    await recovering;
+    client.destroy();
+  });
+});
+
+/** A managed (Connector) session also reads the backend's record when it recovers. */
+describe('Managed session recovery', () => {
+  let snapshot: Record<string, unknown>;
+  let answerSnapshot: (init?: RequestInit) => Response | Promise<Response>;
+
+  beforeEach(() => {
+    snapshot = { sessionId: OPENED.sessionId, state: 'ready', exchanges: [] };
+    answerSnapshot = () => json(200, snapshot);
+    openResponse = () => json(201, { ...OPENED, managed: true });
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/v1/sessions')) return openResponse(init);
+      if (url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET') {
+        return answerSnapshot(init);
+      }
+      if (url.endsWith('/exchanges')) {
+        const { exchangeId } = JSON.parse(init?.body as string) as { exchangeId: string };
+        return json(202, { exchangeId, state: 'running' });
+      }
+      return json(200, {});
+    });
+  });
+
+  const recorded = (exchangeId: string, artifactRefs: unknown[] = []) => ({
+    exchangeId,
+    state: 'completed',
+    error: null,
+    artifactRefs,
+  });
+
+  it('settles from the backend record an outcome history no longer holds, after a reconnect', async () => {
+    const { client, exchange, exchangeId } = await openWithExchange();
+    snapshot.exchanges = [recorded(exchangeId)];
 
     for (const l of latest().listeners) l.status?.({ category: 'PNReconnectedCategory' });
 
@@ -1188,14 +1577,11 @@ describe('Session recovery', () => {
     const done = session.send('one');
     const lost = session.send('two');
     await flush();
-    const [doneId] = published()
-      .filter((m) => m.type === 'exchange')
-      .map((m) => m.exchangeId as string);
     snapshot = {
       sessionId: OPENED.sessionId,
       state: 'failed',
       error: 'route_lost',
-      exchanges: [{ exchangeId: doneId, state: 'completed', error: null, artifactRefs: [] }],
+      exchanges: [recorded(done.exchangeId)],
     };
 
     await session.recover();
@@ -1210,13 +1596,9 @@ describe('Session recovery', () => {
   });
 
   it('still settles from the backend record when the history fetch fails', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    const exchange = session.send('hi');
-    await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
+    const { client, session, exchange, exchangeId } = await openWithExchange();
     latest().fetchMessages.mockRejectedValue(new Error('history 503'));
-    snapshot.exchanges = [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }];
+    snapshot.exchanges = [recorded(exchangeId)];
 
     await session.recover();
 
@@ -1225,24 +1607,14 @@ describe('Session recovery', () => {
   });
 
   it('settles a recorded outcome before a replayed terminal notice ends the session', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    const exchange = session.send('hi');
-    await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
+    const { client, session, exchange, exchangeId } = await openWithExchange();
     latest().fetchMessages.mockResolvedValue({
       channels: {
         [OPENED.sessionChannel]: [
           {
             timetoken: '17000000000000009',
             uuid: OPENED.backendTransportUuid,
-            message: {
-              type: 'session_closed',
-              protocolVersion: '2026-05-01',
-              sessionId: OPENED.sessionId,
-              seq: 0,
-              reason: 'idle_timeout',
-            },
+            message: envelope({ type: 'session_closed', seq: 0, reason: 'idle_timeout' }),
           },
         ],
       },
@@ -1251,7 +1623,7 @@ describe('Session recovery', () => {
       sessionId: OPENED.sessionId,
       state: 'closed',
       reason: 'idle_timeout',
-      exchanges: [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }],
+      exchanges: [recorded(exchangeId)],
     };
 
     await session.recover();
@@ -1262,16 +1634,8 @@ describe('Session recovery', () => {
   });
 
   it('settles a recorded outcome before a live terminal notice that arrives during recovery', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    const exchange = session.send('hi');
-    await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
-    snapshot = {
-      sessionId: OPENED.sessionId,
-      state: 'ready',
-      exchanges: [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }],
-    };
+    const { client, session, exchange, exchangeId } = await openWithExchange();
+    snapshot.exchanges = [recorded(exchangeId)];
     let releaseHistory = () => {};
     latest().fetchMessages.mockImplementation(
       () =>
@@ -1282,7 +1646,7 @@ describe('Session recovery', () => {
 
     const recovering = session.recover();
     await vi.waitFor(() => expect(latest().fetchMessages).toHaveBeenCalled());
-    fromBackend({ type: 'session_closed', reason: 'idle_timeout' });
+    fromBackend({ type: 'session_closed', seq: 0, reason: 'idle_timeout' });
     releaseHistory();
     await recovering;
 
@@ -1291,31 +1655,24 @@ describe('Session recovery', () => {
   });
 
   it('holds a live terminal notice that arrives while the snapshot is being fetched', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    const exchange = session.send('hi');
-    await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
-    let answerSnapshot = () => {};
-    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET') {
-        await new Promise<void>((resolve) => {
-          answerSnapshot = resolve;
-        });
-        return json(200, {
-          sessionId: OPENED.sessionId,
-          state: 'closed',
-          reason: 'idle_timeout',
-          exchanges: [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }],
-        });
-      }
-      return new Response(null, { status: 204 });
-    });
+    const { client, session, exchange, exchangeId } = await openWithExchange();
+    let release = () => {};
+    answerSnapshot = async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return json(200, {
+        sessionId: OPENED.sessionId,
+        state: 'closed',
+        reason: 'idle_timeout',
+        exchanges: [recorded(exchangeId)],
+      });
+    };
 
     const recovering = session.recover();
     await flush();
-    fromBackend({ type: 'session_closed', reason: 'idle_timeout' });
-    answerSnapshot();
+    fromBackend({ type: 'session_closed', seq: 0, reason: 'idle_timeout' });
+    release();
     await recovering;
 
     await expect(exchange.waitForOutcome(1_000)).resolves.toMatchObject({ state: 'completed' });
@@ -1323,133 +1680,10 @@ describe('Session recovery', () => {
     client.destroy();
   });
 
-  it('does not move the replay point on a message it drops, such as its own echo', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    for (const l of latest().listeners) {
-      l.message?.({
-        channel: OPENED.sessionChannel,
-        publisher: OPENED.consumerTransportUuid,
-        timetoken: '17000000000000005',
-        message: { type: 'exchange', sessionId: OPENED.sessionId, seq: 1 },
-      });
-    }
-
-    await session.recover();
-
-    expect(latest().fetchMessages.mock.calls[0][0]).toMatchObject({ end: '17000000000000001' });
-    client.destroy();
-  });
-
-  it('replays history in full before a live terminal notice that arrives during recovery ends it', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    const exchange = session.send('hi');
-    await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
-    const artifactRef = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
-    let answerSnapshot = () => {};
-    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET') {
-        await new Promise<void>((resolve) => {
-          answerSnapshot = resolve;
-        });
-        return json(200, { sessionId: OPENED.sessionId, state: 'closed', exchanges: [] });
-      }
-      return new Response(null, { status: 204 });
-    });
-    latest().fetchMessages.mockResolvedValue({
-      channels: {
-        [OPENED.sessionChannel]: [
-          providerMessage(2, { type: 'exchange_artifact', exchangeId, artifactRef }),
-          providerMessage(3, { type: 'exchange_outcome', exchangeId, state: 'completed' }),
-        ],
-      },
-    });
-
-    const recovering = session.recover();
-    await flush();
-    fromBackend({ type: 'session_closed', reason: 'idle_timeout' });
-    answerSnapshot();
-    await recovering;
-
-    await expect(exchange.waitForOutcome(1_000)).resolves.toMatchObject({
-      state: 'completed',
-      artifacts: [artifactRef],
-    });
-    expect(session.state).toBe('closed');
-    client.destroy();
-  });
-
-  it('runs overlapping recoveries one after another', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    let inFlight = 0;
-    let most = 0;
-    latest().fetchMessages.mockImplementation(async () => {
-      most = Math.max(most, ++inFlight);
-      await flush();
-      inFlight--;
-      return { channels: {} };
-    });
-
-    await Promise.all([session.recover(), session.recover()]);
-
-    expect(latest().fetchMessages).toHaveBeenCalledTimes(2);
-    expect(most).toBe(1);
-    client.destroy();
-  });
-
-  it('replays from where recovery began, though a live message arrives during the snapshot fetch', async () => {
-    const client = await createClient();
-    const session = await openReady(client);
-    let answerSnapshot = () => {};
-    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET') {
-        await new Promise<void>((resolve) => {
-          answerSnapshot = resolve;
-        });
-        return json(200, snapshot);
-      }
-      return new Response(null, { status: 204 });
-    });
-
-    const recovering = session.recover();
-    await flush();
-    fromProvider({ type: 'exchange_progress', exchangeId: 'x', message: 'live' });
-    answerSnapshot();
-    await recovering;
-
-    expect(latest().fetchMessages.mock.calls[0][0]).toMatchObject({ end: '17000000000000001' });
-    client.destroy();
-  });
-
-  /** Serves `messages` the way PubNub history does: newest first, `start` exclusive, `end` inclusive. */
-  function historyOf(messages: ReturnType<typeof providerMessage>[]) {
-    return async (params: { start?: string; end?: string; count?: number }) => {
-      const inSlice = messages.filter(
-        (m) =>
-          (params.start === undefined || BigInt(m.timetoken) < BigInt(params.start)) &&
-          (params.end === undefined || BigInt(m.timetoken) >= BigInt(params.end)),
-      );
-      const page = inSlice.slice(-(params.count ?? 100));
-      return { channels: { [OPENED.sessionChannel]: page } };
-    };
-  }
-
-  async function openWithExchange(auth?: AuthProvider) {
-    const client = await createClient(auth);
-    const session = await openReady(client);
-    const exchange = session.send('hi');
-    await flush();
-    const exchangeId = published().find((m) => m.type === 'exchange')?.exchangeId as string;
-    return { client, session, exchange, exchangeId };
-  }
-
   it('delivers an artifact held behind a gap history cannot fill before the record settles its exchange', async () => {
     const { client, exchange, exchangeId } = await openWithExchange();
     const inline = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
-    snapshot.exchanges = [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }];
+    snapshot.exchanges = [recorded(exchangeId)];
     // seq 2 is lost for good: history does not hold it either.
     providerSeq = 2;
     fromProvider({ type: 'exchange_artifact', exchangeId, artifactRef: inline });
@@ -1464,7 +1698,7 @@ describe('Session recovery', () => {
   it('delivers an artifact behind a gap that only history reveals before the record settles', async () => {
     const { client, session, exchange, exchangeId } = await openWithExchange();
     const inline = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
-    snapshot.exchanges = [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }];
+    snapshot.exchanges = [recorded(exchangeId)];
     // Nothing is held live; history holds seq 3 but has lost seq 2.
     latest().fetchMessages.mockImplementation(
       historyOf([providerMessage(3, { type: 'exchange_artifact', exchangeId, artifactRef: inline })]),
@@ -1485,7 +1719,7 @@ describe('Session recovery', () => {
       sessionId: OPENED.sessionId,
       state: 'closed',
       reason: 'provider_closed',
-      exchanges: [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }],
+      exchanges: [recorded(exchangeId)],
     };
     providerSeq = 2;
     fromProvider({ type: 'session_closed', reason: 'provider_closed' });
@@ -1497,16 +1731,12 @@ describe('Session recovery', () => {
 
   it('gives up on a snapshot that never answers, and still applies a held session_closed', async () => {
     const { client, session } = await openWithExchange();
-    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
-      url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET'
-        ? hangingOpen(init)
-        : Promise.resolve(new Response(null, { status: 204 })),
-    );
+    answerSnapshot = hangingOpen;
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const recovering = session.recover();
     await vi.advanceTimersByTimeAsync(0);
-    fromBackend({ type: 'session_closed', reason: 'idle_timeout' });
+    fromBackend({ type: 'session_closed', seq: 0, reason: 'idle_timeout' });
     await vi.advanceTimersByTimeAsync(10_000);
     await recovering;
 
@@ -1514,55 +1744,13 @@ describe('Session recovery', () => {
     client.destroy();
   });
 
-  it('replays every history page in order, each message once', async () => {
-    const { client, session, exchange, exchangeId } = await openWithExchange();
-    const progress = Array.from({ length: 250 }, (_, i) =>
-      providerMessage(i + 2, { type: 'exchange_progress', exchangeId, message: `p${i + 2}` }),
-    );
-    latest().fetchMessages.mockImplementation(
-      historyOf([
-        ...progress,
-        providerMessage(252, { type: 'exchange_outcome', exchangeId, state: 'completed' }),
-      ]),
-    );
-    const seen: string[] = [];
-    exchange.onProgress(({ message }) => seen.push(message as string));
-
-    await session.recover();
-
-    expect(latest().fetchMessages).toHaveBeenCalledTimes(3);
-    expect(seen).toEqual(progress.map((m) => m.message.message));
-    await expect(exchange.waitForOutcome(1_000)).resolves.toMatchObject({ state: 'completed' });
-    await session.recover();
-    expect(latest().fetchMessages.mock.calls[3][0]).toMatchObject({ end: '17000000000000252' });
-    client.destroy();
-  });
-
-  it('stops after ten history pages', async () => {
-    const { client, session, exchangeId } = await openWithExchange();
-    latest().fetchMessages.mockImplementation(
-      historyOf(
-        Array.from({ length: 1_500 }, (_, i) =>
-          providerMessage(i + 2, { type: 'exchange_progress', exchangeId, message: 'p' }),
-        ),
-      ),
-    );
-
-    await session.recover();
-
-    expect(latest().fetchMessages).toHaveBeenCalledTimes(10);
-    client.destroy();
-  });
-
   it('lists a file artifact once when the record returns it with its keys reordered', async () => {
     const { client, session, exchange, exchangeId } = await openWithExchange();
     const live = { kind: 'file', fileId: 'f1', fileName: 'a.txt', channel: 'c', mimeType: 'text/plain' };
-    const recorded = { mimeType: 'text/plain', channel: 'c', fileName: 'a.txt', fileId: 'f1', kind: 'file' };
+    const reordered = { mimeType: 'text/plain', channel: 'c', fileName: 'a.txt', fileId: 'f1', kind: 'file' };
     const recordedOnly = { kind: 'file', fileId: 'f2', fileName: 'b.txt', channel: 'c', mimeType: 'text/plain' };
     fromProvider({ type: 'exchange_artifact', exchangeId, artifactRef: live });
-    snapshot.exchanges = [
-      { exchangeId, state: 'completed', error: null, artifactRefs: [recorded, recordedOnly] },
-    ];
+    snapshot.exchanges = [recorded(exchangeId, [reordered, recordedOnly])];
 
     await session.recover();
 
@@ -1575,7 +1763,7 @@ describe('Session recovery', () => {
   it('merges a recorded file ref into an outcome released from behind a gap', async () => {
     const { client, exchange, exchangeId } = await openWithExchange();
     const fileRef = { kind: 'file', fileId: 'f9', fileName: 'r.txt', channel: 'c', mimeType: 'text/plain' };
-    snapshot.exchanges = [{ exchangeId, state: 'completed', error: null, artifactRefs: [fileRef] }];
+    snapshot.exchanges = [recorded(exchangeId, [fileRef])];
     // seq 2, the artifact message that carried the file, is lost for good.
     providerSeq = 2;
     fromProvider({ type: 'exchange_outcome', exchangeId, state: 'completed' });
@@ -1590,41 +1778,12 @@ describe('Session recovery', () => {
   it('reports both errors when history and the snapshot both fail', async () => {
     const { client, session } = await openWithExchange();
     latest().fetchMessages.mockRejectedValue(new Error('history 503'));
-    fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
-      url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET'
-        ? json(500, { error: 'boom' })
-        : new Response(null, { status: 204 }),
-    );
+    answerSnapshot = () => json(500, { error: 'boom' });
 
     const failure = await session.recover().catch((err: unknown) => err);
 
     expect((failure as { errors?: unknown[] }).errors).toHaveLength(2);
     expect(String((failure as Error).message)).toMatch(/history 503/);
-    client.destroy();
-  });
-
-  it('refuses a send from an artifact callback while the session is ending', async () => {
-    const { client, session, exchange, exchangeId } = await openWithExchange();
-    const inline = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
-    let sendError: unknown;
-    exchange.onArtifact(() => {
-      try {
-        session.send('more');
-      } catch (err) {
-        sendError = err;
-      }
-    });
-    // seq 2 is missing, so the artifact waits behind a gap until the session ends.
-    providerSeq = 2;
-    fromProvider({ type: 'exchange_artifact', exchangeId, artifactRef: inline });
-    const exchangesBefore = published().filter((m) => m.type === 'exchange').length;
-
-    fromBackend({ type: 'session_closed', reason: 'idle_timeout' });
-    await flush();
-
-    expect(sendError).toBeInstanceOf(SessionError);
-    expect(published().filter((m) => m.type === 'exchange')).toHaveLength(exchangesBefore);
-    await expect(exchange.waitForOutcome(0)).resolves.toMatchObject({ artifacts: [inline] });
     client.destroy();
   });
 
@@ -1639,7 +1798,7 @@ describe('Session recovery', () => {
 
     const recovering = session.recover();
     await vi.advanceTimersByTimeAsync(0);
-    fromBackend({ type: 'session_closed', reason: 'idle_timeout' });
+    fromBackend({ type: 'session_closed', seq: 0, reason: 'idle_timeout' });
     expect(session.state).toBe('ready');
     await vi.advanceTimersByTimeAsync(10_000);
     await recovering;
@@ -1650,7 +1809,7 @@ describe('Session recovery', () => {
 
   it('gives up on history that is still paging after ten seconds, and settles from the record', async () => {
     const { client, session, exchange, exchangeId } = await openWithExchange();
-    snapshot.exchanges = [{ exchangeId, state: 'completed', error: null, artifactRefs: [] }];
+    snapshot.exchanges = [recorded(exchangeId)];
     const history = historyOf(
       Array.from({ length: 1_500 }, (_, i) =>
         providerMessage(i + 2, { type: 'exchange_progress', exchangeId, message: 'p' }),
@@ -1678,32 +1837,6 @@ describe('Session recovery', () => {
     expect(latest().fetchMessages).toHaveBeenCalledTimes(pagesFetched);
     expect(seen).toEqual([]);
     await expect(exchange.waitForOutcome(0)).resolves.toMatchObject({ state: 'completed' });
-    client.destroy();
-  });
-
-  it('ends failed, not closed, when close() outlasts a recovery holding a session_failed', async () => {
-    const { client, session, exchange } = await openWithExchange();
-    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
-      url.endsWith(`/api/v1/sessions/${OPENED.sessionId}`) && init?.method === 'GET'
-        ? hangingOpen(init)
-        : Promise.resolve(new Response(null, { status: 204 })),
-    );
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-    const recovering = session.recover();
-    await vi.advanceTimersByTimeAsync(0);
-    fromBackend({ type: 'session_failed', error: 'route_lost' });
-    const closing = session.close();
-    await vi.advanceTimersByTimeAsync(5_000);
-    await closing;
-
-    expect(session.state).toBe('failed');
-    await expect(exchange.waitForOutcome(0)).resolves.toMatchObject({
-      state: 'failed',
-      error: 'route_lost',
-    });
-    await vi.advanceTimersByTimeAsync(10_000);
-    await recovering;
     client.destroy();
   });
 });

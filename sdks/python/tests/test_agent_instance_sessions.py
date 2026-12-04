@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
+from pubnub.enums import PNOperationType
 
 from blocks_network import agent_instance as ai
 from blocks_network.agent_auth import AgentAuth, _HttpError
@@ -17,12 +19,7 @@ from blocks_network.types import AgentInstanceOptions
 
 from tests.conftest import minimal_card
 from tests.session_provider_fakes import (
-    CONSUMER_UUID,
-    PROVIDER_UUID,
-    from_consumer,
-    manifest_body,
     route_grant_body,
-    session_channel,
     wait_for,
 )
 
@@ -53,6 +50,10 @@ class FakePubNub:
         self.subscribed: List[List[str]] = []
         self.published: List[Dict[str, Any]] = []
         self.tokens: List[str] = []
+        # ("set_state", state) and ("unsubscribe", channels), in call order.
+        self.presence_calls: List[Any] = []
+        # Set to hold the leave's completion until the test calls leave_went_out().
+        self.hold_leave: Optional[bool] = None
 
     def add_listener(self, listener: Any) -> None:
         self.listeners.append(listener)
@@ -75,16 +76,36 @@ class FakePubNub:
         return _Chain(done)
 
     def unsubscribe(self) -> _Chain:
-        return _Chain(lambda _args: None)
+        def done(args):
+            self.presence_calls.append(("unsubscribe", args["channels"]))
+            if self.hold_leave is None:
+                self.leave_went_out()
+
+        return _Chain(done)
+
+    def leave_went_out(self) -> None:
+        """The status the PubNub SDK announces once the leave request completes."""
+        for listener in list(self.listeners):
+            listener.status(
+                self,
+                SimpleNamespace(operation=PNOperationType.PNUnsubscribeOperation, category=None),
+            )
 
     def publish(self) -> _Chain:
         return _Chain(lambda args: self.published.append(args["message"]))
 
     def set_state(self) -> _Chain:
-        return _Chain(lambda _args: None)
+        return _Chain(lambda args: self.presence_calls.append(("set_state", args["state"])))
+
+    def states(self) -> List[Dict[str, Any]]:
+        return [args for call, args in list(self.presence_calls) if call == "set_state"]
+
+    def last_state(self) -> Dict[str, Any]:
+        states = self.states()
+        return states[-1] if states else {}
 
     def stop(self) -> None:
-        pass
+        self.presence_calls.append(("stop", None))
 
     def status(self, category: str) -> None:
         for listener in list(self.listeners):
@@ -103,6 +124,38 @@ class FakePubNub:
         ]
 
 
+class FakeOpenSessions:
+    """The open sessions the instance is given; the new provider runtime will provide them."""
+
+    def __init__(self) -> None:
+        """Start with no sessions and no listeners."""
+        self._count = 0
+        self._listeners: List[Any] = []
+        self.closes = 0
+        self.on_close: Optional[Any] = None
+
+    @property
+    def open_session_count(self) -> int:
+        return self._count
+
+    def set(self, count: int) -> None:
+        if count == self._count:
+            return
+        self._count = count
+        for listener in list(self._listeners):
+            listener()
+
+    def close_sessions(self) -> None:
+        self.closes += 1
+        if self.on_close is not None:
+            self.on_close()
+        else:
+            self.set(0)
+
+    def on_session_count_change(self, listener: Any) -> None:
+        self._listeners.append(listener)
+
+
 @pytest.fixture
 def backend(monkeypatch):
     """Fakes connect and the agent-JWT HTTP calls; ``route_answer`` is (status, body)."""
@@ -110,7 +163,9 @@ def backend(monkeypatch):
 
     def fake_connect(_agent_name, options):
         options.agent_auth._access_token = AGENT_JWT
-        return ConnectAgentResult(agent_id="agent-1", control_channel=CONTROL_CHANNEL)
+        return ConnectAgentResult(
+            agent_id="agent-1", control_channel=CONTROL_CHANNEL, instance_id="AG-echo_agent-1"
+        )
 
     def fake_request(_self, url, method="GET", body=None, headers=None):
         path = url.replace("http://backend.test", "")
@@ -130,6 +185,8 @@ def backend(monkeypatch):
             return answer, status
         if path == "/api/v1/provider/checkpoints":
             return {"routeId": sent["routeId"], "idempotencyKey": sent["idempotencyKey"]}, 200
+        if path.startswith("/api/v1/provider/sessions/") and "lookup" in state:
+            return state["lookup"](path.rsplit("/", 1)[-1]), 200
         return {}, 200
 
     route_clients: List[FakePubNub] = []
@@ -144,6 +201,10 @@ def backend(monkeypatch):
     monkeypatch.setattr(AgentAuth, "_request", fake_request)
     monkeypatch.setattr(ai, "create_pubnub_client", fake_create_pubnub_client)
     state["route_clients"] = route_clients
+    state["sessions"] = FakeOpenSessions()
+    monkeypatch.setattr(
+        "blocks_network._session.open_sessions.provided_open_sessions", lambda: state["sessions"]
+    )
     handles: List[Any] = []
     state["handles"] = handles
     yield state
@@ -169,50 +230,16 @@ def _route_calls(backend) -> List[Dict[str, Any]]:
     return [c for c in backend["calls"] if c["path"] == "/api/v1/provider/routes"]
 
 
-def _route_client(backend) -> FakePubNub:
-    return next(c for c in backend["route_clients"] if c.user_id == PROVIDER_UUID)
-
-
-def _wait_for_route(backend) -> FakePubNub:
-    """The route listens once it has subscribed; its client exists slightly earlier."""
-    wait_for(
-        lambda: any(c.user_id == PROVIDER_UUID and c.subscribed for c in backend["route_clients"])
-    )
-    return _route_client(backend)
-
-
-def test_opens_a_route_with_the_agent_jwt_and_serves_a_session_from_a_control_manifest(
-    backend,
+def test_serves_tasks_only_and_registers_no_route_when_on_exchange_is_set(
+    backend, monkeypatch
 ) -> None:
-    control = FakePubNub("control")
-    _start(
-        backend, control, instance_id="AG-echo_agent-1", concurrency=3, on_exchange=lambda *_: {}
-    )
+    warnings: List[str] = []
 
-    _wait_for_route(backend)
-    assert _route_calls(backend) == [
-        {
-            "method": "POST",
-            "path": "/api/v1/provider/routes",
-            "authorization": f"Bearer {AGENT_JWT}",
-            "body": {"instanceId": "AG-echo_agent-1", "maxSessions": 3},
-        }
-    ]
+    def capture(level, message, **fields):
+        if fields.get("event") == "session_provider_unavailable":
+            warnings.append(message)
 
-    control.deliver(
-        CONTROL_CHANNEL, "uuid-backend", {"type": "SessionManifest", **manifest_body("s1")}
-    )
-    route = _route_client(backend)
-    route.deliver(session_channel("s1"), CONSUMER_UUID, from_consumer("s1", 1, "session_open"))
-
-    wait_for(lambda: len(route.of_type("session_ready")) == 1)
-    assert not any(c["path"].startswith("/api/v1/provider/sessions/") for c in backend["calls"])
-
-
-def test_keeps_serving_tasks_when_the_backend_refuses_the_route_with_sessions_disabled(
-    backend,
-) -> None:
-    backend["route_answer"] = (404, {"error": "off", "code": "SESSIONS_DISABLED"})
+    monkeypatch.setattr(ai, "log_agent_instance_event", capture)
     control = FakePubNub("control")
     handled = threading.Event()
     handle = _start(
@@ -221,8 +248,6 @@ def test_keeps_serving_tasks_when_the_backend_refuses_the_route_with_sessions_di
         handler=lambda *_: handled.set(),
         on_exchange=lambda *_: {},
     )
-
-    wait_for(lambda: _route_calls(backend))
     start_task = {
         "type": "StartTask",
         "taskId": "t1",
@@ -235,65 +260,359 @@ def test_keeps_serving_tasks_when_the_backend_refuses_the_route_with_sessions_di
     control.listeners[0].message(control, event)
 
     assert handled.wait(3)
-    assert not any(c.user_id == PROVIDER_UUID for c in backend["route_clients"])
-    assert len(_route_calls(backend)) == 1
+    assert warnings and "Node SDK" in warnings[0]
+    assert _route_calls(backend) == []
 
 
-def test_opens_no_route_when_stopped_before_connect_returns(backend, monkeypatch) -> None:
-    connected = threading.Event()
-    release = threading.Event()
-    connect_threads: List[threading.Thread] = []
+def _has(state: Dict[str, Any], **expected: Any) -> bool:
+    return all(state.get(key) == value for key, value in expected.items())
 
-    def slow_connect(_agent_name, options):
-        options.agent_auth._access_token = AGENT_JWT
-        connect_threads.append(threading.current_thread())
-        connected.set()
-        release.wait(3)
-        return ConnectAgentResult(agent_id="agent-1", control_channel=CONTROL_CHANNEL)
 
-    monkeypatch.setattr("blocks_network.agent_registry.connect_agent", slow_connect)
+def _states_before_the_leave(control: FakePubNub) -> List[Dict[str, Any]]:
+    leave = control.presence_calls.index(("unsubscribe", [CONTROL_CHANNEL]))
+    return [args for call, args in control.presence_calls[:leave] if call == "set_state"]
+
+
+def test_writes_no_status_while_no_session_can_be_opened_and_draining_before_it_leaves(
+    backend,
+) -> None:
+    backend["sessions"] = None
     control = FakePubNub("control")
-    handle = ai.start_agent_instance(
-        AgentInstanceOptions(
-            card=minimal_card(),
-            pubnub=control,
-            agent_name="echo_agent",
-            base_url="http://backend.test",
-            on_exchange=lambda *_: {},
-        )
-    )
-    assert connected.wait(3)
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(control.states)
+    time.sleep(0.05)
+    for state in control.states():
+        assert "status" not in state
+        assert "sessions" not in state
+
+    handle.stop_and_wait()
+
+    assert _has(_states_before_the_leave(control)[-1], status="draining", sessions=0)
+
+
+def test_presence_state_is_offered_with_its_session_count_and_draining_before_the_leave(
+    backend,
+) -> None:
+    sessions = backend["sessions"]
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+
+    wait_for(lambda: _has(control.last_state(), status="offered", sessions=0))
+    assert _has(control.last_state(), activeTasks=0)
+    assert isinstance(control.last_state()["concurrency"], int)
+    sessions.set(2)
+    wait_for(lambda: _has(control.last_state(), status="offered", sessions=2))
+    sessions.set(1)
+    wait_for(lambda: _has(control.last_state(), status="offered", sessions=1))
+
+    handle.stop_and_wait()
+    assert _states_before_the_leave(control)[-1]["status"] == "draining"
+    leave = control.presence_calls.index(("unsubscribe", [CONTROL_CHANNEL]))
+    after_leave = [args for call, args in control.presence_calls[leave:] if call == "set_state"]
+    assert all(state["status"] == "draining" for state in after_leave)
+
+
+def test_draining_waits_for_a_count_write_in_flight_and_is_the_last_state_before_the_leave(
+    backend,
+) -> None:
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+
+    in_flight = threading.Event()
+    release = threading.Event()
+    plain_set_state = control.set_state
+
+    def held_set_state() -> _Chain:
+        control.set_state = plain_set_state
+
+        def send(args: Dict[str, Any]) -> None:
+            in_flight.set()
+            release.wait(5)
+            control.presence_calls.append(("set_state", args["state"]))
+
+        return _Chain(send)
+
+    control.set_state = held_set_state
+    backend["sessions"].set(1)
+    assert in_flight.wait(5)
+
+    stopper = threading.Thread(target=handle.stop_and_wait)
+    stopper.start()
+    time.sleep(0.05)
+    assert ("unsubscribe", [CONTROL_CHANNEL]) not in control.presence_calls
+
+    release.set()
+    stopper.join(5)
+    assert _states_before_the_leave(control)[-1]["status"] == "draining"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({}, id="serves-tasks-only"),
+        pytest.param(
+            {"instance_id": "AG-echo_agent-own", "on_exchange": lambda *_: {}},
+            id="brings-its-own-instance-id",
+        ),
+    ],
+)
+def test_presence_state_carries_no_session_keys_for_a_task_wire_instance(
+    backend, options
+) -> None:
+    control = FakePubNub("control")
+    handle = _start(backend, control, handler=lambda *_: {}, **options)
+    wait_for(lambda: control.states())
+
     handle.stop()
+    assert ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls
+    for state in control.states():
+        assert "status" not in state
+        assert "sessions" not in state
+
+
+def test_leaves_the_channel_when_the_draining_state_never_settles(backend, monkeypatch) -> None:
+    monkeypatch.setattr(ai, "_DRAIN_STATE_WAIT_S", 0.1)
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    never = threading.Event()
+    control.set_state = lambda: _Chain(lambda _args: never.wait(5))
+
+    started = time.monotonic()
+    handle.stop_and_wait()
+
+    assert time.monotonic() - started < 2
+    assert ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls
+    never.set()
+
+
+def test_stops_the_client_only_after_the_leave_went_out(backend) -> None:
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    control.hold_leave = True
+
+    stopper = threading.Thread(target=handle.stop_and_wait)
+    stopper.start()
+    wait_for(lambda: ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls)
+    time.sleep(0.05)
+    assert ("stop", None) not in control.presence_calls
+
+    control.leave_went_out()
+    stopper.join(5)
+    calls = [call for call, _ in control.presence_calls]
+    assert calls.index("unsubscribe") < calls.index("stop")
+    assert control.states()[-1]["status"] == "draining"
+
+
+def test_stop_returns_at_once_for_a_session_provider_and_drains_in_the_background(
+    backend,
+) -> None:
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    control.hold_leave = True
+
+    handle.stop()
+
+    assert ("stop", None) not in control.presence_calls
+    wait_for(lambda: ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls)
+    control.leave_went_out()
+    wait_for(lambda: ("stop", None) in control.presence_calls)
+
+
+def test_dispatches_a_task_without_waiting_on_a_held_presence_write(backend) -> None:
+    control = FakePubNub("control")
+    ran = threading.Event()
+    handle = _start(
+        backend,
+        control,
+        on_exchange=lambda *_: {},
+        handler=lambda *_: ran.set() or {},
+    )
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    release = threading.Event()
+    control.set_state = lambda: _Chain(lambda _args: release.wait(5))
+
+    started = time.monotonic()
+    control.deliver(
+        CONTROL_CHANNEL,
+        "uuid-backend",
+        {
+            "type": "StartTask",
+            "taskId": "t-1",
+            "agentName": "echo_agent",
+            "ownerId": "alice",
+            "taskKind": "request",
+            "hasStream": False,
+        },
+    )
+
+    assert time.monotonic() - started < 1
+    assert ran.wait(2)
+    release.set()
+    handle.stop()
+
+
+START_TASK = {
+    "type": "StartTask",
+    "taskId": "t-1",
+    "agentName": "echo_agent",
+    "ownerId": "alice",
+    "taskKind": "request",
+    "hasStream": False,
+}
+
+
+def test_closes_its_open_sessions_before_it_leaves_waiting_for_one_still_opening(backend) -> None:
+    sessions = backend["sessions"]
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    sessions.set(2)
+
+    # One session closes at once; the other is still opening, so its close lands later.
+    def close() -> None:
+        sessions.set(1)
+        threading.Timer(0.1, lambda: sessions.set(0)).start()
+
+    sessions.on_close = close
+    open_at_the_leave: List[int] = []
+    plain_unsubscribe = control.unsubscribe
+
+    def unsubscribe() -> _Chain:
+        open_at_the_leave.append(sessions.open_session_count)
+        return plain_unsubscribe()
+
+    control.unsubscribe = unsubscribe
+
+    handle.stop_and_wait()
+
+    assert sessions.closes == 1
+    assert open_at_the_leave == [0]
+
+
+def test_dispatches_a_task_that_arrives_while_the_drain_waits_for_its_state(backend) -> None:
+    control = FakePubNub("control")
+    ran = threading.Event()
+    handle = _start(
+        backend, control, on_exchange=lambda *_: {}, handler=lambda *_: ran.set() or {}
+    )
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    release = threading.Event()
+    plain_set_state = control.set_state
+
+    def held_set_state() -> _Chain:
+        control.set_state = plain_set_state
+
+        def send(args: Dict[str, Any]) -> None:
+            release.wait(5)
+            control.presence_calls.append(("set_state", args["state"]))
+
+        return _Chain(send)
+
+    control.set_state = held_set_state
+
+    handle.stop()
+    control.deliver(CONTROL_CHANNEL, "uuid-backend", START_TASK)
+
+    assert ran.wait(2)
+    assert ("unsubscribe", [CONTROL_CHANNEL]) not in control.presence_calls
     release.set()
 
-    # The connect thread subscribes and then would start the provider, so wait for it to end.
-    connect_threads[0].join(3)
-    assert control.subscribed
-    assert _route_calls(backend) == []
 
-
-def test_builds_the_route_client_from_an_injected_clients_keys(backend) -> None:
+def test_takes_no_task_once_a_drain_has_started_its_leave(backend) -> None:
     control = FakePubNub("control")
+    ran = threading.Event()
+    handle = _start(
+        backend, control, on_exchange=lambda *_: {}, handler=lambda *_: ran.set() or {}
+    )
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    control.hold_leave = True
+
+    handle.stop()
+    wait_for(lambda: ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls)
+    control.deliver(CONTROL_CHANNEL, "uuid-backend", START_TASK)
+
+    assert not ran.wait(0.3)
+    control.leave_went_out()
+
+
+def test_takes_no_task_that_arrives_as_a_task_only_instance_leaves(backend) -> None:
+    control = FakePubNub("control")
+    ran = threading.Event()
+    handle = _start(backend, control, handler=lambda *_: ran.set() or {})
+    wait_for(lambda: control.states())
+    plain_unsubscribe = control.unsubscribe
+
+    def unsubscribe() -> _Chain:
+        control.deliver(CONTROL_CHANNEL, "uuid-backend", START_TASK)
+        return plain_unsubscribe()
+
+    control.unsubscribe = unsubscribe
+
+    handle.stop()
+
+    assert not ran.wait(0.3)
+
+
+def test_coalesces_a_burst_behind_a_held_write_into_one_write_of_the_final_state(backend) -> None:
+    sessions = backend["sessions"]
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    in_flight = threading.Event()
+    release = threading.Event()
+    plain_set_state = control.set_state
+
+    def held_set_state() -> _Chain:
+        control.set_state = plain_set_state
+
+        def send(args: Dict[str, Any]) -> None:
+            in_flight.set()
+            release.wait(5)
+            control.presence_calls.append(("set_state", args["state"]))
+
+        return _Chain(send)
+
+    control.set_state = held_set_state
+    sessions.set(1)
+    assert in_flight.wait(5)
+    writes = len(control.states())
+    sessions.set(2)
+    sessions.set(3)
+    time.sleep(0.05)
+
+    release.set()
+    wait_for(lambda: _has(control.last_state(), sessions=3))
+    time.sleep(0.05)
+    assert len(control.states()) == writes + 2
+    handle.stop()
+
+
+def test_coalesces_a_session_provider_s_writes_from_before_its_provider_starts(backend) -> None:
+    control = FakePubNub("control")
+    release = threading.Event()
+    control.set_state = lambda: _Chain(lambda _args: release.wait(5))
+
+    started = time.monotonic()
     _start(backend, control, on_exchange=lambda *_: {})
 
-    _wait_for_route(backend)
-    created = _route_client(backend).created_with
-    assert (created["publish_key"], created["subscribe_key"]) == ("pub-injected", "sub-injected")
+    assert time.monotonic() - started < 2
+    release.set()
 
 
-@pytest.mark.parametrize("missing", ["subscribe_key", "publish_key"])
-def test_serves_tasks_only_when_an_injected_client_lacks_a_key(
-    backend, monkeypatch, missing
-) -> None:
-    warnings: List[str] = []
+def test_still_leaves_within_the_drain_budget_when_a_session_close_hangs(backend) -> None:
+    sessions = backend["sessions"]
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=lambda *_: {})
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    sessions.set(1)
+    sessions.on_close = lambda: None
 
-    def capture(level, message, **fields):
-        if fields.get("event") == "session_provider_unavailable":
-            warnings.append(message)
+    started = time.monotonic()
+    handle.stop_and_wait()
 
-    monkeypatch.setattr(ai, "log_agent_instance_event", capture)
-    control = FakePubNub("control", **{missing: ""})
-    _start(backend, control, on_exchange=lambda *_: {})
-
-    wait_for(lambda: warnings)
-    assert _route_calls(backend) == []
+    assert ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls
+    assert time.monotonic() - started < 3

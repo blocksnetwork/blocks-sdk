@@ -1,3 +1,4 @@
+import { CURRENT_PROTOCOL_VERSION } from '../protocol-version.js';
 import type { AuthProvider } from '../auth-provider.js';
 import { ConsumerAuth, type TokenEndpointConfig, type TokenResult } from '../consumer-auth.js';
 import { resolveConsumerEndpoints, type BillingMode } from '../consumer-endpoints.js';
@@ -14,7 +15,7 @@ import {
   type Session,
   type SessionInput,
 } from './session.js';
-import { SESSION_ALREADY_OPEN, SessionError } from './session-errors.js';
+import { SESSION_ALREADY_OPEN, SessionAgentBusyError, SessionError } from './session-errors.js';
 import { succeedsWithin } from './deadlines.js';
 import { sendManagedClosedBeacon } from './managed-retry.js';
 import { type OpenedSession, SessionHttp } from './session-http.js';
@@ -22,6 +23,7 @@ import { type OpenedSession, SessionHttp } from './session-http.js';
 const logger = createLogger('BlocksClient');
 const CREATE = 'BlocksClient.create()';
 
+/** @experimental Part of the sessions preview; see {@link Session}. */
 export interface BlocksClientOptions {
   billingMode: BillingMode;
   cdmUrl?: string;
@@ -38,6 +40,7 @@ export interface BlocksClientOptions {
   rpcHeaders?: Record<string, string>;
 }
 
+/** @experimental Part of the sessions preview; see {@link Session}. */
 export interface OpenSessionOptions {
   /**
    * Makes the open safe to retry: the backend answers a repeat under the same key with the session
@@ -53,6 +56,7 @@ export interface OpenSessionOptions {
   readyTimeoutMs?: number;
 }
 
+/** @experimental Part of the sessions preview; see {@link Session}. */
 export interface CallOptions extends OpenSessionOptions {
   /** How long to wait for the exchange outcome once the session is ready. */
   timeoutMs?: number;
@@ -76,6 +80,8 @@ interface KeyHold {
   /** The open request was abandoned; `settled` resolves once its late answer has been handled. */
   onAbandoned(settled: Promise<unknown>): void;
 }
+
+const OPEN_BUSY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000];
 
 /**
  * The consumer client for sessions: open a session with an agent, or make one call.
@@ -208,7 +214,7 @@ export class BlocksClient {
     if (this.destroyed) throw destroyedError();
     const { http, subscribeKey, publishKey } = this.config;
     const ready = readyDeadline(options.readyTimeoutMs);
-    const opened = await this.requestOpen(agentName, options.idempotencyKey, ready, held);
+    const opened = await this.requestOpenWhileBusy(agentName, options.idempotencyKey, ready, held);
     if (isReplay(opened) && opened.state !== 'open') {
       if (this.destroyed) throw destroyedError();
       // Another client holds this session past its open, under the same transport identity and
@@ -249,7 +255,7 @@ export class BlocksClient {
 
   private sendClosedBeacon(opened: OpenedSession): Promise<unknown> {
     const { http } = this.config;
-    if (!opened.managed) return http.sendBeacon(opened.sessionId, 'closed');
+    if (!opened.managed) return this.closeUnheld(opened);
     // Bounded like a close: a stalled attempt must not hold the idempotency key.
     const attempt = new AbortController();
     return succeedsWithin(
@@ -257,6 +263,55 @@ export class BlocksClient {
       SESSION_CLOSE_TIMEOUT_MS,
       'abandoned managed closed beacon',
     ).finally(() => attempt.abort());
+  }
+
+  /** An open nobody will use: its creator's close goes on the channel, from a client made for it. */
+  private async closeUnheld(opened: OpenedSession): Promise<void> {
+    const { subscribeKey, publishKey } = this.config;
+    const pubnub = createPubNubClient({ subscribeKey, publishKey, userId: opened.consumerTransportUuid });
+    pubnub.setToken(opened.pamToken);
+    const { sessionId, sessionChannel } = opened;
+    try {
+      await pubnub.publish({
+        channel: sessionChannel,
+        message: {
+          type: 'session_close',
+          protocolVersion: CURRENT_PROTOCOL_VERSION,
+          sessionId,
+          seq: 1,
+          ts: Date.now(),
+        },
+        storeInHistory: true,
+        meta: { sessionId, protocolVersion: CURRENT_PROTOCOL_VERSION },
+      });
+    } finally {
+      pubnub.destroy();
+    }
+  }
+
+  /** Each wait ±20%, never past the ready deadline. */
+  private async requestOpenWhileBusy(
+    agentName: string,
+    idempotencyKey: string | undefined,
+    ready: ReadyDeadline,
+    held?: KeyHold,
+  ) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.requestOpen(agentName, idempotencyKey, ready, held);
+      } catch (err) {
+        const delayMs = OPEN_BUSY_DELAYS_MS[attempt];
+        if (!(err instanceof SessionAgentBusyError) || delayMs === undefined) throw err;
+        const waitMs = delayMs * (0.8 + Math.random() * 0.4);
+        if (this.destroyed || Date.now() + waitMs >= ready.at) throw err;
+        logger('info', 'every instance is at its session maximum; retrying the open', {
+          agentName,
+          retryInMs: Math.round(waitMs),
+        });
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        if (this.destroyed) throw destroyedError();
+      }
+    }
   }
 
   /** `POST /api/v1/sessions`, abandoned when the ready deadline passes or the client is destroyed. */

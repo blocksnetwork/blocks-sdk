@@ -55,7 +55,7 @@ const sendOneMessage = (client: TaskClient) =>
     ownerId: 'user-1',
   });
 
-describe('every SDK PubNub construction path enables keep-alive', () => {
+describe('every SDK PubNub construction path enables keep-alive on the default origin', () => {
   const originalFetch = globalThis.fetch;
   let fetchSpy: ReturnType<typeof vi.fn>;
 
@@ -72,6 +72,7 @@ describe('every SDK PubNub construction path enables keep-alive', () => {
   const expectOnlyKeepAliveClients = () => {
     expect(pubnubMocks.configs.length).toBeGreaterThan(0);
     for (const config of pubnubMocks.configs) {
+      expect(config.origin).toBe('pubsub.pubnub.com');
       expect(config.keepAlive).toBe(true);
       expect(config.keepAliveSettings).toEqual({ timeout: 30_000 });
     }

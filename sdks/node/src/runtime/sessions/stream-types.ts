@@ -6,7 +6,7 @@ export type StreamAddress =
 export type StreamCredentials = StreamAddress & {
   streamId: string;
   subscribeKey: string;
-  /** `null`: the PubNub default origin. */
+  /** `null`: the SDK's default origin. */
   origin: string | null;
 } & (
     | {

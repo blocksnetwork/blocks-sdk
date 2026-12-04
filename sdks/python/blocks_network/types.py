@@ -516,7 +516,9 @@ class AgentInstanceOptions:
     artifact_base_path: Optional[str] = None
     log_channel: Optional[str] = None
 
-    # Internal only — used by tests. Always auto-generated at runtime.
+    # Deprecated: omit it and the backend mints the instance id at connect. A
+    # caller-chosen id is still honoured, with a warning, and connects the way
+    # an SDK from before the session wire did.
     instance_id: Optional[str] = None
     concurrency: Optional[int] = None
     expected_instances: Optional[int] = None

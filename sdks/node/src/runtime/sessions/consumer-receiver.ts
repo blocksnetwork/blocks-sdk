@@ -12,11 +12,11 @@ import {
   type SessionMessage,
   type SessionParties,
   type SessionState,
+  type TerminalSessionState as TerminalState,
+  sessionEndOf,
 } from './types.js';
 
-type TerminalState = 'closed' | 'failed' | 'canceled';
-
-const TERMINAL_MESSAGES: ReadonlySet<unknown> = new Set(['session_closed', 'session_failed']);
+const TERMINAL_MESSAGES: ReadonlySet<unknown> = new Set(['session_closed', 'session_failed', 'session_end']);
 
 const FOREIGN_SUBSCRIBE = 'foreign_subscribe';
 const UNKNOWN_STREAM_KIND = 'session_stream';
@@ -360,6 +360,11 @@ export class ConsumerSessionReceiver {
         return this.end('closed');
       case 'session_failed':
         return this.end('failed', optionalString(message.error));
+      case 'session_end': {
+        const ending = sessionEndOf(message);
+        if (!ending) return;
+        return this.end(ending.state, ending.state === 'failed' ? ending.reason : undefined);
+      }
     }
   }
 

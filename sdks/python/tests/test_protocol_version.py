@@ -17,6 +17,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import re
 import os
 import threading
 import time
@@ -30,7 +31,9 @@ from blocks_network.protocol_version import (
     DEPRECATED_PROTOCOL_VERSIONS,
     PROTOCOL_VERSION_HEADER,
     SDK_VERSION,
+    SESSION_WIRE_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
+    connect_protocol_versions,
     is_deprecated,
     is_supported,
 )
@@ -61,6 +64,12 @@ class TestProtocolVersionConstants:
 
     def test_current_version_value(self) -> None:
         assert CURRENT_PROTOCOL_VERSION == "2026-05-01"
+
+    def test_session_wire_version_matches_the_other_layers(self) -> None:
+        """2026-12-01 is the literal the backend and the Node SDK use."""
+        assert SESSION_WIRE_PROTOCOL_VERSION == "2026-12-01"
+        assert connect_protocol_versions(False) == ["2026-05-01", "2026-12-01"]
+        assert connect_protocol_versions(True) == ["2026-05-01"]
 
     def test_supported_contains_current(self) -> None:
         assert CURRENT_PROTOCOL_VERSION in SUPPORTED_PROTOCOL_VERSIONS
@@ -96,7 +105,7 @@ class TestProtocolVersionConstants:
 class TestRegistrationVersionFields:
     def _mock_auth(self) -> MagicMock:
         auth = MagicMock()
-        auth.init.return_value = {"pamToken": "pam-test"}
+        auth.init.return_value = {"instanceId": "AG-minted-1", "pamToken": "pam-test"}
         return auth
 
     def test_payload_includes_sdk_version(self) -> None:
@@ -118,9 +127,82 @@ class TestRegistrationVersionFields:
         )
 
         payload = auth.init.call_args[1]["registration_payload"]
-        assert "protocolVersions" in payload
-        assert payload["protocolVersions"] == list(SUPPORTED_PROTOCOL_VERSIONS)
-        assert len(payload["protocolVersions"]) >= 1
+        assert "instanceId" not in payload
+        assert payload["protocolVersions"] == [*SUPPORTED_PROTOCOL_VERSIONS, SESSION_WIRE_PROTOCOL_VERSION]
+
+    def test_falls_back_to_a_local_instance_id_when_the_backend_does_not_mint(self) -> None:
+        from blocks_network.agent_auth import AgentAuthHttpError
+
+        # The answer a backend from before minting gives an id-less connect.
+        auth = MagicMock()
+        auth.init.side_effect = [
+            AgentAuthHttpError(
+                400, "Agent connect failed: instanceId: Invalid input: expected string, received undefined"
+            ),
+            {"pamToken": "pam-test"},
+        ]
+        result = connect_agent(
+            "test_agent",
+            ConnectAgentOptions(base_url="http://localhost:8080", agent_auth=auth),
+        )
+
+        legacy = auth.init.call_args_list[1][1]["registration_payload"]
+        assert re.fullmatch(r"AG-test_agent-[0-9a-f-]{36}", legacy["instanceId"])
+        assert legacy["protocolVersions"] == [CURRENT_PROTOCOL_VERSION]
+        assert result.instance_id == legacy["instanceId"]
+
+    def test_falls_back_at_most_once_and_never_for_a_caller_chosen_id(self) -> None:
+        from blocks_network.agent_auth import AgentAuthHttpError
+
+        def refused(**_kwargs):
+            raise AgentAuthHttpError(400, "Agent connect failed: instanceId: must start with AG-{agentName}-")
+
+        twice = MagicMock()
+        twice.init.side_effect = refused
+        with pytest.raises(RuntimeError, match="instanceId"):
+            connect_agent("test_agent", ConnectAgentOptions(base_url="http://localhost:8080", agent_auth=twice))
+        assert twice.init.call_count == 2
+
+        own = MagicMock()
+        own.init.side_effect = refused
+        with pytest.raises(RuntimeError, match="instanceId"):
+            connect_agent(
+                "test_agent",
+                ConnectAgentOptions(
+                    instance_id="AG-test_agent-own", base_url="http://localhost:8080", agent_auth=own
+                ),
+            )
+        assert own.init.call_count == 1
+
+    def test_does_not_fall_back_on_a_400_about_anything_else(self) -> None:
+        from blocks_network.agent_auth import AgentAuthHttpError
+
+        auth = MagicMock()
+        auth.init.side_effect = AgentAuthHttpError(400, "Agent connect failed: listing: Invalid option")
+        with pytest.raises(RuntimeError, match="listing"):
+            connect_agent(
+                "test_agent",
+                ConnectAgentOptions(base_url="http://localhost:8080", agent_auth=auth),
+            )
+        assert auth.init.call_count == 1
+
+    def test_own_instance_id_leaves_the_session_wire_out(self) -> None:
+        # An answer without instanceId, as a backend from before minting gives.
+        auth = MagicMock()
+        auth.init.return_value = {"pamToken": "pam-test"}
+        result = connect_agent(
+            "test_agent",
+            ConnectAgentOptions(
+                instance_id="AG-test_agent-own",
+                base_url="http://localhost:8080",
+                agent_auth=auth,
+            ),
+        )
+
+        payload = auth.init.call_args[1]["registration_payload"]
+        assert payload["instanceId"] == "AG-test_agent-own"
+        assert payload["protocolVersions"] == [CURRENT_PROTOCOL_VERSION]
+        assert result.instance_id == "AG-test_agent-own"
 
     def test_payload_includes_preferred_protocol_version(self) -> None:
         auth = self._mock_auth()
@@ -181,7 +263,7 @@ class TestRegistrationHeader:
 
         def _mock_init(registration_payload=None):
             captured_payload.update(registration_payload or {})
-            return {"pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
+            return {"instanceId": "AG-minted-1", "pamToken": "pam-123", "accessToken": "jwt-1", "refreshToken": "rt-1"}
 
         mock_auth.init.side_effect = _mock_init
 
@@ -195,7 +277,7 @@ class TestRegistrationHeader:
 
         # The payload should include version fields even through auth path
         assert captured_payload["sdkVersion"] == SDK_VERSION
-        assert captured_payload["protocolVersions"] == list(SUPPORTED_PROTOCOL_VERSIONS)
+        assert captured_payload["protocolVersions"] == [*SUPPORTED_PROTOCOL_VERSIONS, SESSION_WIRE_PROTOCOL_VERSION]
         assert captured_payload["preferredProtocolVersion"] == CURRENT_PROTOCOL_VERSION
 
 
@@ -741,6 +823,7 @@ class TestPresenceStateInInstance:
         _wait_for(lambda: len(records) >= 1)
         state = records[0]["state"]
         assert state["preferredProtocolVersion"] == CURRENT_PROTOCOL_VERSION
-        assert state["protocolVersions"] == list(SUPPORTED_PROTOCOL_VERSIONS)
+        # Connect gave no renewable control token, so StartTask's is still taken.
+        assert state["protocolVersions"] == [*SUPPORTED_PROTOCOL_VERSIONS]
 
         result["stop"]()

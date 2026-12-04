@@ -6,7 +6,7 @@
  * - RPC header emission (Blocks-Protocol-Version)
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { CURRENT_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, SDK_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from '../src/runtime/protocol-version.js';
+import { CURRENT_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, SDK_VERSION, SUPPORTED_PROTOCOL_VERSIONS, SESSION_WIRE_PROTOCOL_VERSION } from '../src/runtime/protocol-version.js';
 import { StaticAuthProvider } from '../src/runtime/auth-provider.js';
 
 // ============================================================================
@@ -16,8 +16,8 @@ import { StaticAuthProvider } from '../src/runtime/auth-provider.js';
 describe('registration payload includes version fields', () => {
   let savedCliVersion: string | undefined;
 
-  function mockAgentAuth() {
-    return { init: vi.fn().mockResolvedValue({ pamToken: 'pam-test' }) };
+  function mockAgentAuth(result: Record<string, unknown> = { instanceId: 'AG-test_agent-minted' }) {
+    return { init: vi.fn().mockResolvedValue({ pamToken: 'pam-test', ...result }) };
   }
 
   beforeEach(() => {
@@ -35,7 +35,6 @@ describe('registration payload includes version fields', () => {
     const auth = mockAgentAuth();
 
     await connectAgent('test_agent', {
-      instanceId: 'AG-test-123',
       baseUrl: 'http://test-api.example.com',
       agentAuth: auth as any,
     });
@@ -44,8 +43,76 @@ describe('registration payload includes version fields', () => {
     const payload = auth.init.mock.calls[0][0];
 
     expect(payload.sdkVersion).toBe(SDK_VERSION);
-    expect(payload.protocolVersions).toEqual([...SUPPORTED_PROTOCOL_VERSIONS]);
+    expect(payload).not.toHaveProperty('instanceId');
+    expect(payload.protocolVersions).toEqual([...SUPPORTED_PROTOCOL_VERSIONS, SESSION_WIRE_PROTOCOL_VERSION]);
     expect(payload.preferredProtocolVersion).toBe(CURRENT_PROTOCOL_VERSION);
+  });
+
+  it('falls back to a locally chosen instanceId when the backend does not mint', async () => {
+    const { connectAgent } = await import('../src/runtime/agent-registry.js');
+    const { AgentAuthHttpError } = await import('../src/runtime/agent-auth.js');
+    // The answer a backend from before minting gives an id-less connect.
+    const auth = {
+      init: vi
+        .fn()
+        .mockRejectedValueOnce(new AgentAuthHttpError(400, 'Agent registration failed: instanceId: Invalid input: expected string, received undefined'))
+        .mockResolvedValueOnce({ pamToken: 'pam-test' }),
+    };
+
+    const result = await connectAgent('test_agent', { baseUrl: 'http://test-api.example.com', agentAuth: auth as any });
+
+    const legacy = auth.init.mock.calls[1][0];
+    expect(legacy.instanceId).toMatch(/^AG-test_agent-[0-9a-f-]{36}$/);
+    expect(legacy.protocolVersions).toEqual([CURRENT_PROTOCOL_VERSION]);
+    expect(result.instanceId).toBe(legacy.instanceId);
+  });
+
+  it('falls back at most once, and never for a caller-chosen instanceId', async () => {
+    const { connectAgent } = await import('../src/runtime/agent-registry.js');
+    const { AgentAuthHttpError } = await import('../src/runtime/agent-auth.js');
+    const refused = () => new AgentAuthHttpError(400, 'Agent registration failed: instanceId: must start with AG-{agentName}-');
+
+    const twice = { init: vi.fn().mockRejectedValue(refused()) };
+    await expect(
+      connectAgent('test_agent', { baseUrl: 'http://test-api.example.com', agentAuth: twice as any }),
+    ).rejects.toThrow(/instanceId/);
+    expect(twice.init).toHaveBeenCalledTimes(2);
+
+    const own = { init: vi.fn().mockRejectedValue(refused()) };
+    await expect(
+      connectAgent('test_agent', { instanceId: 'AG-test_agent-own', baseUrl: 'http://test-api.example.com', agentAuth: own as any }),
+    ).rejects.toThrow(/instanceId/);
+    expect(own.init).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not fall back on a 400 about anything else', async () => {
+    const { connectAgent } = await import('../src/runtime/agent-registry.js');
+    const { AgentAuthHttpError } = await import('../src/runtime/agent-auth.js');
+    const auth = {
+      init: vi.fn().mockRejectedValue(new AgentAuthHttpError(400, 'Agent registration failed: listing: Invalid option')),
+    };
+
+    await expect(
+      connectAgent('test_agent', { baseUrl: 'http://test-api.example.com', agentAuth: auth as any }),
+    ).rejects.toThrow(/listing/);
+    expect(auth.init).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the session-wire version out when the caller brings its own instanceId', async () => {
+    const { connectAgent } = await import('../src/runtime/agent-registry.js');
+    // An answer without instanceId, as a backend from before minting gives.
+    const auth = mockAgentAuth({});
+
+    const result = await connectAgent('test_agent', {
+      instanceId: 'AG-test_agent-own',
+      baseUrl: 'http://test-api.example.com',
+      agentAuth: auth as any,
+    });
+
+    const payload = auth.init.mock.calls[0][0];
+    expect(payload.instanceId).toBe('AG-test_agent-own');
+    expect(payload.protocolVersions).toEqual([CURRENT_PROTOCOL_VERSION]);
+    expect(result.instanceId).toBe('AG-test_agent-own');
   });
 
   it('includes cliVersion when BLOCKS_CLI_VERSION env is set', async () => {

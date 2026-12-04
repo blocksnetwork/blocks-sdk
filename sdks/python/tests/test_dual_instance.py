@@ -16,6 +16,17 @@ MOCK_CDM_CONFIG = CdmConfig(
 )
 
 
+def _connected():
+    """Answer connect the way the backend does: a control channel and a minted id."""
+    return patch(
+        "blocks_network.agent_registry.connect_agent",
+        return_value=ConnectAgentResult(
+            control_channel="agent.test-agent-id.control",
+            instance_id="AG-test_agent-minted",
+        ),
+    )
+
+
 def _make_mock_pn() -> MagicMock:
     """Create a mock PubNub client that supports chained builder calls."""
     mock = MagicMock()
@@ -56,6 +67,7 @@ class TestSingleActiveInstance:
         )
 
         with (
+            _connected(),
             patch("blocks_network.agent_instance.fetch_cdm_config", return_value=MOCK_CDM_CONFIG),
             patch("blocks_network.agent_instance.get_agent", return_value=mock_entry),
         ):
@@ -83,6 +95,7 @@ class TestSingleActiveInstance:
         )
 
         with (
+            _connected(),
             patch("blocks_network.agent_instance.fetch_cdm_config", return_value=MOCK_CDM_CONFIG),
             patch("blocks_network.agent_instance.get_agent", return_value=mock_entry),
         ):
@@ -109,6 +122,7 @@ class TestSingleActiveInstance:
         )
 
         with (
+            _connected(),
             patch("blocks_network.agent_instance.fetch_cdm_config", return_value=MOCK_CDM_CONFIG),
             patch("blocks_network.agent_instance.get_agent", return_value=mock_entry),
         ):
@@ -138,6 +152,7 @@ class TestRegistryEnvironmentSelection:
         )
 
         with (
+            _connected(),
             patch(
                 "blocks_network.agent_instance.fetch_cdm_config",
                 return_value=MOCK_CDM_CONFIG,
@@ -173,6 +188,7 @@ class TestRegistryEnvironmentSelection:
         )
 
         with (
+            _connected(),
             patch(
                 "blocks_network.agent_instance.fetch_cdm_config",
                 return_value=MOCK_CDM_CONFIG,
@@ -208,6 +224,7 @@ class TestRegistryEnvironmentSelection:
         )
 
         with (
+            _connected(),
             patch(
                 "blocks_network.agent_instance.fetch_cdm_config",
                 return_value=MOCK_CDM_CONFIG,
@@ -255,6 +272,7 @@ class TestRegistryEnvironmentSelection:
         )
 
         with (
+            _connected(),
             patch(
                 "blocks_network.agent_instance.fetch_cdm_config",
                 return_value=MOCK_CDM_CONFIG,
@@ -288,6 +306,7 @@ class TestRegistryEnvironmentSelection:
         mock_create_pn.return_value = mock_pn
 
         with (
+            _connected(),
             patch(
                 "blocks_network.agent_instance.fetch_cdm_config",
                 return_value=MOCK_CDM_CONFIG,
@@ -315,6 +334,7 @@ class TestRegistryEnvironmentSelection:
         mock_create_pn.return_value = mock_pn
 
         with (
+            _connected(),
             patch(
                 "blocks_network.agent_instance.fetch_cdm_config",
                 return_value=MOCK_CDM_CONFIG,
@@ -360,7 +380,7 @@ class TestSwitchEnvironmentPamToken:
             ),
             patch(
                 "blocks_network.agent_registry.connect_agent",
-                return_value=ConnectAgentResult(control_channel="agent.test-agent-id.control"),
+                return_value=ConnectAgentResult(control_channel="agent.test-agent-id.control", instance_id="AG-test_agent-minted"),
             ),
         ):
             opts = AgentInstanceOptions(
@@ -388,10 +408,17 @@ class TestSwitchEnvironmentPamToken:
             "pamToken": "token-for-network",
         }
         msg_event.user_metadata = {"broadcast": "true"}
-        listener.message(mock_pn, msg_event)
+        task_client = result["task_client"]
+        with patch.object(task_client, "update_keys", wraps=task_client.update_keys) as update_keys:
+            listener.message(mock_pn, msg_event)
 
         # New client should have set_token called with the provided pamToken
         new_mock_pn.set_token.assert_called_with("token-for-network")
+        # The switch completes: the TaskClient moves to the network keys and the
+        # replacement control client publishes the instance's presence state.
+        update_keys.assert_called_once_with(subscribe_key="sub-c-nw", publish_key="pub-c-nw")
+        state_call = new_mock_pn.set_state.return_value.channels.return_value.state
+        assert state_call.call_args.args[0]["instanceId"] == "AG-test_agent-minted"
 
         result["stop"]()
 
@@ -421,7 +448,7 @@ class TestSwitchEnvironmentPamToken:
             ),
             patch(
                 "blocks_network.agent_registry.connect_agent",
-                return_value=ConnectAgentResult(control_channel="agent.test-agent-id.control"),
+                return_value=ConnectAgentResult(control_channel="agent.test-agent-id.control", instance_id="AG-test_agent-minted"),
             ),
         ):
             opts = AgentInstanceOptions(
@@ -478,7 +505,7 @@ class TestSwitchEnvironmentPamToken:
             ),
             patch(
                 "blocks_network.agent_registry.connect_agent",
-                return_value=ConnectAgentResult(control_channel="agent.test-agent-id.control"),
+                return_value=ConnectAgentResult(control_channel="agent.test-agent-id.control", instance_id="AG-test_agent-minted"),
             ),
         ):
             opts = AgentInstanceOptions(

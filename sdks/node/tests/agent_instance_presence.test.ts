@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import PubNub from 'pubnub';
 import { startAgentInstance, type AgentInstancePresenceState } from '../src/runtime/agent-instance.js';
 import { makeTestCard } from './helpers/test-card.js';
+import { mintedInstanceId } from './helpers/minted-instance-id.js';
 import { removeAgent } from '../src/runtime/agent-registry.js';
 import { hasLiveEnv, hasBackendEnv, getBaseUrl, publishAgent } from './helpers/live-test-config.js';
 
@@ -32,6 +33,7 @@ beforeAll(() => {
         expiresIn: 3600,
         agentId,
         controlChannel: `agent.${agentId}.control`,
+        instanceId: mintedInstanceId(init),
       }),
     };
   }) as unknown as typeof fetch;

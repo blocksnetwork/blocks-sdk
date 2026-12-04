@@ -9,6 +9,8 @@ import {
   type SessionParties,
   type SessionState,
   type StartedExchange,
+  type TerminalSessionState,
+  sessionEndOf,
 } from './types.js';
 
 const logger = createLogger('Session');
@@ -29,7 +31,7 @@ export interface ProviderReceiverEvents {
    */
   onCloseRequested?(): void;
   /** A backend notice ended the session: cancel the in-flight exchange and publish nothing. */
-  onBackendNotice?(state: 'closed' | 'failed', detail: string | undefined): void;
+  onBackendNotice?(state: TerminalSessionState, detail: string | undefined): void;
   onRouteProbe?(nonce: string): void;
   onGap?(gap: SeqGap): void;
 }
@@ -91,7 +93,7 @@ export class ProviderSessionReceiver {
   }
 
   /** Ends the session once the provider has published its terminal message. */
-  terminate(state: 'closed' | 'failed'): void {
+  terminate(state: TerminalSessionState): void {
     if (!this.isTerminal) this.current = state;
   }
 
@@ -109,6 +111,13 @@ export class ProviderSessionReceiver {
       return;
     }
     if (this.isTerminal) return;
+    if (message.type === 'session_end') {
+      const ending = sessionEndOf(message);
+      if (!ending) return;
+      this.current = ending.state;
+      this.events.onBackendNotice?.(ending.state, ending.reason);
+      return;
+    }
     const state = message.type === 'session_failed' ? 'failed' : 'closed';
     this.current = state;
     const detail = state === 'failed' ? message.error : message.reason;

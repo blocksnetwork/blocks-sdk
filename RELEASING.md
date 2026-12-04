@@ -16,7 +16,10 @@ files to maintain -- the tag is the single source of truth.
 
 Append `-rc` to the version for a pre-release (e.g. `node-npm-v0.2.0-rc`).
 Pre-releases use the exact same pipeline -- npm and PyPI treat the `-rc`
-suffix as a pre-release version that consumers won't get by default.
+suffix as a pre-release version that consumers won't get by default. The
+Node SDK publishes a pre-release under the npm dist-tag `next`
+(`npm install @blocks-network/sdk@next`), so `latest` stays on the last
+stable version.
 
 ## Publishing
 

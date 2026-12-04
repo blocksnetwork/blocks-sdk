@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional
 from pubnub.pnconfiguration import PNConfiguration
 from pubnub.pubnub import PubNub
 
+from ..pubnub_client import PUBNUB_ORIGIN
 from .descriptor import StreamDescriptor
 from .stream_bundle import StreamBundle
 from .types import InboundMessage, StreamBundleConfig
@@ -361,6 +362,7 @@ class StreamClient:
 
         # Create PubNub client instance
         pn_config = PNConfiguration()
+        pn_config.origin = PUBNUB_ORIGIN
         pn_config.subscribe_key = subscribe_key
         pn_config.publish_key = publish_key
         pn_config.user_id = self._uuid

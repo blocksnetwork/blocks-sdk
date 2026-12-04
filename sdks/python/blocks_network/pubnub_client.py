@@ -27,12 +27,15 @@ except ImportError:  # pragma: no cover
 
 
 # The pubnub SDK's transport is httpx, whose client logs every request at
-# INFO on the "httpx" logger ("HTTP Request: GET https://ps.pndsn.com/...
+# INFO on the "httpx" logger ("HTTP Request: GET https://pubsub.pubnub.com/...
 # 200 OK"). httpcore (httpx's connection layer) is similarly chatty. Neither
 # is the "pubnub" logger our retry-forwarder manages, so the de-brand /
 # log-hygiene work never touched them and the per-subscribe/heartbeat lines
 # leak into agent logs once the host configures a root handler at INFO.
 _TRANSPORT_LOGGER_NAMES = ("httpx", "httpcore")
+
+# Not h2.pubnubapi.com: the SDK's synchronous httpx client speaks HTTP/1.1 only.
+PUBNUB_ORIGIN = "pubsub.pubnub.com"
 
 # All PubNub keysets resolve to these hosts regardless of per-client origin,
 # so the message-content filter is origin-independent and install-once safe.
@@ -400,6 +403,7 @@ def create_pubnub_client(
         )
 
     pnconfig = PNConfiguration()
+    pnconfig.origin = PUBNUB_ORIGIN
     pnconfig.subscribe_key = effective_subscribe_key
     pnconfig.user_id = effective_user_id
     pnconfig.daemon = True

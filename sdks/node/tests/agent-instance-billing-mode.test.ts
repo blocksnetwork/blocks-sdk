@@ -55,6 +55,7 @@ vi.mock('../src/runtime/agent-registry.js', () => ({
     pamToken: null,
     agentId: 'aaaaaaaa-1111-2222-3333-444444444444',
     controlChannel: 'agent.aaaaaaaa-1111-2222-3333-444444444444.control',
+    instanceId: 'AG-minted-00000000-0000-4000-8000-000000000000',
   }),
   getAgent: vi.fn(),
 }));

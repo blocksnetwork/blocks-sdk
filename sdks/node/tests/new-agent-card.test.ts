@@ -35,6 +35,7 @@ beforeAll(() => {
       expiresIn: 60,
       agentId: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa',
       controlChannel: 'agent.aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.control',
+      instanceId: 'AG-minted-00000000-0000-4000-8000-000000000000',
     }),
   }) as unknown as typeof fetch;
 });
