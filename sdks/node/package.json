@@ -43,10 +43,11 @@
   },
   "dependencies": {
     "dotenv": "^16.4.0",
-    "pubnub": "~10.2.3",
+    "pubnub": "~14.0.1",
     "tsx": "~4.23.0"
   },
   "devDependencies": {
+    "@types/node": "^25.7.0",
     "@typescript-eslint/eslint-plugin": "^7.0.0",
     "@typescript-eslint/parser": "^7.0.0",
     "ajv": "^8.17.1",

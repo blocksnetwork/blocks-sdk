@@ -26,12 +26,16 @@ class SessionContext:
         owner_id: str,
         caller_claims: Dict[str, Any],
         close: Callable[[], None],
+        connections: Any,
     ) -> None:
         self.session_id = session_id
         self.agent_name = agent_name
         self.org_id = org_id
         self.owner_id = owner_id
         self.caller_claims = caller_claims
+        # ``connections.get_token(integration, force_refresh=None)`` asks the backend for the
+        # opener's token on every call.
+        self.connections = connections
         self._close = close
 
     def close(self) -> None:

@@ -1,5 +1,5 @@
-"""start_agent_instance with session handlers: the backend's HTTP and both PubNub clients are
-faked, and the route client goes through the real PubNub adapter."""
+"""start_agent_instance with session handlers: connect and every PubNub client are faked; a
+session's client goes through the real PubNub adapter."""
 
 from __future__ import annotations
 
@@ -18,12 +18,10 @@ from blocks_network.agent_registry import ConnectAgentResult
 from blocks_network.types import AgentInstanceOptions
 
 from tests.conftest import minimal_card
-from tests.session_provider_fakes import (
-    route_grant_body,
-    wait_for,
-)
+from tests.session_provider_fakes import wait_for
 
 CONTROL_CHANNEL = "agent.cccccccc.control"
+INSTANCE_CHANNEL = "agent.cccccccc.1111"
 AGENT_JWT = "agent-jwt"
 
 
@@ -54,6 +52,7 @@ class FakePubNub:
         self.presence_calls: List[Any] = []
         # Set to hold the leave's completion until the test calls leave_went_out().
         self.hold_leave: Optional[bool] = None
+        self.history_reads: List[Dict[str, Any]] = []
 
     def add_listener(self, listener: Any) -> None:
         self.listeners.append(listener)
@@ -94,6 +93,19 @@ class FakePubNub:
     def publish(self) -> _Chain:
         return _Chain(lambda args: self.published.append(args["message"]))
 
+    def fetch_messages(self) -> _Chain:
+        """Answers from ``history``: (timetoken, publisher, message), the newest last."""
+
+        def done(args):
+            self.history_reads.append(args)
+            items = [
+                SimpleNamespace(timetoken=tt, uuid=uuid, message=message)
+                for tt, uuid, message in getattr(self, "history", [])
+            ]
+            return SimpleNamespace(result=SimpleNamespace(channels={args["channels"][0]: items}))
+
+        return _Chain(done)
+
     def set_state(self) -> _Chain:
         return _Chain(lambda args: self.presence_calls.append(("set_state", args["state"])))
 
@@ -125,14 +137,22 @@ class FakePubNub:
 
 
 class FakeOpenSessions:
-    """The open sessions the instance is given; the new provider runtime will provide them."""
+    """Stands in for the instance's session runtime, so a test sets its open session count."""
 
     def __init__(self) -> None:
         """Start with no sessions and no listeners."""
         self._count = 0
         self._listeners: List[Any] = []
         self.closes = 0
+        self.stops = 0
+        self.received: List[Any] = []
         self.on_close: Optional[Any] = None
+
+    def receive(self, message: Any) -> None:
+        self.received.append(message)
+
+    def stop(self) -> None:
+        self.stops += 1
 
     @property
     def open_session_count(self) -> int:
@@ -156,55 +176,57 @@ class FakeOpenSessions:
         self._listeners.append(listener)
 
 
+def connect_result(**fields: Any) -> ConnectAgentResult:
+    """A session-wire connect: a renewable control token and an instance channel."""
+    return ConnectAgentResult(
+        **{
+            "agent_id": "agent-1",
+            "control_channel": CONTROL_CHANNEL,
+            "instance_id": "AG-echo_agent-1",
+            "pam_token": "control-token",
+            "pam_token_ttl_minutes": 1440,
+            "instance_channel": INSTANCE_CHANNEL,
+            **fields,
+        }
+    )
+
+
 @pytest.fixture
 def backend(monkeypatch):
-    """Fakes connect and the agent-JWT HTTP calls; ``route_answer`` is (status, body)."""
-    state: Dict[str, Any] = {"calls": [], "route_answer": (201, route_grant_body())}
+    """Fakes connect, every PubNub client, and the instance's session runtime unless a test
+    asks for the real one with ``real_sessions``."""
+    state: Dict[str, Any] = {"connects": [], "connect_results": []}
 
     def fake_connect(_agent_name, options):
         options.agent_auth._access_token = AGENT_JWT
-        return ConnectAgentResult(
-            agent_id="agent-1", control_channel=CONTROL_CHANNEL, instance_id="AG-echo_agent-1"
-        )
+        state["connects"].append(options)
+        results = state["connect_results"]
+        answer = results.pop(0) if results else connect_result()
+        return answer
 
-    def fake_request(_self, url, method="GET", body=None, headers=None):
-        path = url.replace("http://backend.test", "")
-        sent = json.loads(body) if body else None
-        state["calls"].append(
-            {
-                "method": method,
-                "path": path,
-                "authorization": headers.get("Authorization"),
-                "body": sent,
-            }
-        )
-        if path == "/api/v1/provider/routes":
-            status, answer = state["route_answer"]
-            if status >= 300:
-                raise _HttpError(status, answer)
-            return answer, status
-        if path == "/api/v1/provider/checkpoints":
-            return {"routeId": sent["routeId"], "idempotencyKey": sent["idempotencyKey"]}, 200
-        if path.startswith("/api/v1/provider/sessions/") and "lookup" in state:
-            return state["lookup"](path.rsplit("/", 1)[-1]), 200
-        return {}, 200
-
-    route_clients: List[FakePubNub] = []
+    created: List[FakePubNub] = []
 
     def fake_create_pubnub_client(**kwargs):
         client = FakePubNub(kwargs.get("user_id", ""), kwargs.get("subscribe_key", ""))
         client.created_with = kwargs
-        route_clients.append(client)
+        created.append(client)
         return client
 
+    real_instance_sessions = ai.InstanceSessions
+
+    def instance_sessions(**kwargs):
+        state["session_options"] = kwargs
+        if state.get("real_sessions"):
+            state["runtime"] = real_instance_sessions(**kwargs)
+            return state["runtime"]
+        return state["sessions"]
+
     monkeypatch.setattr("blocks_network.agent_registry.connect_agent", fake_connect)
-    monkeypatch.setattr(AgentAuth, "_request", fake_request)
+    monkeypatch.setattr(AgentAuth, "_request", lambda *_a, **_k: ({}, 200))
     monkeypatch.setattr(ai, "create_pubnub_client", fake_create_pubnub_client)
-    state["route_clients"] = route_clients
+    monkeypatch.setattr(ai, "InstanceSessions", instance_sessions)
+    state["created"] = created
     state["sessions"] = FakeOpenSessions()
-    monkeypatch.setattr(
-        "blocks_network._session.open_sessions.provided_open_sessions", lambda: state["sessions"]
-    )
     handles: List[Any] = []
     state["handles"] = handles
     yield state
@@ -226,20 +248,17 @@ def _start(backend, control: FakePubNub, **options: Any):
     return handle
 
 
-def _route_calls(backend) -> List[Dict[str, Any]]:
-    return [c for c in backend["calls"] if c["path"] == "/api/v1/provider/routes"]
-
-
-def test_serves_tasks_only_and_registers_no_route_when_on_exchange_is_set(
+def test_serves_tasks_only_when_connect_gives_no_renewable_control_token(
     backend, monkeypatch
 ) -> None:
-    warnings: List[str] = []
+    infos: List[str] = []
 
     def capture(level, message, **fields):
         if fields.get("event") == "session_provider_unavailable":
-            warnings.append(message)
+            infos.append(message)
 
     monkeypatch.setattr(ai, "log_agent_instance_event", capture)
+    backend["connect_results"].append(connect_result(pam_token_ttl_minutes=None))
     control = FakePubNub("control")
     handled = threading.Event()
     handle = _start(
@@ -260,23 +279,35 @@ def test_serves_tasks_only_and_registers_no_route_when_on_exchange_is_set(
     control.listeners[0].message(control, event)
 
     assert handled.wait(3)
-    assert warnings and "Node SDK" in warnings[0]
-    assert _route_calls(backend) == []
+    assert infos == ["sessions are not available for this instance; serving tasks only"]
+    assert control.subscribed == [[CONTROL_CHANNEL]]
+    assert "session_options" not in backend
 
 
 def _has(state: Dict[str, Any], **expected: Any) -> bool:
     return all(state.get(key) == value for key, value in expected.items())
 
 
+def _leave_index(control: FakePubNub) -> Optional[int]:
+    for index, (call, args) in enumerate(list(control.presence_calls)):
+        if call == "unsubscribe" and CONTROL_CHANNEL in args:
+            return index
+    return None
+
+
+def _left(control: FakePubNub) -> bool:
+    return _leave_index(control) is not None
+
+
 def _states_before_the_leave(control: FakePubNub) -> List[Dict[str, Any]]:
-    leave = control.presence_calls.index(("unsubscribe", [CONTROL_CHANNEL]))
+    leave = _leave_index(control)
     return [args for call, args in control.presence_calls[:leave] if call == "set_state"]
 
 
 def test_writes_no_status_while_no_session_can_be_opened_and_draining_before_it_leaves(
     backend,
 ) -> None:
-    backend["sessions"] = None
+    backend["connect_results"].append(connect_result(instance_channel=None))
     control = FakePubNub("control")
     handle = _start(backend, control, on_exchange=lambda *_: {})
     wait_for(control.states)
@@ -307,7 +338,7 @@ def test_presence_state_is_offered_with_its_session_count_and_draining_before_th
 
     handle.stop_and_wait()
     assert _states_before_the_leave(control)[-1]["status"] == "draining"
-    leave = control.presence_calls.index(("unsubscribe", [CONTROL_CHANNEL]))
+    leave = _leave_index(control)
     after_leave = [args for call, args in control.presence_calls[leave:] if call == "set_state"]
     assert all(state["status"] == "draining" for state in after_leave)
 
@@ -340,7 +371,7 @@ def test_draining_waits_for_a_count_write_in_flight_and_is_the_last_state_before
     stopper = threading.Thread(target=handle.stop_and_wait)
     stopper.start()
     time.sleep(0.05)
-    assert ("unsubscribe", [CONTROL_CHANNEL]) not in control.presence_calls
+    assert not _left(control)
 
     release.set()
     stopper.join(5)
@@ -365,7 +396,7 @@ def test_presence_state_carries_no_session_keys_for_a_task_wire_instance(
     wait_for(lambda: control.states())
 
     handle.stop()
-    assert ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls
+    assert _left(control)
     for state in control.states():
         assert "status" not in state
         assert "sessions" not in state
@@ -383,7 +414,7 @@ def test_leaves_the_channel_when_the_draining_state_never_settles(backend, monke
     handle.stop_and_wait()
 
     assert time.monotonic() - started < 2
-    assert ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls
+    assert _left(control)
     never.set()
 
 
@@ -395,7 +426,7 @@ def test_stops_the_client_only_after_the_leave_went_out(backend) -> None:
 
     stopper = threading.Thread(target=handle.stop_and_wait)
     stopper.start()
-    wait_for(lambda: ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls)
+    wait_for(lambda: _left(control))
     time.sleep(0.05)
     assert ("stop", None) not in control.presence_calls
 
@@ -417,7 +448,7 @@ def test_stop_returns_at_once_for_a_session_provider_and_drains_in_the_backgroun
     handle.stop()
 
     assert ("stop", None) not in control.presence_calls
-    wait_for(lambda: ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls)
+    wait_for(lambda: _left(control))
     control.leave_went_out()
     wait_for(lambda: ("stop", None) in control.presence_calls)
 
@@ -518,7 +549,7 @@ def test_dispatches_a_task_that_arrives_while_the_drain_waits_for_its_state(back
     control.deliver(CONTROL_CHANNEL, "uuid-backend", START_TASK)
 
     assert ran.wait(2)
-    assert ("unsubscribe", [CONTROL_CHANNEL]) not in control.presence_calls
+    assert not _left(control)
     release.set()
 
 
@@ -532,7 +563,7 @@ def test_takes_no_task_once_a_drain_has_started_its_leave(backend) -> None:
     control.hold_leave = True
 
     handle.stop()
-    wait_for(lambda: ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls)
+    wait_for(lambda: _left(control))
     control.deliver(CONTROL_CHANNEL, "uuid-backend", START_TASK)
 
     assert not ran.wait(0.3)
@@ -614,5 +645,240 @@ def test_still_leaves_within_the_drain_budget_when_a_session_close_hangs(backend
     started = time.monotonic()
     handle.stop_and_wait()
 
-    assert ("unsubscribe", [CONTROL_CHANNEL]) in control.presence_calls
+    assert _left(control)
     assert time.monotonic() - started < 3
+
+
+# -- the real session runtime behind the instance channel ------------------------------------
+
+
+SESSION_NEW = {
+    "type": "session_new",
+    "sessionId": "s1",
+    "channel": "sess.s1",
+    "pamToken": "session-token",
+    "ttlMinutes": 43200,
+    "creatorId": "con-1",
+    "backendId": "blocks-backend",
+    "agentName": "echo_agent",
+    "orgId": "org-1",
+    "ownerId": "user-1",
+    "callerClaims": {},
+}
+
+
+def test_subscribes_to_its_instance_channel_and_serves_a_session_offered_there(backend) -> None:
+    backend["real_sessions"] = True
+    control = FakePubNub("control")
+
+    def on_exchange(_ctx, exchange):
+        return {"artifacts": [{"data": "echo", "mimeType": "text/plain"}]}
+
+    _start(backend, control, on_exchange=on_exchange)
+    wait_for(lambda: _has(control.last_state(), status="offered", sessions=0, maxSessions=1))
+    assert control.subscribed == [[CONTROL_CHANNEL, INSTANCE_CHANNEL]]
+    assert backend["connects"][0].max_sessions == 1
+
+    control.deliver(INSTANCE_CHANNEL, "blocks-backend", SESSION_NEW)
+    wait_for(lambda: len(backend["created"]) == 1)
+    session_client = backend["created"][0]
+    assert session_client.user_id == "AG-echo_agent-1"
+    assert session_client.created_with["subscribe_retry_unbounded"] is True
+    assert session_client.tokens == ["session-token"]
+    wait_for(lambda: session_client.of_type("session_ready"))
+    assert session_client.subscribed == [["sess.s1"]]
+    wait_for(lambda: _has(control.last_state(), sessions=1))
+
+    session_client.deliver(
+        "sess.s1",
+        "con-1",
+        {
+            "type": "exchange",
+            "protocolVersion": "2026-05-01",
+            "sessionId": "s1",
+            "seq": 1,
+            "ts": 0,
+            "exchangeId": "e1",
+            "requestParts": [{"text": "hi"}],
+        },
+    )
+
+    wait_for(lambda: session_client.of_type("exchange_outcome"))
+    [outcome] = session_client.of_type("exchange_outcome")
+    assert (outcome["exchangeId"], outcome["state"]) == ("e1", "completed")
+    assert len(session_client.of_type("exchange_artifact")) == 1
+
+
+@pytest.mark.parametrize(
+    "options,sent",
+    [
+        pytest.param({"on_exchange": lambda *_: {}, "max_sessions": 3}, 3, id="serves-sessions"),
+        pytest.param({"handler": lambda *_: {}, "max_sessions": 3}, None, id="tasks-only"),
+    ],
+)
+def test_sends_max_sessions_at_connect_only_when_it_serves_sessions(
+    backend, options: Dict[str, Any], sent: Optional[int]
+) -> None:
+    _start(backend, FakePubNub("control"), **options)
+
+    wait_for(lambda: backend["connects"])
+    assert backend["connects"][0].max_sessions == sent
+
+
+def test_takes_the_cards_max_sessions_and_holds_its_limits_to_the_cards_maximum(backend) -> None:
+    card = minimal_card()
+    card["runtime"] = {
+        **card.get("runtime", {}),
+        "maxSessions": 4,
+        "maxSessionIdleSec": 30,
+        "maxExchangeSec": 60,
+    }
+    control = FakePubNub("control")
+    handle = ai.start_agent_instance(
+        AgentInstanceOptions(
+            card=card,
+            pubnub=control,
+            agent_name="echo_agent",
+            base_url="http://backend.test",
+            on_exchange=lambda *_: {},
+            max_session_idle_sec=900,
+            max_exchange_sec=10,
+        )
+    )
+    backend["handles"].append(handle)
+
+    wait_for(lambda: _has(control.last_state(), status="offered", maxSessions=4))
+    assert backend["connects"][0].max_sessions == 4
+    options = backend["session_options"]
+    assert options["max_sessions"] == 4
+    assert (options["limits"].idle_s, options["limits"].exchange_s) == (30, 10)
+
+
+
+def _from_creator(seq: int, message_type: str, **fields: Any) -> Dict[str, Any]:
+    return {
+        "type": message_type,
+        "protocolVersion": "2026-05-01",
+        "sessionId": "s1",
+        "seq": seq,
+        "ts": 0,
+        **fields,
+    }
+
+
+def test_ends_unopened_a_session_whose_creator_closed_before_the_subscription(
+    backend, monkeypatch
+) -> None:
+    backend["real_sessions"] = True
+    created = backend["created"]
+    plain_create = ai.create_pubnub_client
+
+    def with_history(**kwargs):
+        client = plain_create(**kwargs)
+        client.history = [(17000000000000001, "con-1", _from_creator(1, "session_close"))]
+        return client
+
+    monkeypatch.setattr(ai, "create_pubnub_client", with_history)
+    opened: List[str] = []
+    control = FakePubNub("control")
+    _start(
+        backend,
+        control,
+        on_exchange=lambda *_: {},
+        on_session_open=lambda ctx: opened.append(ctx.session_id),
+    )
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+
+    control.deliver(INSTANCE_CHANNEL, "blocks-backend", SESSION_NEW)
+
+    wait_for(lambda: created and created[0].of_type("session_end"))
+    session_client = created[0]
+    [read] = session_client.history_reads
+    assert (read["channels"], read["include_uuid"]) == (["sess.s1"], True)
+    assert opened == []
+    assert session_client.of_type("session_ready") == []
+    assert session_client.of_type("session_end")[0]["reason"] == "consumer_closed"
+
+
+def test_refuses_an_exchange_that_misses_the_cards_required_input(backend) -> None:
+    backend["real_sessions"] = True
+    card = minimal_card()
+    card["io"] = {**card.get("io", {}), "inputs": [{"id": "prompt", "required": True}]}
+    handled: List[str] = []
+    control = FakePubNub("control")
+    handle = ai.start_agent_instance(
+        AgentInstanceOptions(
+            card=card,
+            pubnub=control,
+            agent_name="echo_agent",
+            base_url="http://backend.test",
+            on_exchange=lambda _ctx, exchange: handled.append(exchange.exchange_id) or {},
+        )
+    )
+    backend["handles"].append(handle)
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    control.deliver(INSTANCE_CHANNEL, "blocks-backend", SESSION_NEW)
+    wait_for(lambda: backend["created"] and backend["created"][0].of_type("session_ready"))
+    session_client = backend["created"][0]
+
+    for seq, exchange_id, parts in (
+        (1, "bad", [{"partId": "other", "text": "x"}]),
+        (2, "good", [{"partId": "prompt", "text": "hi"}]),
+    ):
+        session_client.deliver(
+            "sess.s1",
+            "con-1",
+            _from_creator(seq, "exchange", exchangeId=exchange_id, requestParts=parts),
+        )
+
+    wait_for(lambda: len(session_client.of_type("exchange_outcome")) == 2)
+    bad, good = session_client.of_type("exchange_outcome")
+    assert (bad["state"], bad["error"], bad["reason"]) == ("failed", "invalid_input", "PART_ID_UNKNOWN")
+    assert good["state"] == "completed"
+    assert handled == ["good"]
+
+
+
+def test_gives_each_session_handler_its_own_openers_token_with_the_agent_credential(
+    backend, monkeypatch
+) -> None:
+    backend["real_sessions"] = True
+    sent: List[Dict[str, Any]] = []
+
+    # Below the credential: the request authenticated_request builds is what is checked.
+    def http(_self, url, method="GET", body=None, headers=None):
+        sent.append(
+            {"url": url, "authorization": headers.get("Authorization"), "body": json.loads(body)}
+        )
+        session_id = json.loads(body)["sessionId"]
+        return {"accessToken": f"token-for-{session_id}", "tokenType": "Bearer", "expiresAt": "x"}, 200
+
+    monkeypatch.setattr(AgentAuth, "_request", http)
+    tokens: Dict[str, str] = {}
+
+    def on_exchange(ctx, _exchange):
+        tokens[ctx.session_id] = ctx.connections.get_token("github").access_token
+        return {}
+
+    control = FakePubNub("control")
+    _start(backend, control, on_exchange=on_exchange, max_sessions=2)
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    created = backend["created"]
+    for index, session_id in enumerate(("s1", "s2")):
+        offer = {**SESSION_NEW, "sessionId": session_id, "channel": f"sess.{session_id}"}
+        control.deliver(INSTANCE_CHANNEL, "blocks-backend", offer)
+        wait_for(lambda: len(created) > index and created[index].of_type("session_ready"))
+        exchange = {**_from_creator(1, "exchange", exchangeId="e1", requestParts=[])}
+        exchange["sessionId"] = session_id
+        created[index].deliver(f"sess.{session_id}", "con-1", exchange)
+        wait_for(lambda: created[index].of_type("exchange_outcome"))
+
+    assert tokens == {"s1": "token-for-s1", "s2": "token-for-s2"}
+    assert sent == [
+        {
+            "url": "http://backend.test/api/v1/connections/token",
+            "authorization": f"Bearer {AGENT_JWT}",
+            "body": {"sessionId": session_id, "integration": "github"},
+        }
+        for session_id in ("s1", "s2")
+    ]

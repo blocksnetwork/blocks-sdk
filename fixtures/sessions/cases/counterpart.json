@@ -134,33 +134,6 @@
       }
     },
     {
-      "id": "consumer.counterpart.backend_probe",
-      "summary": "a route_probe reaching a consumer is not a session message and is dropped",
-      "receiver": "consumer",
-      "given": {
-        "state": "ready",
-        "pendingExchanges": [
-          "ex-1"
-        ]
-      },
-      "steps": [
-        {
-          "from": "backend",
-          "message": {
-            "type": "route_probe",
-            "protocolVersion": "2026-05-01",
-            "nonce": "n-1"
-          },
-          "expect": "drop"
-        }
-      ],
-      "expect": {
-        "state": "ready",
-        "stateChanges": [],
-        "outcomes": []
-      }
-    },
-    {
       "id": "provider.counterpart.stranger_open",
       "summary": "session_open from a publisher other than the manifest consumer is dropped",
       "receiver": "provider",
@@ -259,29 +232,6 @@
       "expect": {
         "state": "ready",
         "exchangesStarted": []
-      }
-    },
-    {
-      "id": "provider.counterpart.consumer_probe",
-      "summary": "a route_probe from the consumer UUID is dropped and never echoed",
-      "receiver": "provider",
-      "given": {
-        "state": "ready"
-      },
-      "steps": [
-        {
-          "from": "consumer",
-          "message": {
-            "type": "route_probe",
-            "protocolVersion": "2026-05-01",
-            "nonce": "n-forged"
-          },
-          "expect": "drop"
-        }
-      ],
-      "expect": {
-        "state": "ready",
-        "probeEchoes": []
       }
     }
   ]

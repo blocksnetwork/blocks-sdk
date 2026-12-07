@@ -18,6 +18,7 @@ export interface InOrderDeliveryOptions<M> {
   deliver(message: M): void;
   /** Fills gaps from history by feeding the missing messages back through `accept`. */
   recover(): Promise<void>;
+  logContext?: Record<string, unknown>;
 }
 
 /**
@@ -157,7 +158,10 @@ export class InOrderDelivery<M> {
     try {
       await this.recoverAfterInFlight();
     } catch (err) {
-      logger('warn', 'session recovery failed; skipping the gap', { error: String(err) });
+      logger('warn', 'session recovery failed; skipping the gap', {
+        ...this.options.logContext,
+        error: String(err),
+      });
     }
     if (this.disposed) return;
     this.skipQueueThrough(queue, cutoff);
@@ -171,6 +175,7 @@ export class InOrderDelivery<M> {
       if (this.disposed) return;
       if (seq > queue.window.next) {
         logger('warn', 'session seq missing after recovery; skipped', {
+          ...this.options.logContext,
           from: queue.window.next,
           to: seq - 1,
         });

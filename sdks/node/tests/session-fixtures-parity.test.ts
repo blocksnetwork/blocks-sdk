@@ -237,14 +237,12 @@ function consumerHarness(given: FixtureCase['given'], context: Context) {
 
 function providerHarness(given: FixtureCase['given'], context: Context) {
   const exchangesStarted: string[] = [];
-  const probeEchoes: string[] = [];
   let gapDetected = false;
   const session: ProviderSessionReceiver = new ProviderSessionReceiver({
     parties: partiesFor('provider', context),
     state: given.state as SessionState,
     events: {
       onExchange: (exchange) => exchangesStarted.push(exchange.exchangeId),
-      onRouteProbe: (nonce) => probeEchoes.push(nonce),
       // No exchange is in flight, so the provider publishes session_closed at once.
       onCloseRequested: () => session.terminate('closed'),
       onGap: () => {
@@ -254,7 +252,7 @@ function providerHarness(given: FixtureCase['given'], context: Context) {
   });
   return {
     receive: (publisher: string, message: Message) => session.receive(publisher, message),
-    observed: () => ({ state: session.state, exchangesStarted, probeEchoes, gapDetected }),
+    observed: () => ({ state: session.state, exchangesStarted, gapDetected }),
   };
 }
 

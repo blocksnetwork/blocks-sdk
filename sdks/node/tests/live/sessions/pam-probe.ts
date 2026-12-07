@@ -1,13 +1,5 @@
-import { appendFileSync } from 'node:fs';
-import { join } from 'node:path';
 import PubNub from 'pubnub';
-import { fetchCdmConfig } from '../../../../src/runtime/cdm-config.js';
-import {
-  CURRENT_PROTOCOL_VERSION,
-  PROTOCOL_VERSION_HEADER,
-} from '../../../../src/runtime/protocol-version.js';
-import { mapTransportCategory } from '../../../../src/runtime/transport-categories.js';
-import type { BackendCall } from '../session-harness.js';
+import { fetchCdmConfig } from '../../../src/runtime/cdm-config.js';
 
 export type Keys = { subscribeKey: string; publishKey: string };
 
@@ -19,8 +11,6 @@ export interface Credential {
 }
 
 export type Verdict = 'granted' | 'denied';
-
-const SUBSCRIBE_VERDICT_MS = 15_000;
 
 /** The free-agent keyset, resolved as the SDK does: env overrides first, then the CDM. */
 export async function sessionKeys(): Promise<Keys> {
@@ -77,35 +67,6 @@ export function publishVerdict(keys: Keys, credential: Credential, channel: stri
   return verdictOf(keys, credential, (pn) => pn.publish({ channel, message: { gateProbe: true } }));
 }
 
-/** Subscribes until PubNub reports either a connection or a denial. */
-export function subscribeVerdict(
-  keys: Keys,
-  credential: Credential,
-  channel: string,
-): Promise<Verdict> {
-  const pubnub = clientFor(keys, credential);
-  return new Promise<Verdict>((resolve, reject) => {
-    const settle = (outcome: () => void) => {
-      clearTimeout(timer);
-      pubnub.unsubscribeAll();
-      pubnub.destroy();
-      outcome();
-    };
-    const timer = setTimeout(
-      () => settle(() => reject(new Error(`subscribe to ${channel} neither connected nor was denied`))),
-      SUBSCRIBE_VERDICT_MS,
-    );
-    pubnub.addListener({
-      status: (status) => {
-        const category = mapTransportCategory(status);
-        if (category === 'connected') settle(() => resolve('granted'));
-        if (category === 'access_denied') settle(() => resolve('denied'));
-      },
-    });
-    pubnub.subscribe({ channels: [channel] });
-  });
-}
-
 export const parseToken = (keys: Keys, pamToken: string) => {
   const pubnub = new PubNub({ ...keys, userId: 'gate-token-parser' });
   try {
@@ -117,32 +78,39 @@ export const parseToken = (keys: Keys, pamToken: string) => {
   }
 };
 
-export function answered(calls: BackendCall[], method: string, path: string | RegExp) {
-  const matches = (p: string) => (typeof path === 'string' ? p === path : path.test(p));
-  return calls.filter((c) => c.method === method && matches(c.path) && c.status < 300);
+/** The token set on a client with `userId` that grants `channel` by name. */
+export function tokenFor(
+  keys: Keys,
+  tokens: Array<{ userId: string; token: string }>,
+  userId: string,
+  channel: string,
+): Credential {
+  const match = tokens.find(
+    (t) => t.userId === userId && parseToken(keys, t.token).resources?.channels?.[channel],
+  );
+  if (!match) throw new Error(`no token for ${userId} granted ${channel}`);
+  return { pamToken: match.token, uuid: userId, channel };
 }
 
-/** Replays a recorded SDK call with the same caller's credentials, as its own refresh would. */
-export async function replay(baseUrl: string, call: BackendCall, path: string): Promise<unknown> {
-  const response = await fetch(`${baseUrl}${path}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      [PROTOCOL_VERSION_HEADER]: CURRENT_PROTOCOL_VERSION,
-      ...(call.authorization ? { Authorization: call.authorization } : {}),
-    },
-    body: '{}',
-  });
-  if (!response.ok) throw new Error(`POST ${path} failed: HTTP ${response.status}`);
-  return response.json();
-}
+const DENIAL_POLL_MS = 5_000;
 
 /**
- * Appends a line to this gate's report and the test log. Each gate writes its own file under
- * SESSION_GATES_REPORT_DIR, so gate files running in parallel cannot interleave their tables.
+ * Reads `credential.channel` until PAM refuses it, and resolves with the ms from `since` to the
+ * refusal. Throws when that refusal, or the lack of one, comes later than `boundMs` after `since`.
  */
-export function report(gate: 'token-grants' | 'token-revocation', line: string): void {
-  console.log(`[gate] ${line}`);
-  const dir = process.env.SESSION_GATES_REPORT_DIR;
-  if (dir) appendFileSync(join(dir, `${gate}.md`), `${line}\n`);
+export async function msUntilDenied(
+  keys: Keys,
+  credential: Credential,
+  since: number,
+  boundMs: number,
+): Promise<number> {
+  const late = () =>
+    new Error(`${credential.uuid}'s token on ${credential.channel} not refused within ${boundMs} ms`);
+  for (;;) {
+    const denied = (await readVerdict(keys, credential)) === 'denied';
+    const elapsed = Date.now() - since;
+    if (elapsed > boundMs) throw late();
+    if (denied) return elapsed;
+    await new Promise((r) => setTimeout(r, DENIAL_POLL_MS));
+  }
 }

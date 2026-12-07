@@ -6,7 +6,6 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -18,15 +17,9 @@ from ..tls import https_context
 from ..write_affinity import capture_affinity, inject_affinity
 from . import wire
 from .errors import SessionError, session_error_from_response
-from .futures import spawn
-from .snapshot import SessionSnapshot, parse_snapshot
 from .token_schedule import is_refusal_status
 
 REQUEST_TIMEOUT_S = 30.0
-SNAPSHOT_TIMEOUT_S = 10.0
-
-BEACON_OPENED = "opened"
-BEACON_CLOSED = "closed"
 
 _KNOWN_STATES = frozenset(
     {wire.STATE_OPEN, wire.STATE_READY, wire.STATE_CLOSING, *wire.TERMINAL_STATES}
@@ -237,25 +230,3 @@ class SessionHttp:
 
     def refresh_token(self, session_id: str) -> SessionToken:
         return parse_session_token(self._request(_session_path(session_id, "/token"), {}))
-
-    def send_beacon(self, session_id: str, beacon: str) -> None:
-        self._request(_session_path(session_id, "/beacons"), {"beacon": beacon})
-
-    def get_session(self, session_id: str, timeout: Optional[float] = None) -> SessionSnapshot:
-        """Give up after ``timeout`` seconds, auth preparation included, so a stalled read
-        cannot hold a recovery open."""
-        limit = SNAPSHOT_TIMEOUT_S if timeout is None else timeout
-        reading = spawn(
-            lambda: self._request(_session_path(session_id), method="GET"), "blocks-session-snapshot"
-        )
-        try:
-            body = reading.result(timeout=limit)
-        except FutureTimeout:
-            raise TimeoutError(f"session snapshot did not answer within {limit} s") from None
-        snapshot = parse_snapshot(body)
-        if snapshot.session_id != session_id:
-            raise ValueError(
-                "GET /api/v1/sessions/{sessionId} returned the snapshot of another session "
-                f"({snapshot.session_id})"
-            )
-        return snapshot

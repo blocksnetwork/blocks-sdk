@@ -159,6 +159,8 @@ class ConnectAgentOptions:
     request_id: Optional[str] = None
     base_url: Optional[str] = None
     agent_auth: Optional[Any] = None  # AgentAuth instance for API key-based auth
+    # Sent only by an instance that serves sessions; the backend records its row with it.
+    max_sessions: Optional[int] = None
 
 
 @dataclass
@@ -406,6 +408,8 @@ class ConnectAgentResult:
     # Last, so positional construction keeps its meaning.
     pam_token_ttl_minutes: Optional[float] = None
     """Present only with a session-wire instance's control token, which is renewed at 80%."""
+    # Where the backend offers this instance sessions; set only when it places sessions here.
+    instance_channel: Optional[str] = None
 
 
 def _predates_minting(exc: BaseException) -> bool:
@@ -497,6 +501,7 @@ def connect_agent(
         "concurrency": options.scaling.concurrency if options.scaling else None,
         "maxPendingBacklog": options.scaling.max_pending_backlog if options.scaling else None,
         "maxRunningTimeSec": options.scaling.max_running_time_sec if options.scaling else None,
+        "maxSessions": options.max_sessions,
         "deviceOs": _detect_device_os(),
         "sdkLanguage": _SDK_LANGUAGE,
         "sdkVersion": SDK_VERSION,
@@ -540,6 +545,7 @@ def connect_agent(
     pam_token_ttl_minutes = result_holder.get("pamTokenTtlMinutes")
     agent_id = result_holder.get("agentId")
     control_channel = result_holder.get("controlChannel")
+    instance_channel = result_holder.get("instanceChannel")
     instance_id = result_holder.get("instanceId")
     if not isinstance(instance_id, str):
         instance_id = sent["payload"].get("instanceId")
@@ -557,6 +563,7 @@ def connect_agent(
         agent_id=agent_id if isinstance(agent_id, str) else None,
         control_channel=control_channel if isinstance(control_channel, str) else None,
         instance_id=instance_id,
+        instance_channel=instance_channel if isinstance(instance_channel, str) else None,
     )
 
 

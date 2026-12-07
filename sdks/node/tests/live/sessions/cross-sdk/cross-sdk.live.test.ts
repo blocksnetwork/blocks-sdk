@@ -14,7 +14,7 @@ import {
   echoResult,
   liveGuard,
   sessionsFlagOn,
-  openSessionWhenRouted,
+  openSessionWhenOffered,
   publishSessionAgent,
   removeAgents,
 } from '../session-harness.js';
@@ -96,7 +96,7 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('cross-SDK sessions (live)', () =>
       expect(await firstJsonLine<{ event: string }>(provider)).toEqual({ event: 'ready' });
       client = await createConsumer(sdk);
 
-      const session = await openSessionWhenRouted(client, agentName);
+      const session = await openSessionWhenOffered(client, agentName);
       const exchanges = INPUTS.map((text) => {
         const exchange = session.send(text);
         const progress: string[] = [];
@@ -146,6 +146,29 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('cross-SDK sessions (live)', () =>
       expect(exitCode).toBe(0);
       expect(report.sent.map((s) => s.text)).toEqual(INPUTS);
       expectCorrelated(report.sent, report.outcomes, 'node');
+      expect(report.finalState).toBe('closed');
+    },
+    CHILD_TIMEOUT_MS,
+  );
+
+  it.skipIf(!pythonHasClient)(
+    'Python consumer, Python provider: each outcome answers its own exchange',
+    async () => {
+      const agentName = await publishSessionAgent('sess_xpp', agents);
+      const provider = spawnPython('provider.py', [
+        agentName,
+        JSON.stringify(makeTestCard({ agentName })),
+      ]);
+      children.push(provider);
+      expect(await firstJsonLine<{ event: string }>(provider)).toEqual({ event: 'ready' });
+
+      const consumer = spawnPython('consumer.py', [agentName, JSON.stringify(INPUTS)]);
+      children.push(consumer);
+      const report = await firstJsonLine<PythonConsumerReport>(consumer);
+      const exitCode = consumer.exitCode ?? (await once(consumer, 'exit'))[0];
+
+      expect(exitCode).toBe(0);
+      expectCorrelated(report.sent, report.outcomes, 'python');
       expect(report.finalState).toBe('closed');
     },
     CHILD_TIMEOUT_MS,

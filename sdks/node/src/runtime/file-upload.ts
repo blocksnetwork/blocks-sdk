@@ -82,9 +82,22 @@ export interface ProviderUploadParams {
   outputId?: string;
 }
 
+/** A session file: confirm answers the reference, and the uploader publishes it in its exchange. */
+export interface SessionUploadParams {
+  role: 'session-input' | 'session-output';
+  sessionId: string;
+  exchangeId: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  outputId?: string;
+}
+
 /** Auth context for making backend HTTP calls. */
 export interface FileUploadAuth {
   baseUrl: string;
+  /** Aborts every request of the upload, the storage POST included. */
+  signal?: AbortSignal;
   authProvider?: AuthProvider;
   agentAuth?: AgentAuth;
 }
@@ -137,6 +150,7 @@ async function backendFetch(
       credentials: 'omit',
       headers,
       body: JSON.stringify(body),
+      ...(auth.signal ? { signal: auth.signal } : {}),
     };
   };
 
@@ -175,11 +189,11 @@ export async function requestUpload(
 ): Promise<RequestUploadResponseConsumer>;
 export async function requestUpload(
   auth: FileUploadAuth,
-  params: ProviderUploadParams,
+  params: ProviderUploadParams | SessionUploadParams,
 ): Promise<RequestUploadResponseProvider>;
 export async function requestUpload(
   auth: FileUploadAuth,
-  params: ConsumerUploadParams | ProviderUploadParams,
+  params: ConsumerUploadParams | ProviderUploadParams | SessionUploadParams,
 ): Promise<RequestUploadResponseConsumer | RequestUploadResponseProvider> {
   const response = await backendFetch(auth, '/api/v1/files/request-upload', params as unknown as Record<string, unknown>);
 
@@ -213,6 +227,7 @@ export async function uploadToStorage(
   fileData: Uint8Array | ArrayBuffer | Blob,
   fileName: string,
   mimeType: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const formData = new FormData();
 
@@ -237,6 +252,7 @@ export async function uploadToStorage(
   const response = await fetch(uploadUrl, {
     method: 'POST',
     body: formData,
+    ...(signal ? { signal } : {}),
     // Do NOT set Content-Type -- fetch sets the multipart boundary
     // automatically when body is FormData.
   });
@@ -298,12 +314,12 @@ export async function uploadFile(
 ): Promise<{ uploadSessionId: string; uploadId: string }>;
 export async function uploadFile(
   auth: FileUploadAuth,
-  params: ProviderUploadParams,
+  params: ProviderUploadParams | SessionUploadParams,
   fileData: Uint8Array | ArrayBuffer | Blob,
 ): Promise<ConfirmUploadResponseProvider>;
 export async function uploadFile(
   auth: FileUploadAuth,
-  params: ConsumerUploadParams | ProviderUploadParams,
+  params: ConsumerUploadParams | ProviderUploadParams | SessionUploadParams,
   fileData: Uint8Array | ArrayBuffer | Blob,
 ): Promise<{ uploadSessionId?: string; uploadId: string; artifactRef?: ConfirmUploadResponseProvider['artifactRef'] }> {
   // Step 1: Request upload URL
@@ -316,10 +332,11 @@ export async function uploadFile(
     fileData,
     params.fileName,
     params.mimeType,
+    auth.signal,
   );
 
   // Step 3: Confirm upload
-  if (params.role === 'provider-output') {
+  if (params.role !== 'consumer-input') {
     const confirmResult = await confirmUpload(auth, uploadResponse.uploadId, true);
     return confirmResult;
   }

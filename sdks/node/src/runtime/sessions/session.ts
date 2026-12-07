@@ -1,5 +1,5 @@
 import type PubNub from 'pubnub';
-import type { ArtifactRef } from '../artifacts.js';
+import { downloadArtifact, type ArtifactRef } from '../artifacts.js';
 import { createLogger } from '../logger.js';
 import { textPart } from '../part-helpers.js';
 import { CURRENT_PROTOCOL_VERSION } from '../protocol-version.js';
@@ -13,7 +13,7 @@ import {
   SessionError,
   SessionFailedError,
 } from './session-errors.js';
-import { succeedsWithin, withinDeadline } from './deadlines.js';
+import { succeedsWithin } from './deadlines.js';
 import { ManagedExchanges } from './managed-exchanges.js';
 import {
   isAlreadyOpen,
@@ -26,8 +26,11 @@ import {
   answersFinal,
   type OpenedSession,
   type SessionHttp,
-  type SessionSnapshot,
 } from './session-http.js';
+import { hasFileParts, toWireParts } from './session-files.js';
+import { fetchSessionHistory, laterTimetoken } from './session-history.js';
+import { SESSION_LIFETIME_SEC, SessionTimer } from './session-timers.js';
+import { NativeStreams, type SessionStreamReader } from './native-streams.js';
 import { SessionStreams, type ExchangeStream } from './session-streams.js';
 import type { Message } from './stream-types.js';
 import type {
@@ -49,10 +52,7 @@ export const SESSION_READY_TIMEOUT_MS = 30_000;
 /** The backend cancels a session still unready after 5 minutes, so a wait must end well before. */
 export const MAX_SESSION_READY_TIMEOUT_MS = 120_000;
 const NOT_READY = 'session_not_ready';
-const HISTORY_PAGE = 100;
-// A session replays at most this many pages; the snapshot then settles what history did not hold.
-const HISTORY_MAX_PAGES = 10;
-const HISTORY_TIMEOUT_MS = 10_000;
+const isReplay = (opened: OpenedSession) => opened.idempotent === true;
 
 /**
  * A string is sent as one text part.
@@ -112,6 +112,14 @@ export interface Exchange {
    * @experimental Part of the sessions preview; see {@link Session}.
    */
   stream(): AsyncIterable<Message>;
+  /**
+   * Each stream the agent opens from this exchange (`createStream()`), as the backend announces
+   * it; also replays the ones already started. A stream may outlive its exchange and ends with
+   * the session.
+   *
+   * @experimental Part of the sessions preview; see {@link Session}.
+   */
+  onStream(cb: (stream: SessionStreamReader) => void): Unsubscribe;
 }
 
 /**
@@ -126,6 +134,14 @@ export interface Session {
   readonly state: SessionState;
   /** Throws `SessionBackpressureError` rather than queue beyond the pending bound. */
   send(input: SessionInput): Exchange;
+  /**
+   * The bytes an `ArtifactRef` names, inline or a file on the session channel, read with
+   * this session's token. Ending the session revokes that token, so a file is read through
+   * this method only while the session is open.
+   *
+   * @experimental
+   */
+  downloadArtifact(ref: ArtifactRef): Promise<Uint8Array>;
   onStateChange(cb: (state: SessionState) => void): Unsubscribe;
   /**
    * Catches up after a gap or a reconnect: replays the session channel's history through the
@@ -141,6 +157,7 @@ export interface Session {
 export interface SessionTransport {
   pubnub: PubNub;
   http: SessionHttp;
+  keys?: { subscribeKey: string; publishKey: string };
 }
 
 /** Lets the owning client track a session from creation until its connection is released. */
@@ -161,10 +178,11 @@ export function toRequestParts(input: SessionInput): SendMessageRequestPart[] {
   const parts = typeof input === 'string' ? [textPart(input)] : input;
   if (!Array.isArray(parts))
     throw new TypeError('session input must be a string or an array of parts');
-  if (parts.some((part) => part.file !== undefined)) {
-    throw new TypeError('file parts are not supported on sessions yet');
-  }
   return parts;
+}
+
+function refuseManagedFiles(parts: readonly SendMessageRequestPart[]): void {
+  if (hasFileParts(parts)) throw new TypeError('managed sessions take no file parts');
 }
 
 class SessionExchange implements Exchange {
@@ -178,6 +196,7 @@ class SessionExchange implements Exchange {
     readonly exchangeId: string,
     private readonly requestCancel: (exchangeId: string) => Promise<void>,
     private readonly exchangeStream: ExchangeStream,
+    private readonly nativeStreams: NativeStreams,
   ) {}
 
   get settled(): boolean {
@@ -224,6 +243,10 @@ class SessionExchange implements Exchange {
     return this.exchangeStream.stream();
   }
 
+  onStream(cb: (stream: SessionStreamReader) => void): Unsubscribe {
+    return this.nativeStreams.onStream(this.exchangeId, (reader) => invoke('onStream', cb, reader));
+  }
+
   progress(progress: ExchangeProgress): void {
     for (const cb of this.progressCbs) invoke('onProgress', cb, progress);
   }
@@ -261,6 +284,15 @@ export function readyDeadline(timeoutMs = SESSION_READY_TIMEOUT_MS): ReadyDeadli
   return { timeoutMs, at: Date.now() + timeoutMs };
 }
 
+export function sessionIdleMs(idleTimeoutMs: number | undefined): number | undefined {
+  if (idleTimeoutMs === undefined) return undefined;
+  const max = SESSION_LIFETIME_SEC * 1_000;
+  if (typeof idleTimeoutMs !== 'number' || !(idleTimeoutMs > 0 && idleTimeoutMs <= max)) {
+    throw new RangeError(`idleTimeoutMs must be a number greater than 0 and at most ${max}`);
+  }
+  return idleTimeoutMs;
+}
+
 /** The session ends `canceled` when its ready deadline passes, so the open rejects with that code. */
 export const readyTimeoutError = ({ timeoutMs }: ReadyDeadline) =>
   new SessionError('session_canceled', `session was not ready within ${timeoutMs} ms`);
@@ -270,6 +302,12 @@ function terminalError(state: SessionState, error: string | undefined): SessionE
   return state === 'failed'
     ? new SessionFailedError(error ?? 'session_failed')
     : new SessionError(`session_${state}`, `Session ${state} before it was ready`);
+}
+
+/** The provider exchange this session was opened from; each `exchange` names it, so History holds the link. */
+export interface ExchangeParent {
+  sessionId: string;
+  exchangeId: string;
 }
 
 interface TrackedExchange {
@@ -297,6 +335,7 @@ export class ClientSession implements Session {
   private readonly lifetime = new AbortController();
   private readonly managed?: ManagedExchanges;
   private readonly streams: SessionStreams;
+  private readonly nativeStreams: NativeStreams;
   /**
    * The `opened` beacon answered a final state, was refused as already claimed, or the one-shot's
    * outcome arrived: the backend ends the session itself, and a `closed` beacon sent ahead of its
@@ -309,11 +348,19 @@ export class ClientSession implements Session {
   private readonly closeStarted = new AbortController();
   /** The newest timetoken received with no gap open; history replays from here. */
   private lastTimetoken?: string;
+  private readonly idle = new SessionTimer(() => this.idleOut());
+  /** Exchanges whose parts are still being prepared, and the tail they chain on. */
+  private preparing = 0;
+  /** Exchanges not yet published; aborting one stops its upload. */
+  private readonly unsent = new Map<string, AbortController>();
+  private prepared: Promise<void> = Promise.resolve();
 
   private constructor(
     private readonly opened: OpenedSession,
     private readonly transport: SessionTransport,
     private readonly lifecycle: SessionLifecycle,
+    private readonly idleMs: number | undefined,
+    private readonly parent?: ExchangeParent,
   ) {
     this.streams = new SessionStreams({
       sessionId: opened.sessionId,
@@ -321,6 +368,14 @@ export class ClientSession implements Session {
       signal: this.lifetime.signal,
       answeredOverHttps: opened.managed === true,
       closeSession: () => this.close(),
+    });
+    this.nativeStreams = new NativeStreams({
+      sessionId: opened.sessionId,
+      consumerTransportUuid: opened.consumerTransportUuid,
+      keys: transport.keys,
+      fetchToken: (streamId, signal) =>
+        transport.http.fetchNativeStreamToken(opened.sessionId, streamId, signal),
+      signal: this.lifetime.signal,
     });
     this.receiver = new ConsumerSessionReceiver({
       parties: {
@@ -343,6 +398,10 @@ export class ClientSession implements Session {
           this.settle(outcome);
         },
         onStreamStarted: (started) => this.streams.streamStarted(started),
+        onNativeStreamStarted: (started) => this.nativeStreams.started(started),
+        onStreamEnded: (exchangeId, streamId) => this.nativeStreams.ended(exchangeId, streamId),
+        onStreamFailed: (exchangeId, streamId, reason) =>
+          this.nativeStreams.failed(exchangeId, streamId, reason),
       },
     });
     if (opened.managed === true) {
@@ -383,10 +442,15 @@ export class ClientSession implements Session {
   static async open(
     opened: OpenedSession,
     transport: SessionTransport,
-    options: { firstParts?: SendMessageRequestPart[]; ready: ReadyDeadline },
+    options: {
+      firstParts?: SendMessageRequestPart[];
+      ready: ReadyDeadline;
+      idleMs?: number;
+      parent?: ExchangeParent;
+    },
     lifecycle: SessionLifecycle,
   ): Promise<{ session: ClientSession; exchange?: Exchange }> {
-    const session = new ClientSession(opened, transport, lifecycle);
+    const session = new ClientSession(opened, transport, lifecycle, options.idleMs, options.parent);
     lifecycle.onCreated(session);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
@@ -403,14 +467,14 @@ export class ClientSession implements Session {
       if (!session.managed) {
         // The backend offered the session at open, so from here a close must reach the instance.
         session.channelOpen = true;
-        await Promise.race([session.catchUpOnReady(), ready, deadline]);
-        await Promise.race([ready, deadline]);
+        // The read must finish first: it carries the seqs an earlier holder of this id sent.
+        await Promise.race([Promise.all([session.catchUpOnReady(), ready]), deadline]);
       }
       const exchange =
         options.firstParts === undefined
           ? undefined
           : session.managed
-            ? session.track(options.firstParts)
+            ? (refuseManagedFiles(options.firstParts), session.track(options.firstParts))
             : session.sendTracked(options.firstParts);
       if (session.managed) {
         session.oneShotExchangeId = exchange?.exchangeId;
@@ -453,24 +517,69 @@ export class ClientSession implements Session {
   send(input: SessionInput): Exchange {
     this.admitExchange();
     const requestParts = toRequestParts(input);
-    if (this.managed) return this.sendManaged(this.track(requestParts));
+    if (this.managed) {
+      refuseManagedFiles(requestParts);
+      return this.sendManaged(this.track(requestParts));
+    }
     return this.sendTracked(requestParts).handle;
   }
 
+  async downloadArtifact(ref: ArtifactRef): Promise<Uint8Array> {
+    return (await downloadArtifact(ref, this.transport.pubnub)).data;
+  }
+
+  /**
+   * Exchanges publish in send order. One with a file part waits for its upload, and every
+   * send behind it waits too, so a later text never overtakes an earlier file.
+   */
   private sendTracked(requestParts: SendMessageRequestPart[]): TrackedExchange {
     const tracked = this.track(requestParts);
     const { exchangeId } = tracked;
-    this.publish({ type: 'exchange', exchangeId, requestParts }).catch((err: unknown) => {
+    const parent = this.parent ? { parent: this.parent } : {};
+    const failed = (err: unknown) => {
       logger('warn', 'exchange publish failed', { exchangeId, error: String(err) });
       this.receiver.forgetExchange(exchangeId);
       this.settle({ exchangeId, state: 'failed', error: 'publish_failed', artifacts: [] });
-    });
+    };
+    if (this.preparing === 0 && !hasFileParts(requestParts)) {
+      this.publish({ type: 'exchange', exchangeId, requestParts, ...parent }).catch(failed);
+      return tracked;
+    }
+    this.preparing += 1;
+    const abort = new AbortController();
+    this.unsent.set(exchangeId, abort);
+    const ready = this.prepared.then(() =>
+      abort.signal.aborted
+        ? []
+        : toWireParts(requestParts, {
+            auth: { ...this.transport.http.uploadAuth, signal: abort.signal },
+            sessionId: this.opened.sessionId,
+            exchangeId,
+          }),
+    );
+    // Canceled while waiting: it was settled locally, and never reaches the instance.
+    ready.then(
+      (parts) => {
+        if (!this.unsent.delete(exchangeId)) return;
+        this.publish({ type: 'exchange', exchangeId, requestParts: parts, ...parent }).catch(failed);
+      },
+      (err: unknown) => {
+        if (this.unsent.delete(exchangeId)) failed(err);
+      },
+    );
+    const done = () => {
+      this.preparing -= 1;
+    };
+    this.prepared = ready.then(done, done);
     return tracked;
   }
 
   private async catchUpOnReady(): Promise<void> {
     await this.recover().catch((err: unknown) => {
-      logger('warn', 'session history read at open failed', { error: String(err) });
+      const message = isReplay(this.opened)
+        ? 'reopen without History; new sends may reuse seq and be dropped'
+        : 'session history read at open failed';
+      logger('warn', message, { sessionId: this.sessionId, error: String(err) });
     });
   }
 
@@ -507,11 +616,7 @@ export class ClientSession implements Session {
     return run;
   }
 
-  /**
-   * One recovery, in the order the receiver owns: terminal messages are deferred, history
-   * replays, then the backend's record (read after history, so it is the fresher of the two)
-   * settles what history did not hold. Recovery fails only if both sources do.
-   */
+  /** One recovery, in the order the receiver owns: terminal messages are deferred, then history replays. */
   private async recoverOnce(): Promise<void> {
     if (this.released || this.receiver.isTerminal) return;
     // Taken now: a live message accepted during recovery must not move the replay point past
@@ -519,44 +624,15 @@ export class ClientSession implements Session {
     const replayFrom = this.lastTimetoken;
     this.receiver.beginRecovery();
     let historyError: unknown;
-    let snapshotError: unknown;
-    let snapshot: SessionSnapshot | undefined;
     try {
       await this.replayHistory(replayFrom).catch((err: unknown) => {
         historyError = err;
       });
       this.receiver.historyReplayed();
-      // Only a managed session has a backend record to read; History is the rest's record.
-      if (this.managed) {
-        snapshot = await this.transport.http
-          .getSession(this.opened.sessionId)
-          .catch((err: unknown) => {
-            snapshotError = err;
-            return undefined;
-          });
-      }
     } finally {
-      if (!this.released) this.receiver.finishRecovery(snapshot);
+      if (!this.released) this.receiver.finishRecovery();
     }
-    if (!this.managed && historyError !== undefined) throw historyError;
-    if (historyError !== undefined && snapshotError !== undefined) {
-      throw Object.assign(
-        new Error(
-          `session recovery failed: history (${String(historyError)}) and snapshot (${String(snapshotError)}) both unavailable`,
-        ),
-        { errors: [historyError, snapshotError] },
-      );
-    }
-    if (historyError !== undefined) {
-      logger('warn', 'session history replay failed; recovered from the snapshot alone', {
-        error: String(historyError),
-      });
-    }
-    if (snapshotError !== undefined) {
-      logger('warn', 'session snapshot read failed; recovered from history alone', {
-        error: String(snapshotError),
-      });
-    }
+    if (historyError !== undefined) throw historyError;
   }
 
   /** A message held behind a gap must not move the replay point past the message it waits for. */
@@ -574,16 +650,12 @@ export class ClientSession implements Session {
     if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq > this.seq) this.seq = seq;
   }
 
-  /** Gives up after {@link HISTORY_TIMEOUT_MS}, replaying nothing, so the snapshot settles alone. */
   private async replayHistory(replayFrom: string | undefined): Promise<void> {
-    let expired = false;
-    const fetched = await withinDeadline(
-      this.fetchHistory(replayFrom, () => expired),
-      HISTORY_TIMEOUT_MS,
-      'session history',
-      () => {
-        expired = true;
-      },
+    const fetched = await fetchSessionHistory(
+      this.transport.pubnub,
+      this.opened.sessionChannel,
+      replayFrom,
+      () => this.released || this.receiver.isTerminal,
     );
     for (const entry of fetched) {
       if (this.released || this.receiver.isTerminal) return;
@@ -592,43 +664,8 @@ export class ClientSession implements Session {
     }
   }
 
-  /**
-   * Pages back from now to the last timetoken seen, oldest first; `end` is inclusive, and dedup
-   * drops the repeat.
-   */
-  private async fetchHistory(replayFrom: string | undefined, expired: () => boolean) {
-    const channel = this.opened.sessionChannel;
-    const fetched: { timetoken: string; uuid?: string; message: unknown }[] = [];
-    let start: string | undefined;
-    for (let page = 0; page < HISTORY_MAX_PAGES && !expired(); page++) {
-      const response = await this.transport.pubnub.fetchMessages({
-        channels: [channel],
-        count: HISTORY_PAGE,
-        stringifiedTimeToken: true,
-        ...(replayFrom !== undefined ? { end: replayFrom } : {}),
-        ...(start !== undefined ? { start } : {}),
-      });
-      const messages = (response.channels[channel] ?? []).map((m) => ({
-        timetoken: String(m.timetoken),
-        uuid: m.uuid,
-        message: m.message,
-      }));
-      fetched.push(...messages);
-      if (messages.length < HISTORY_PAGE) break;
-      start = messages.reduce(
-        (oldest, m) => (BigInt(m.timetoken) < BigInt(oldest) ? m.timetoken : oldest),
-        messages[0].timetoken,
-      );
-    }
-    return fetched.sort((a, b) => (BigInt(a.timetoken) < BigInt(b.timetoken) ? -1 : 1));
-  }
-
   private noteTimetoken(timetoken: unknown): void {
-    if (typeof timetoken !== 'string' && typeof timetoken !== 'number') return;
-    const value = String(timetoken);
-    if (this.lastTimetoken === undefined || BigInt(value) > BigInt(this.lastTimetoken)) {
-      this.lastTimetoken = value;
-    }
+    this.lastTimetoken = laterTimetoken(this.lastTimetoken, timetoken);
   }
 
   onStateChange(cb: (state: SessionState) => void): Unsubscribe {
@@ -749,13 +786,22 @@ export class ClientSession implements Session {
     const exchangeId = crypto.randomUUID();
     const handle = new SessionExchange(
       exchangeId,
-      (id) =>
-        this.managed
-          ? this.managed.cancel(id)
-          : this.publish({ type: 'exchange_cancel', exchangeId: id }),
+      (id) => {
+        if (this.managed) return this.managed.cancel(id);
+        const unsent = this.unsent.get(id);
+        if (unsent) {
+          this.unsent.delete(id);
+          unsent.abort();
+          this.settleUnsent(id, 'canceled');
+          return Promise.resolve();
+        }
+        return this.publish({ type: 'exchange_cancel', exchangeId: id });
+      },
       this.streams.track(exchangeId),
+      this.nativeStreams,
     );
     this.pending.set(exchangeId, handle);
+    this.idle.stop();
     this.receiver.trackExchange(exchangeId);
     return { handle, exchangeId, requestParts };
   }
@@ -767,6 +813,23 @@ export class ClientSession implements Session {
     this.managed?.settled(outcome.exchangeId);
     this.streams.settled(outcome.exchangeId, outcome);
     exchange.settle({ ...outcome, artifacts: outcome.artifacts as ArtifactRef[] });
+    this.armIdle();
+  }
+
+  private armIdle(): void {
+    if (this.idleMs === undefined || this.state !== 'ready' || this.pending.size > 0) return;
+    this.idle.start(this.idleMs);
+  }
+
+  private idleOut(): void {
+    if (this.state !== 'ready' || this.pending.size > 0) return;
+    logger('info', 'session idle past the caller limit; closing it', {
+      sessionId: this.sessionId,
+      idleMs: this.idleMs,
+    });
+    this.close().catch((err: unknown) =>
+      logger('warn', 'idle close failed', { sessionId: this.sessionId, error: String(err) }),
+    );
   }
 
   private subscribeChannel(): Promise<void> {
@@ -843,9 +906,12 @@ export class ClientSession implements Session {
   }
 
   private stateChanged(state: SessionState): void {
+    if (state === 'ready') this.armIdle();
+    else this.idle.stop();
     for (const cb of this.stateCbs) invoke('onStateChange', cb, state);
     if (!this.receiver.isTerminal) return;
     this.streams.sessionEnded(state, this.failure);
+    this.nativeStreams.sessionEnded();
     for (const done of [...this.terminalWaiters]) done();
     // A terminal session publishes nothing more; close() releases it once it has run.
     if (!this.closing) this.closing = Promise.resolve().then(() => this.release());
@@ -854,6 +920,7 @@ export class ClientSession implements Session {
   private release(): void {
     if (this.released) return;
     this.released = true;
+    this.idle.stop();
     this.token.stop();
     this.managed?.stop();
     this.streams.stop();

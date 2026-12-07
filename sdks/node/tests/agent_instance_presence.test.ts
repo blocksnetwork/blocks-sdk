@@ -18,7 +18,10 @@ const originalFetch = globalThis.fetch;
 // live test and by concurrent CI jobs on the same keyset, and each would receive the others' tasks.
 let perAgentControlChannel = false;
 beforeAll(() => {
-  globalThis.fetch = vi.fn().mockImplementation(async (_url: string, init?: { body?: unknown }) => {
+  globalThis.fetch = vi.fn().mockImplementation(async (input: string | URL | Request, init?: { body?: unknown }) => {
+    // The PubNub client sends its own requests through global fetch; only backend calls are mocked.
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (!new URL(url).pathname.startsWith('/api/')) return originalFetch(input, init as RequestInit);
     let agentId = TEST_AGENT_ID;
     if (perAgentControlChannel) {
       const { agentName } = JSON.parse(String(init?.body ?? '{}')) as { agentName?: string };

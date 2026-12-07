@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import threading
 import time
 from concurrent.futures import Future
@@ -10,11 +11,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 from .._consumer_endpoints import resolve_consumer_endpoints
+from ..protocol_version import CURRENT_PROTOCOL_VERSION
 from ..pubnub_client import create_pubnub_client
 from . import wire
-from .errors import SESSIONS_NEED_NODE_SDK, SessionError
+from .errors import ALREADY_OPEN, SessionAgentBusyError, SessionError
 from .futures import spawn
-from .http import BEACON_CLOSED, OpenedSession, SessionHttp
+from .http import OpenedSession, SessionHttp
 from .scheduler import Scheduler, ThreadingScheduler
 from .session import (
     SESSION_READY_TIMEOUT_S,
@@ -27,22 +29,16 @@ from .session import (
     SessionTransport,
     ready_deadline,
     ready_timeout_error,
+    session_idle_timeout,
     to_request_parts,
 )
 
 logger = logging.getLogger(__name__)
 
 _CREATE = "BlocksClient.create()"
-ALREADY_OPEN = "session_already_open"
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
-
-
-def _refuse_sessions() -> None:
-    """The session wire the backend serves is in the Node SDK only; this client speaks the retired one."""
-    raise SessionError(
-        SESSIONS_NEED_NODE_SDK,
-        "Sessions need the Node SDK (@blocks-network/sdk) for now; the Python SDK serves tasks only",
-    )
+# How long an open every instance is too full for waits before each retry, each ±20%.
+OPEN_BUSY_DELAYS_S = (1.0, 2.0, 4.0)
 
 
 def _destroyed_error() -> SessionError:
@@ -96,8 +92,8 @@ class BlocksClient:
         # Open requests still in flight, abandoned by destroy().
         self._pending_opens: Set[threading.Event] = set()
         # Keys whose session this client opened and has not released. A key names one open,
-        # and until the provider's checkpoint lands the backend may still report its session
-        # open, so a second open under it would join the same session as another holder.
+        # and the backend may still report its session open, so a second open
+        # under it would join the same session as another holder.
         self._keys_held: Set[str] = set()
 
     @classmethod
@@ -159,17 +155,21 @@ class BlocksClient:
         *,
         idempotency_key: Optional[str] = None,
         ready_timeout: float = SESSION_READY_TIMEOUT_S,
+        idle_timeout: Optional[float] = None,
     ) -> Session:
         """Return once the session is ready, or raise the refusal or terminal error.
 
         ``ready_timeout`` bounds the wait, in seconds, from the open request to the agent
-        reporting ready: greater than 0 and at most 120. ``idempotency_key`` (at most 256
+        reporting ready: greater than 0 and at most 120. An open every instance is too full
+        for is retried after about 1, 2 and 4 s, never past that wait, then raises
+        :class:`SessionAgentBusyError`. ``idle_timeout`` closes the session once it has sat
+        that many seconds with no exchange unsettled; unset by default, at most 30 days, and
+        the agent's own idle limit still applies. ``idempotency_key`` (at most 256
         characters) makes the open safe to retry from this client, which refuses a second
         open under a key with ``session_already_open`` until the first has torn down. Reuse
         a key from another client only once the earlier open's process is gone.
         """
-        _refuse_sessions()
-        session, _ = self._open(agent_name, idempotency_key, ready_timeout)
+        session, _ = self._open(agent_name, idempotency_key, ready_timeout, idle_timeout)
         return session
 
     def call(
@@ -180,13 +180,15 @@ class BlocksClient:
         timeout: Optional[float] = None,
         idempotency_key: Optional[str] = None,
         ready_timeout: float = SESSION_READY_TIMEOUT_S,
+        idle_timeout: Optional[float] = None,
     ) -> ExchangeOutcome:
-        """Open a session, send ``request`` with the open, wait for its outcome, and close it.
+        """Open a session, send ``request`` once it is ready, wait for its outcome, and close it.
 
         ``timeout`` bounds the wait for the outcome, in seconds, once the session is ready.
         """
-        _refuse_sessions()
-        session, exchange = self._open(agent_name, idempotency_key, ready_timeout, request)
+        session, exchange = self._open(
+            agent_name, idempotency_key, ready_timeout, idle_timeout, request
+        )
         try:
             # Present whenever a first input is given.
             return cast(Exchange, exchange).wait_for_outcome(timeout)
@@ -230,16 +232,18 @@ class BlocksClient:
         agent_name: str,
         idempotency_key: Optional[str],
         ready_timeout: float,
+        idle_timeout: Optional[float],
         first_input: Optional[SessionInput] = None,
     ) -> Tuple[Session, Optional[Exchange]]:
         first_parts = None if first_input is None else to_request_parts(first_input)
         _check_idempotency_key(idempotency_key)
         ready = ready_deadline(ready_timeout)
+        idle = session_idle_timeout(idle_timeout)
         if self._destroyed:
             raise _destroyed_error()
         key = idempotency_key
         if key is None:
-            return self._open_once(agent_name, None, ready, first_parts, None)
+            return self._open_once(agent_name, None, ready, idle, first_parts, None)
         with self._lock:
             if key in self._keys_held:
                 raise SessionError(
@@ -250,7 +254,7 @@ class BlocksClient:
             self._keys_held.add(key)
         hold = _KeyHold(free=lambda: self._free_key(key))
         try:
-            return self._open_once(agent_name, key, ready, first_parts, hold)
+            return self._open_once(agent_name, key, ready, idle, first_parts, hold)
         except BaseException:
             # A session created before the failure is still tearing down, and its release
             # frees the key; an abandoned request may yet open one, so the key waits for it.
@@ -270,11 +274,12 @@ class BlocksClient:
         agent_name: str,
         key: Optional[str],
         ready: ReadyDeadline,
+        idle: Optional[float],
         first_parts: Optional[List[Dict[str, Any]]],
         hold: Optional[_KeyHold],
     ) -> Tuple[Session, Optional[Exchange]]:
         config = self._config
-        opened = self._request_open(agent_name, key, ready, hold)
+        opened = self._request_open_while_busy(agent_name, key, ready, hold)
         if opened.idempotent and opened.state != wire.STATE_OPEN:
             if self._destroyed:
                 raise _destroyed_error()
@@ -290,7 +295,7 @@ class BlocksClient:
             # destroy() ran during the open request: the backend holds a session nobody uses,
             # unless it is a replay, whose session may be another holder's.
             if not opened.idempotent:
-                self._beacon_closed(opened)
+                self._close_unheld_in_background(opened)
             raise _destroyed_error()
         pubnub = create_pubnub_client(
             subscribe_key=config.subscribe_key,
@@ -323,7 +328,48 @@ class BlocksClient:
             SessionLifecycle(created, released),
             ready=ready,
             first_parts=first_parts,
+            idle_timeout=idle,
         )
+
+    def _request_open_while_busy(
+        self,
+        agent_name: str,
+        key: Optional[str],
+        ready: ReadyDeadline,
+        hold: Optional[_KeyHold],
+    ) -> OpenedSession:
+        """Each wait ±20%, never past the ready deadline."""
+        for attempt in range(len(OPEN_BUSY_DELAYS_S) + 1):
+            try:
+                return self._request_open(agent_name, key, ready, hold)
+            except SessionAgentBusyError:
+                if attempt == len(OPEN_BUSY_DELAYS_S):
+                    raise
+                # Jitter for spreading retries, not security.
+                wait = OPEN_BUSY_DELAYS_S[attempt] * (0.8 + random.random() * 0.4)  # nosec B311
+                if self._destroyed or wait >= ready.remaining():
+                    raise
+                logger.info(
+                    "every instance of %s is at its session maximum; retrying the open in %.1f s",
+                    agent_name,
+                    wait,
+                )
+                self._sleep_unless_destroyed(wait)
+                if self._destroyed:
+                    raise _destroyed_error() from None
+        raise AssertionError("unreachable")
+
+    def _sleep_unless_destroyed(self, seconds: float) -> None:
+        wake = threading.Event()
+        with self._lock:
+            if self._destroyed:
+                return
+            self._pending_opens.add(wake)
+        try:
+            wake.wait(seconds)
+        finally:
+            with self._lock:
+                self._pending_opens.discard(wake)
 
     def _request_open(
         self,
@@ -354,9 +400,9 @@ class BlocksClient:
             def late(done: "Future[OpenedSession]") -> None:
                 try:
                     if done.exception() is None and not done.result().idempotent:
-                        self._config.http.send_beacon(done.result().session_id, BEACON_CLOSED)
+                        self._close_unheld(done.result())
                 except Exception as err:
-                    logger.debug("session beacon closed failed: %s", err)
+                    logger.debug("closing an abandoned open failed: %s", err)
                 finally:
                     settled.set_result(None)
 
@@ -368,11 +414,40 @@ class BlocksClient:
             with self._lock:
                 self._pending_opens.discard(wake)
 
-    def _beacon_closed(self, opened: OpenedSession) -> None:
+    def _close_unheld(self, opened: OpenedSession) -> None:
+        """An open nobody will use: its creator's close goes on the channel, from a client
+        made for it, since the instance already holds its offer."""
+        config = self._config
+        pubnub = create_pubnub_client(
+            subscribe_key=config.subscribe_key,
+            publish_key=config.publish_key,
+            user_id=opened.consumer_transport_uuid,
+        )
+        try:
+            pubnub.set_token(opened.pam_token)
+            meta = {"sessionId": opened.session_id, "protocolVersion": CURRENT_PROTOCOL_VERSION}
+            message = {
+                "type": wire.SESSION_CLOSE,
+                **meta,
+                "seq": 1,
+                "ts": int(time.time() * 1000),
+            }
+            (
+                pubnub.publish()
+                .channel(opened.session_channel)
+                .message(message)
+                .meta(meta)
+                .should_store(True)
+                .sync()
+            )
+        finally:
+            pubnub.stop()
+
+    def _close_unheld_in_background(self, opened: OpenedSession) -> None:
         def send() -> None:
             try:
-                self._config.http.send_beacon(opened.session_id, BEACON_CLOSED)
+                self._close_unheld(opened)
             except Exception as err:
-                logger.debug("session beacon closed failed: %s", err)
+                logger.debug("closing an abandoned open failed: %s", err)
 
-        spawn(send, "blocks-session-beacon")
+        spawn(send, "blocks-session-close")

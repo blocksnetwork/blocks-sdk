@@ -1,18 +1,39 @@
 import type PubNub from 'pubnub';
 import type { ArtifactEntry, RequestPart } from '../agent-instance.js';
-import { buildArtifactRef, downloadArtifact, shouldInlineArtifact } from '../artifacts.js';
+import {
+  buildArtifactRef,
+  downloadArtifact,
+  shouldInlineArtifact,
+  type ArtifactRef,
+} from '../artifacts.js';
+import { uploadFile, type FileUploadAuth } from '../file-upload.js';
+import type { ConnectionsClient } from '../connections.js';
 import { DEFAULTS } from '../../defaults.js';
 import { createLogger } from '../logger.js';
 import { CURRENT_PROTOCOL_VERSION } from '../protocol-version.js';
 import { toPayload, type JsonValue } from '../pubnub-types.js';
+import { classifyInbound } from './counterpart.js';
+import { InOrderDelivery } from './in-order-delivery.js';
 import { ProviderSessionReceiver } from './provider-receiver.js';
+import { laterTimetoken } from './session-history.js';
 import type {
   ExchangeContext,
+  ExchangeSessions,
   PublishArtifactOptions,
   SessionContext,
+  SessionDelegation,
   SessionProviderOptions,
 } from './provider-types.js';
-import type { ExchangeOutcomeState, StartedExchange, TerminalSessionState } from './types.js';
+import type { ProviderStreams } from './provider-streams.js';
+import { INVALID_INPUT, invalidInputReason, type DeclaredInput } from './exchange-input.js';
+import { isPolicyRefusal } from './policy-refusal.js';
+import { SessionTimer, type SessionLimits } from './session-timers.js';
+import type {
+  ExchangeOutcomeState,
+  SessionParties,
+  StartedExchange,
+  TerminalSessionState,
+} from './types.js';
 
 const logger = createLogger('SessionProvider');
 
@@ -20,10 +41,18 @@ const logger = createLogger('SessionProvider');
 export const MAX_PENDING_EXCHANGES = 8;
 /** Settled `exchangeId`s remembered per session, so a re-sent exchange is not run twice. */
 export const MAX_SETTLED_EXCHANGE_IDS = 256;
+/**
+ * Creator messages held above a gap past which the session fails `provider_error`. Every held
+ * exchange is unsettled and none settles while held, so a conforming creator holds at most
+ * MAX_PENDING_EXCHANGES exchanges. It cancels only exchanges it has not seen settle: at most 8 sent
+ * before the gap plus the 8 held. With its close that is about 25 messages, far under this.
+ */
+export const MAX_HELD_CREATOR_MESSAGES = MAX_SETTLED_EXCHANGE_IDS;
 export const STATUS_THROTTLE_MS = 1_000;
 /** Matches the longest ready wait a consumer may set, so no consumer is still waiting when it expires. */
 export const SESSION_OPEN_TIMEOUT_MS = 120_000;
 const PUBLISH_ATTEMPTS = 2;
+const POLICY_REJECTED_ERROR = 'policy_rejected';
 const END_RETRY_MIN_MS = 1_000;
 const END_RETRY_MAX_MS = 60_000;
 
@@ -44,6 +73,7 @@ export interface SessionOffer {
   orgId: string | null;
   ownerId: string;
   callerClaims: Record<string, JsonValue>;
+  delegation?: SessionDelegation;
 }
 
 export interface ProviderSessionOptions {
@@ -51,8 +81,32 @@ export interface ProviderSessionOptions {
   /** The session's own client: its user id is the instance id, its token the offer's. */
   pubnub: PubNub;
   handlers: SessionHandlers;
+  limits: SessionLimits;
+  /** Absent when the instance cannot reach the backend; `createStream()` then throws. */
+  streams?: ProviderStreams;
+  /** Unset where the instance has no consumer credential: an open from an exchange then rejects. */
+  sessionsFor?: SessionsForExchange;
+  upload?: FileUploadAuth;
+  connections: ConnectionsClient;
+  /** The card's `io.inputs`; an exchange that does not match them is refused without the handler. */
+  inputs?: readonly DeclaredInput[];
+  /** Reads the channel's History into `receive`; run when a creator `seq` gap outlasts the reorder window. */
+  readHistory(): Promise<void>;
   onEnded(): void;
 }
+
+interface Inbound {
+  publisher: string;
+  message: unknown;
+  timetoken: unknown;
+}
+
+const unavailable = () =>
+  Promise.reject(new Error('Opening a session needs an apiKey and a baseUrl'));
+
+export const sessionsUnavailable: ExchangeSessions = { openSession: unavailable, call: unavailable };
+
+export type SessionsForExchange = (parent: { sessionId: string; exchangeId: string }) => ExchangeSessions;
 
 class StatusThrottle {
   private last = 0;
@@ -96,7 +150,12 @@ interface RunningExchange {
   readonly exchangeId: string;
   readonly controller: AbortController;
   readonly status: StatusThrottle;
+  readonly deadline: SessionTimer;
   settled: boolean;
+  /** The outcome's publish, once started; every later settle waits on it. */
+  settlement?: Promise<boolean>;
+  /** Artifacts publish one after another, in call order; the outcome waits for the chain. */
+  artifacts: Promise<void>;
 }
 
 export class ProviderSession {
@@ -120,25 +179,43 @@ export class ProviderSession {
   private finished = false;
   private endReason = '';
   private lastOutcome: ExchangeOutcomeState | undefined;
+  /** Exchanges the policy gate refused a publish for; each ends failed · policy_rejected. */
+  private readonly policyRejected = new Set<string>();
+  /** Exchanges whose outcome has gone out, so a late refusal leaves no mark behind. */
+  private readonly outcomesSent = new Set<string>();
   private readonly endRetry = new AbortController();
+  private readonly idle = new SessionTimer(() => this.idleOut());
+  private readonly parties: SessionParties;
+  /** The creator's messages, applied in `seq` order; one above a gap waits for History. */
+  private readonly intake: InOrderDelivery<Inbound>;
+  private readsInFlight = 0;
+  private newestApplied: string | undefined;
 
   constructor(private readonly options: ProviderSessionOptions) {
     const { offer } = options;
+    this.parties = {
+      sessionId: offer.sessionId,
+      counterpartUuid: offer.creatorId,
+      backendUuid: offer.backendId,
+      newWire: true,
+    };
+    this.intake = new InOrderDelivery<Inbound>({
+      deliver: (inbound) => this.apply(inbound),
+      recover: () => options.readHistory(),
+      logContext: { sessionId: offer.sessionId },
+    });
     this.ctx = {
       sessionId: offer.sessionId,
       agentName: offer.agentName,
       orgId: offer.orgId,
       ownerId: offer.ownerId,
       callerClaims: offer.callerClaims,
+      ...(offer.delegation ? { delegation: offer.delegation } : {}),
+      connections: options.connections,
       close: () => this.close('provider_closed'),
     };
     this.receiver = new ProviderSessionReceiver({
-      parties: {
-        sessionId: offer.sessionId,
-        counterpartUuid: offer.creatorId,
-        backendUuid: offer.backendId,
-        newWire: true,
-      },
+      parties: this.parties,
       // Opened by the backend's offer, so exchanges are accepted at once and run after session_ready.
       state: 'ready',
       events: {
@@ -159,8 +236,74 @@ export class ProviderSession {
     return this.endingState;
   }
 
-  receive(publisher: string, message: unknown): boolean {
-    return this.receiver.receive(publisher, message);
+  /**
+   * Backend notices apply at once; the creator's messages go through the in-order intake.
+   * `replayed` marks a message read from History. True when the message was applied or held.
+   */
+  receive(publisher: string, message: unknown, timetoken?: unknown, replayed = false): boolean {
+    const inbound = classifyInbound('provider', this.parties, publisher, message);
+    if (inbound.kind === 'drop') return false;
+    if (inbound.kind === 'notice') return this.receiver.receive(publisher, message);
+    // An ending session acts on nothing more from the creator, so holds nothing more.
+    if (this.endingState) return false;
+    const accepted = this.intake.accept(publisher, inbound.seq, { publisher, message, timetoken }, replayed);
+    if (this.holdsMoreThanAConformingCreator()) {
+      logger('warn', 'more creator messages held above a seq gap than a conforming creator sends; failing the session', {
+        sessionId: this.sessionId,
+      });
+      this.intake.dispose();
+      void this.fail('provider_error');
+    }
+    this.syncIdle();
+    return accepted;
+  }
+
+  private holdsMoreThanAConformingCreator(): boolean {
+    const held = this.intake.heldMessages();
+    const exchanges = held.filter((inbound) => (inbound.message as { type?: unknown }).type === 'exchange');
+    return exchanges.length > MAX_PENDING_EXCHANGES || held.length > MAX_HELD_CREATOR_MESSAGES;
+  }
+
+  /**
+   * History replays back to here: the newest creator message applied. The intake applies them
+   * contiguously, so no `seq` below it is still missing.
+   */
+  get historyCursor(): string | undefined {
+    return this.newestApplied;
+  }
+
+  /** Returns the gaps open now; pass them to {@link endHistoryRead}. */
+  beginHistoryRead(): Map<string, number> {
+    this.readsInFlight++;
+    this.syncIdle();
+    return this.intake.heldCutoffs();
+  }
+
+  /**
+   * Skips every `seq` still missing below the gaps open when the read began and below any held
+   * message the read returned, then applies what they held.
+   */
+  endHistoryRead(openAtStart: Map<string, number>): void {
+    const cutoffs = new Map(openAtStart);
+    for (const [sender, seq] of this.intake.replayedCutoffs()) {
+      cutoffs.set(sender, Math.max(seq, cutoffs.get(sender) ?? 0));
+    }
+    this.intake.skipThrough(cutoffs);
+    this.readsInFlight--;
+    this.syncIdle();
+  }
+
+  private apply({ publisher, message, timetoken }: Inbound): void {
+    if (this.receiver.receive(publisher, message)) {
+      this.newestApplied = laterTimetoken(this.newestApplied, timetoken);
+    }
+    this.syncIdle();
+  }
+
+  /** A History read or a held message may still bring a turn, so the idle clock waits for both. */
+  private syncIdle(): void {
+    if (this.readsInFlight > 0 || this.intake.holding) this.idle.pause();
+    else this.idle.resume();
   }
 
   /** Call only once the channel is subscribed. */
@@ -184,6 +327,7 @@ export class ProviderSession {
       this.current.status.discard();
       this.current.controller.abort();
     }
+    this.idle.stop();
     this.receiver.terminate(state);
     await this.runSessionClose(reason);
     this.finish();
@@ -238,6 +382,7 @@ export class ProviderSession {
     if (this.endingState) return;
     this.endingState = true;
     this.endReason = error;
+    this.idle.stop();
     // Exchanges that never started are the consumer's to settle `failed` with the session's error.
     if (!this.ready) this.queue.length = 0;
     await this.completeFail(error);
@@ -260,6 +405,7 @@ export class ProviderSession {
     }
     this.endingState = true;
     this.endReason = reason;
+    this.idle.stop();
     if (!(await this.cancelAll())) {
       // An outcome the consumer never got makes this a failure, not a close.
       this.endReason = 'provider_error';
@@ -283,11 +429,21 @@ export class ProviderSession {
     }
     const pending = this.queue.length + (this.current ? 1 : 0);
     if (pending >= MAX_PENDING_EXCHANGES) {
-      this.refuse(exchange.exchangeId);
+      void this.refuse(exchange.exchangeId);
+      return;
+    }
+    const invalid = invalidInputReason(exchange.requestParts, this.options.inputs);
+    if (invalid) {
+      // A refused turn is still a turn: the idle clock restarts once its outcome is out.
+      this.idle.stop();
+      void this.refuse(exchange.exchangeId, INVALID_INPUT, invalid).then(() => this.pump());
       return;
     }
     this.queue.push(exchange);
-    this.pump();
+    this.idle.stop();
+    // After the current delivery: a cancel applied in the same History read or gap release then
+    // finds the exchange queued and settles it without its handler.
+    queueMicrotask(() => this.pump());
   }
 
   private isKnownExchange(exchangeId: string): boolean {
@@ -307,29 +463,48 @@ export class ProviderSession {
   }
 
   /**
-   * A conforming consumer never draws a refusal, so one that outruns the publishes refusing it is
-   * failed rather than left to grow the outbox. Dropping refusals instead would leave exchanges
+   * A consumer that outruns the publishes refusing its exchanges is failed rather than left to grow
+   * the outbox; a conforming one draws backpressure refusals never and input refusals one at a time. Dropping refusals instead would leave exchanges
    * with no outcome; failing settles them on the consumer through the session's terminal state.
    * The error is `provider_error` because the backend records no other session error for this.
    */
-  private refuse(exchangeId: string): void {
+  private refuse(
+    exchangeId: string,
+    error = 'session_backpressure',
+    reason?: string,
+  ): Promise<void> {
     if (this.refusalsInFlight >= MAX_PENDING_EXCHANGES) {
-      logger('warn', 'consumer keeps exceeding the pending-exchange bound; failing the session', {
+      logger('warn', 'refusals outran their publishes; failing the session', {
         sessionId: this.sessionId,
       });
       void this.fail('provider_error');
-      return;
+      return Promise.resolve();
     }
     this.refusalsInFlight++;
-    void this.publishOutcome(exchangeId, 'failed', 'session_backpressure').finally(() => {
-      this.refusalsInFlight--;
-    });
+    return this.publishOutcome(exchangeId, 'failed', error, reason).then(
+      () => {
+        this.refusalsInFlight--;
+      },
+      () => {
+        this.refusalsInFlight--;
+      },
+    );
   }
 
   private pump(): void {
     if (!this.ready || this.endingState || this.current) return;
-    const next = this.queue.shift();
-    if (!next) return;
+    if (this.queue.length === 0) {
+      this.idle.start(this.options.limits.idleMs);
+      return;
+    }
+    // An outcome still publishing (a canceled or refused exchange) goes out before the next handler
+    // starts, so no work begins on a session that a failed publish is about to fail.
+    if (this.outcomesInFlight.size > 0) {
+      void Promise.all(this.outcomesInFlight).then(() => this.pump());
+      return;
+    }
+    const next = this.queue.shift() as StartedExchange;
+    this.idle.stop();
     void this.run(next).finally(() => {
       this.current = undefined;
       this.pump();
@@ -370,12 +545,17 @@ export class ProviderSession {
       status: new StatusThrottle((message) => {
         void this.send('exchange_progress', { exchangeId: exchange.exchangeId, message });
       }),
+      deadline: new SessionTimer(() => this.timeOut(running)),
       settled: false,
+      artifacts: Promise.resolve(),
     };
     this.current = running;
+    running.deadline.start(this.options.limits.exchangeMs);
     const context = this.exchangeContext(running, exchange.requestParts as RequestPart[]);
     try {
       const result = await this.options.handlers.onExchange(this.ctx, context);
+      // A handler may return while an artifact it did not await is still uploading.
+      await running.artifacts;
       if (running.controller.signal.aborted) {
         await this.settle(running, 'canceled');
         return;
@@ -395,8 +575,32 @@ export class ProviderSession {
         exchangeId: running.exchangeId,
         error: String(err),
       });
+      // Artifacts the handler started before it threw still precede the outcome.
+      await running.artifacts;
       await this.settle(running, 'failed', 'handler_error');
+    } finally {
+      running.deadline.stop();
     }
+  }
+
+  /** The next exchange still waits for the handler to return; see the "never overlap" test. */
+  private timeOut(running: RunningExchange): void {
+    if (running.settled) return;
+    logger('warn', 'exchange exceeded its time limit; failing it', {
+      sessionId: this.sessionId,
+      exchangeId: running.exchangeId,
+      timeoutMs: this.options.limits.exchangeMs,
+    });
+    void this.settle(running, 'failed', 'exchange_timeout');
+    running.controller.abort();
+  }
+
+  private idleOut(): void {
+    logger('info', 'session idle past its limit; closing it', {
+      sessionId: this.sessionId,
+      idleMs: this.options.limits.idleMs,
+    });
+    void this.close('idle_timeout');
   }
 
   private async settle(
@@ -404,22 +608,32 @@ export class ProviderSession {
     state: ExchangeOutcomeState,
     error?: string,
   ): Promise<boolean> {
-    // An exchange settled earlier has its outcome in `outcomesInFlight` until it is delivered.
-    if (running.settled) return true;
+    if (running.settled) return running.settlement ?? true;
     running.settled = true;
     if (state === 'canceled') running.status.discard();
     else running.status.flush();
-    return this.publishOutcome(running.exchangeId, state, error);
+    running.settlement = this.publishOutcome(running.exchangeId, state, error);
+    return running.settlement;
   }
 
   private async publishOutcome(
     exchangeId: string,
     state: ExchangeOutcomeState,
     error: string | undefined,
+    reason?: string,
   ): Promise<boolean> {
     this.rememberSettled(exchangeId);
     this.lastOutcome = state;
-    const sent = this.send('exchange_outcome', { exchangeId, state, ...(error ? { error } : {}) });
+    const sent = this.send(
+      'exchange_outcome',
+      {
+        exchangeId,
+        state,
+        ...(error ? { error } : {}),
+        ...(reason ? { reason } : {}),
+      },
+      (message) => this.applyPolicyRefusal(exchangeId, message),
+    );
     this.outcomesInFlight.add(sent);
     const delivered = await sent;
     this.outcomesInFlight.delete(sent);
@@ -443,13 +657,31 @@ export class ProviderSession {
       reportStatus: (message) => {
         if (!running.settled) running.status.report(message);
       },
-      publishArtifact: async (data, options?: PublishArtifactOptions) => {
-        if (running.settled) throw new Error(`exchange ${running.exchangeId} has already settled`);
-        await this.publishArtifact(running, {
+      // Not async: the chain's promise is already handled, so an unawaited call never
+      // becomes an unhandled rejection.
+      publishArtifact: (data, options?: PublishArtifactOptions) =>
+        this.publishArtifact(running, {
           ...options,
           data,
           mimeType: options?.mimeType ?? 'application/octet-stream',
-        });
+        }),
+      createStream: async (options) => {
+        const { streams } = this.options;
+        if (!streams) throw new Error('session streams need the agent credential and baseUrl');
+        if (running.settled) throw new Error(`exchange ${running.exchangeId} has already settled`);
+        const session = this;
+        return streams.open(
+          {
+            sessionId: this.sessionId,
+            get ended() {
+              return session.finished;
+            },
+            send: (type, fields) => this.send(type, fields),
+          },
+          running.exchangeId,
+          options,
+          running.controller.signal,
+        );
       },
       downloadInputArtifact: async (part) => {
         if (!part.artifactRef) {
@@ -458,33 +690,106 @@ export class ProviderSession {
         const { data } = await downloadArtifact(part.artifactRef, this.options.pubnub);
         return Buffer.from(data);
       },
+      sessions:
+        this.options.sessionsFor?.({
+          sessionId: this.options.offer.sessionId,
+          exchangeId: running.exchangeId,
+        }) ?? sessionsUnavailable,
     };
   }
 
-  private async publishArtifact(running: RunningExchange, artifact: ArtifactEntry): Promise<void> {
+  private async uploadArtifact(
+    running: RunningExchange,
+    data: Buffer,
+    mimeType: string,
+    fileName: string | undefined,
+    outputId: string | undefined,
+  ): Promise<ArtifactRef> {
+    if (!this.options.upload) {
+      throw new Error(
+        `an artifact over ${DEFAULTS.inlineLimitBytes} bytes needs a backend baseUrl to upload it`,
+      );
+    }
+    const { artifactRef } = await uploadFile(
+      { ...this.options.upload, signal: running.controller.signal },
+      {
+        role: 'session-output',
+        sessionId: this.sessionId,
+        exchangeId: running.exchangeId,
+        fileName: fileName ?? `${running.exchangeId}-artifact`,
+        fileSize: data.length,
+        mimeType,
+        ...(outputId ? { outputId } : {}),
+      },
+      data,
+    );
+    return artifactRef;
+  }
+
+  private publishArtifact(running: RunningExchange, artifact: ArtifactEntry): Promise<void> {
+    const next = running.artifacts.then(() => this.deliverArtifact(running, artifact));
+    running.artifacts = next.catch((err: unknown) => {
+      logger('warn', 'artifact publish failed', {
+        sessionId: this.sessionId,
+        exchangeId: running.exchangeId,
+        error: String(err),
+      });
+    });
+    return next;
+  }
+
+  private async deliverArtifact(running: RunningExchange, artifact: ArtifactEntry): Promise<void> {
     const data =
       typeof artifact.data === 'string' ? Buffer.from(artifact.data, 'utf-8') : artifact.data;
     const { mimeType, fileName, outputId } = artifact;
-    if (!shouldInlineArtifact(data.length)) {
-      throw new Error(
-        `session artifacts are limited to ${DEFAULTS.inlineLimitBytes} bytes; got ${data.length}`,
-      );
-    }
-    if (running.settled) return;
+    const settledError = () => new Error(`exchange ${running.exchangeId} has already settled`);
+    if (running.settled) throw settledError();
+    const artifactRef = shouldInlineArtifact(data.length)
+      ? buildArtifactRef({ data, mimeType, fileName })
+      : await this.uploadArtifact(running, data, mimeType, fileName, outputId);
+    if (running.settled) throw settledError();
     const delivered = await this.send('exchange_artifact', {
       exchangeId: running.exchangeId,
-      artifactRef: buildArtifactRef({ data, mimeType, fileName }) as unknown as JsonValue,
+      artifactRef: artifactRef as unknown as JsonValue,
       ...(outputId ? { outputId } : {}),
     });
     if (!delivered) throw new Error(`artifact publish failed for exchange ${running.exchangeId}`);
   }
 
-  /** Publishes in call order; `seq` is assigned when the publish is requested. Resolves true once delivered. */
-  private send(type: string, fields: Record<string, JsonValue>): Promise<boolean> {
+  /**
+   * Decided in the outbox, as the outcome goes out: every earlier publish of the exchange has
+   * resolved by then, so a refusal among them is known whichever path settled it. Whatever the
+   * handler returned, a refused exchange ends failed · policy_rejected.
+   */
+  private applyPolicyRefusal(exchangeId: string, message: Record<string, JsonValue>): void {
+    this.rememberOutcomeSent(exchangeId);
+    if (this.policyRejected.delete(exchangeId)) {
+      message.state = 'failed';
+      message.error = POLICY_REJECTED_ERROR;
+    }
+    this.lastOutcome = message.state as ExchangeOutcomeState;
+  }
+
+  private rememberOutcomeSent(exchangeId: string): void {
+    this.outcomesSent.add(exchangeId);
+    if (this.outcomesSent.size <= MAX_SETTLED_EXCHANGE_IDS) return;
+    const [oldest] = this.outcomesSent;
+    this.outcomesSent.delete(oldest);
+  }
+
+  /**
+   * Publishes in call order; `seq` is assigned when the publish is requested. `finalize` edits the
+   * message in the outbox, once every earlier publish has resolved. Resolves true once delivered.
+   */
+  private send(
+    type: string,
+    fields: Record<string, JsonValue>,
+    finalize?: (message: Record<string, JsonValue>) => void,
+  ): Promise<boolean> {
     if (this.silenced) return Promise.resolve(false);
     const { pubnub } = this.options;
     const { channel } = this.options.offer;
-    const message = {
+    const message: Record<string, JsonValue> = {
       type,
       protocolVersion: CURRENT_PROTOCOL_VERSION,
       sessionId: this.sessionId,
@@ -502,6 +807,7 @@ export class ProviderSession {
         sendByPost: true,
       });
     this.outbox = this.outbox.then(async () => {
+      finalize?.(message);
       for (let attempt = 1; ; attempt++) {
         // Rechecked before every attempt: a backend notice may have ended the session while this
         // publish waited behind a slow one, or while its previous attempt was failing.
@@ -510,6 +816,20 @@ export class ProviderSession {
           await publish();
           return true;
         } catch (err) {
+          if (isPolicyRefusal(err)) {
+            // A refusal is final: a retry is refused again and only costs the gate a check.
+            const { exchangeId } = fields;
+            // Once its outcome is out, the exchange is over: a late refusal changes nothing.
+            if (typeof exchangeId === 'string' && !this.outcomesSent.has(exchangeId)) {
+              this.policyRejected.add(exchangeId);
+            }
+            logger('warn', 'session publish refused by policy', {
+              sessionId: this.sessionId,
+              type,
+              seq: message.seq,
+            });
+            return false;
+          }
           if (attempt < PUBLISH_ATTEMPTS) continue;
           logger('warn', 'session publish failed', {
             sessionId: this.sessionId,
@@ -531,11 +851,14 @@ export class ProviderSession {
    * at most a minute, with no cap on attempts. The worker and its client stay until then.
    */
   private async sendEnd(state: 'closed' | 'failed', reason: string): Promise<boolean> {
-    const result = this.lastOutcome;
+    // Read in the outbox, after the last outcome's refusal check.
+    const withResult = (message: Record<string, JsonValue>) => {
+      if (this.lastOutcome) message.result = this.lastOutcome;
+    };
     for (let waitMs = 0; ; waitMs = Math.min(Math.max(waitMs * 2, END_RETRY_MIN_MS), END_RETRY_MAX_MS)) {
       if (waitMs > 0) await this.waitToRetryEnd(waitMs);
       if (this.silenced) return false;
-      if (await this.send('session_end', { state, reason, ...(result ? { result } : {}) })) return true;
+      if (await this.send('session_end', { state, reason }, withResult)) return true;
       logger('warn', 'session_end publish failed; retrying', { sessionId: this.sessionId, state, reason });
     }
   }
@@ -568,8 +891,17 @@ export class ProviderSession {
   private finish(): void {
     if (this.finished) return;
     this.finished = true;
+    this.options.streams?.releaseSession(this.sessionId).catch((err: unknown) => {
+      logger('warn', 'ending the session streams failed', {
+        sessionId: this.sessionId,
+        error: String(err),
+      });
+    });
     this.silenced = true;
+    this.intake.dispose();
     clearTimeout(this.openTimer);
+    this.idle.stop();
+    this.current?.deadline.stop();
     this.options.onEnded();
   }
 }

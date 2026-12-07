@@ -8,9 +8,13 @@ SESSIONS_DISABLED = "SESSIONS_DISABLED"
 SESSION_PAID_AGENT_UNSUPPORTED = "SESSION_PAID_AGENT_UNSUPPORTED"
 SESSION_NO_ROUTE = "SESSION_NO_ROUTE"
 SESSION_AGENT_BUSY = "SESSION_AGENT_BUSY"
-SESSIONS_NEED_NODE_SDK = "sessions_need_node_sdk"
 SESSION_NOT_FOUND = "SESSION_NOT_FOUND"
-ROUTE_LOST = "ROUTE_LOST"
+SESSION_ALREADY_OPEN = "SESSION_ALREADY_OPEN"
+SESSION_E2E_UNSUPPORTED = "SESSION_E2E_UNSUPPORTED"
+# Managed (Connector) sessions are in the Node SDK only.
+SESSION_MANAGED_UNSUPPORTED = "SESSION_MANAGED_UNSUPPORTED"
+# The code of the error a SESSION_ALREADY_OPEN refusal becomes, as an idempotent replay's.
+ALREADY_OPEN = "session_already_open"
 
 
 class SessionError(Exception):
@@ -84,6 +88,9 @@ _HTTP_ERRORS: Dict[str, Callable[[Optional[str]], SessionError]] = {
     SESSION_NO_ROUTE: SessionNoRouteError,
     SESSION_AGENT_BUSY: SessionAgentBusyError,
     SESSION_NOT_FOUND: SessionNotFoundError,
+    SESSION_ALREADY_OPEN: lambda message: SessionError(ALREADY_OPEN, message),
+    SESSION_E2E_UNSUPPORTED: lambda message: SessionError(SESSION_E2E_UNSUPPORTED, message),
+    SESSION_MANAGED_UNSUPPORTED: lambda message: SessionError(SESSION_MANAGED_UNSUPPORTED, message),
 }
 
 

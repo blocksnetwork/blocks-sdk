@@ -106,16 +106,6 @@
           "provider_at_capacity"
         ]
       }
-    },
-    "route_probe": {
-      "required": [
-        "nonce"
-      ],
-      "optional": [],
-      "envelope": [
-        "type",
-        "protocolVersion"
-      ]
     }
   },
   "accepts": {
@@ -135,8 +125,7 @@
       ],
       "backend": [
         "session_closed",
-        "session_failed",
-        "route_probe"
+        "session_failed"
       ]
     }
   },
@@ -170,7 +159,6 @@
     "provider": [
       "state",
       "exchangesStarted",
-      "probeEchoes",
       "gapDetected"
     ]
   }

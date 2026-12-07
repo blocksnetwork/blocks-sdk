@@ -48,9 +48,17 @@ export function fakeRouteClient(userId: string, { autoConnect = true } = {}) {
     userId,
     published,
     history,
-    fetchMessages: vi.fn(async ({ channels }: { channels: string[] }) => ({
-      channels: { [channels[0]]: history[channels[0]] ?? [] },
-    })),
+    /** As PubNub pages it: newest first within `[end, start)`, at most `count`. */
+    fetchMessages: vi.fn(
+      async ({ channels, end, start, count = 100 }: { channels: string[]; end?: string; start?: string; count?: number }) => {
+        const entries = (history[channels[0]] ?? []).filter(
+          (m) =>
+            (end === undefined || BigInt(m.timetoken) >= BigInt(end)) &&
+            (start === undefined || BigInt(m.timetoken) < BigInt(start)),
+        );
+        return { channels: { [channels[0]]: entries.slice(-count) } };
+      },
+    ),
     addListener: vi.fn(
       (l: { message?: (event: unknown) => void; status?: (event: unknown) => void }) =>
         listeners.push(l),
@@ -73,8 +81,8 @@ export function fakeRouteClient(userId: string, { autoConnect = true } = {}) {
       published.push(params);
       return { timetoken: '1' };
     }),
-    deliver(channel: string, publisher: string, message: unknown, userMetadata?: unknown) {
-      for (const l of listeners) l.message?.({ channel, publisher, message, userMetadata });
+    deliver(channel: string, publisher: string, message: unknown, userMetadata?: unknown, timetoken?: string) {
+      for (const l of listeners) l.message?.({ channel, publisher, message, userMetadata, timetoken });
     },
     ofType(type: string) {
       return published.map((p) => p.message).filter((m) => m.type === type);

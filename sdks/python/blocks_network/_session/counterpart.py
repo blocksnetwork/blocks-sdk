@@ -10,9 +10,25 @@ from . import wire
 from .sequencing import is_sender_seq
 
 _BACKEND_TO_CONSUMER = frozenset({wire.SESSION_CLOSED, wire.SESSION_FAILED})
-_BACKEND_TO_PROVIDER = frozenset({wire.SESSION_CLOSED, wire.SESSION_FAILED, wire.ROUTE_PROBE})
+_BACKEND_TO_PROVIDER = frozenset({wire.SESSION_CLOSED, wire.SESSION_FAILED})
 _CONSUMER_TO_PROVIDER = frozenset(
     {wire.SESSION_OPEN, wire.EXCHANGE, wire.EXCHANGE_CANCEL, wire.SESSION_CLOSE}
+)
+
+# The new wire's rules; those above are the managed wire's, which the shared fixtures hold.
+_NEW_WIRE_BACKEND = frozenset({wire.SESSION_END})
+_NEW_WIRE_PROVIDER_TO_CONSUMER = frozenset(
+    {
+        wire.SESSION_READY,
+        wire.EXCHANGE_PROGRESS,
+        wire.EXCHANGE_ARTIFACT,
+        wire.EXCHANGE_OUTCOME,
+        wire.STREAM_STARTED,
+        wire.SESSION_END,
+    }
+)
+_NEW_WIRE_CONSUMER_TO_PROVIDER = frozenset(
+    {wire.EXCHANGE, wire.EXCHANGE_CANCEL, wire.SESSION_CLOSE}
 )
 
 
@@ -35,22 +51,28 @@ class Counterparts:
 
 
 def consumer_counterparts(
-    *, session_id: str, provider_uuid: str, backend_uuid: str
+    *, session_id: str, provider_uuid: str, backend_uuid: str, new_wire: bool = False
 ) -> Counterparts:
     return Counterparts(
         session_id=session_id,
         backend_uuid=backend_uuid,
-        accepted={provider_uuid: None, backend_uuid: _BACKEND_TO_CONSUMER},
+        accepted={
+            provider_uuid: _NEW_WIRE_PROVIDER_TO_CONSUMER if new_wire else None,
+            backend_uuid: _NEW_WIRE_BACKEND if new_wire else _BACKEND_TO_CONSUMER,
+        },
     )
 
 
 def provider_counterparts(
-    *, session_id: str, consumer_uuid: str, backend_uuid: str
+    *, session_id: str, consumer_uuid: str, backend_uuid: str, new_wire: bool = False
 ) -> Counterparts:
     return Counterparts(
         session_id=session_id,
         backend_uuid=backend_uuid,
-        accepted={consumer_uuid: _CONSUMER_TO_PROVIDER, backend_uuid: _BACKEND_TO_PROVIDER},
+        accepted={
+            consumer_uuid: _NEW_WIRE_CONSUMER_TO_PROVIDER if new_wire else _CONSUMER_TO_PROVIDER,
+            backend_uuid: _NEW_WIRE_BACKEND if new_wire else _BACKEND_TO_PROVIDER,
+        },
     )
 
 
@@ -77,10 +99,6 @@ def classify_inbound(counterparts: Counterparts, publisher: Optional[str], messa
     message_type = message.get("type")
     if not isinstance(message_type, str) or not counterparts.accepts(publisher, message_type):
         return _DROP
-    # A route probe is not a session message: its envelope has no sessionId or seq. Only
-    # the provider accepts one, and only from the backend.
-    if message_type == wire.ROUTE_PROBE:
-        return _NOTICE if counterparts.is_backend(publisher) else _DROP
     if message.get("sessionId") != counterparts.session_id:
         return _DROP
     seq = message.get("seq")
@@ -88,5 +106,7 @@ def classify_inbound(counterparts: Counterparts, publisher: Optional[str], messa
         is_notice_seq = (
             isinstance(seq, int) and not isinstance(seq, bool) and seq == wire.BACKEND_NOTICE_SEQ
         )
-        return _NOTICE if is_notice_seq else _DROP
+        # The backend's ``session_end`` carries no ``seq``.
+        unsequenced = message_type == wire.SESSION_END and "seq" not in message
+        return _NOTICE if is_notice_seq or unsequenced else _DROP
     return Inbound(InboundKind.SEQUENCED, seq) if is_sender_seq(seq) else _DROP

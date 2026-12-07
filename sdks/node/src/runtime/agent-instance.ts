@@ -27,7 +27,11 @@ import { connectAgent, getAgent, type AgentCard } from './agent-registry.js';
 import { parseStreamSetupResponse, parseStreamSetupError } from './stream-setup-helper.js';
 import { DEFAULTS } from '../defaults.js';
 import { getEnv } from '../env.js';
-import { createConnectionsClient, type ConnectionsClient } from './connections.js';
+import {
+  createConnectionsClient,
+  type ConnectionsClient,
+  unavailableConnectionsClient,
+} from './connections.js';
 import {
   log as baseLog,
   isDebugSubsystemEnabled,
@@ -71,10 +75,15 @@ import {
   isProtocolVersionSupported,
 } from './protocol-version.js';
 import { isProfilingEnabled, logDispatchTiming } from './profiling.js';
+import { httpStreamSetupApi, ProviderStreams } from './sessions/provider-streams.js';
 import { InstanceSessions } from './sessions/instance-sessions.js';
+import { sessionsUnavailable } from './sessions/provider-session.js';
+import { resolveSessionLimits } from './sessions/session-timers.js';
 import type { OpenSessions } from './sessions/open-sessions.js';
 import { sessionPresenceState } from './sessions/presence-state.js';
-import type { SessionProviderOptions } from './sessions/provider-types.js';
+import type { ExchangeSessions, SessionProviderOptions } from './sessions/provider-types.js';
+import { BlocksClient } from './sessions/client.js';
+import type { SessionParent } from './sessions/session-http.js';
 
 const profileReceivedAt = new Map<string, number>();
 
@@ -2461,6 +2470,22 @@ export const startAgentInstance = async (
       ...(openSessions ? { maxSessions: sessionMaxSessions } : {}),
     };
   };
+  // One client for every session the instance's exchanges open, made on first use.
+  let delegatedClient: BlocksClient | undefined;
+  const delegatedSessionsFor = (parent: SessionParent): ExchangeSessions => {
+    if (!consumerAuth || !baseUrl) return sessionsUnavailable;
+    if (!delegatedClient) {
+      const ks = envKeysets[activeEnv];
+      delegatedClient = BlocksClient.forAgent({
+        subscribeKey: ks.subscribeKey,
+        publishKey: ks.publishKey,
+        baseUrl,
+        authProvider: consumerAuth,
+      });
+    }
+    return delegatedClient.sessionsFor(parent);
+  };
+
   const startSessionProvider = (): void => {
     const onExchange = opts.onExchange;
     if (!onExchange || stopped || sessionProvider) return;
@@ -2472,6 +2497,9 @@ export const startAgentInstance = async (
     }
     const provider = new InstanceSessions({
       maxSessions: sessionMaxSessions,
+      limits: resolveSessionLimits(opts, opts.card?.runtime),
+      upload: baseUrl ? { baseUrl, agentAuth } : undefined,
+      inputs: opts.card?.io?.inputs,
       handlers: {
         onSessionOpen: opts.onSessionOpen,
         onExchange,
@@ -2486,6 +2514,21 @@ export const startAgentInstance = async (
           subscribeRetryUnbounded: true,
         });
       },
+      streams:
+        agentAuth && baseUrl
+          ? new ProviderStreams({
+              api: httpStreamSetupApi(agentAuth, baseUrl),
+              instanceId,
+              agentName,
+              cardStreams: opts.card?.streams,
+              keys: () => envKeysets[activeEnv],
+            })
+          : undefined,
+      sessionsFor: (parent) => delegatedSessionsFor({ ...parent, instanceId }),
+      connectionsFor: (sessionId) =>
+        agentAuth && baseUrl
+          ? createConnectionsClient({ agentAuth, baseUrl, sessionId })
+          : unavailableConnectionsClient(),
       onInstanceEnded: () => rejoinAsNewInstance(),
     });
     provider.onSessionCountChange(() => {
@@ -2841,6 +2884,7 @@ export const startAgentInstance = async (
       sessionProvider?.stop();
       consumerAuth?.destroy();
       consumerTaskClient.destroy();
+      delegatedClient?.destroy();
       left = leaveControlChannel(drained);
       // End all streams
       for (const sid of streamRegistry.streamIds()) {

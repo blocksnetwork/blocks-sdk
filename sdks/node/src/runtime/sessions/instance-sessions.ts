@@ -1,16 +1,29 @@
+import type { FileUploadAuth } from '../file-upload.js';
 import type PubNub from 'pubnub';
+import type { ConnectionsClient } from '../connections.js';
 import { createLogger } from '../logger.js';
 import type { JsonValue } from '../pubnub-types.js';
 import { mapTransportCategory, type TransportStatusPayload } from '../transport-categories.js';
+import type { DeclaredInput } from './exchange-input.js';
 import type { OpenSessions } from './open-sessions.js';
-import { ProviderSession, type SessionHandlers, type SessionOffer } from './provider-session.js';
+import {
+  ProviderSession,
+  type SessionHandlers,
+  type SessionOffer,
+  type SessionsForExchange,
+} from './provider-session.js';
+import type { SessionDelegation } from './provider-types.js';
+import type { ProviderStreams } from './provider-streams.js';
+import { fetchSessionHistory } from './session-history.js';
+import type { SessionLimits } from './session-timers.js';
 
 const logger = createLogger('SessionProvider');
 
 const SESSION_NEW = 'session_new';
 const INSTANCE_ENDED = 'instance_ended';
 
-const HISTORY_CATCH_UP = 25;
+/** The waits before each retry of a failed History read; after the last one fails, the read gives up. */
+export const HISTORY_RETRY_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 16_000];
 // A session whose channel cannot be subscribed in this long fails rather than holding its seat.
 export const SESSION_CONNECT_TIMEOUT_MS = 10_000;
 const ENDED_SESSION_LIMIT = 1_024;
@@ -50,14 +63,44 @@ function parseSessionOffer(value: unknown): SessionOffer | undefined {
     orgId: value.orgId as string | null,
     ownerId: value.ownerId as string,
     callerClaims: isObject(value.callerClaims) ? (value.callerClaims as Record<string, JsonValue>) : {},
+    ...parseDelegation(value.delegation),
+  };
+}
+
+/** An offer whose `delegation` is malformed is served as a session with none. */
+function parseDelegation(value: unknown): { delegation?: SessionDelegation } {
+  if (!isObject(value)) return {};
+  const { parentSessionId, parentExchangeId, rootSessionId, subjectUserId, depth } = value;
+  if (
+    ![parentSessionId, parentExchangeId, rootSessionId, subjectUserId].every(isNonEmptyString) ||
+    !Number.isInteger(depth) ||
+    (depth as number) < 1
+  ) {
+    return {};
+  }
+  return {
+    delegation: {
+      parentSessionId: parentSessionId as string,
+      parentExchangeId: parentExchangeId as string,
+      rootSessionId: rootSessionId as string,
+      subjectUserId: subjectUserId as string,
+      depth: depth as number,
+    },
   };
 }
 
 export interface InstanceSessionsOptions {
   maxSessions: number;
   handlers: SessionHandlers;
+  limits: SessionLimits;
+  /** Backend auth for an artifact over the inline threshold; without it such an artifact fails its exchange. */
+  upload?: FileUploadAuth;
+  inputs?: readonly DeclaredInput[];
   /** A new PubNub client whose user id is this instance's id, for one session. */
   createClient(): PubNub;
+  streams?: ProviderStreams;
+  sessionsFor?: SessionsForExchange;
+  connectionsFor(sessionId: string): ConnectionsClient;
   onInstanceEnded?(): void;
 }
 
@@ -65,7 +108,13 @@ interface ChannelMessageEvent {
   channel?: unknown;
   publisher?: unknown;
   message?: unknown;
+  timetoken?: unknown;
 }
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms).unref?.();
+  });
 
 class SessionWorker {
   readonly session: ProviderSession;
@@ -74,12 +123,13 @@ class SessionWorker {
   private connectTimer: ReturnType<typeof setTimeout> | undefined;
   private started = false;
   private released = false;
+  private reads: Promise<void> = Promise.resolve();
   private markEnded!: () => void;
   private readonly listener = {
     message: (event: ChannelMessageEvent) => {
-      const { channel, publisher, message } = event;
+      const { channel, publisher, message, timetoken } = event;
       if (channel !== this.offer.channel || typeof publisher !== 'string') return;
-      this.session.receive(publisher, message);
+      this.session.receive(publisher, message, timetoken);
     },
     status: (event: TransportStatusPayload) => this.onStatus(event),
   };
@@ -87,8 +137,14 @@ class SessionWorker {
   constructor(
     private readonly offer: SessionOffer,
     handlers: SessionHandlers,
+    limits: SessionLimits,
+    upload: FileUploadAuth | undefined,
+    inputs: readonly DeclaredInput[] | undefined,
     createClient: () => PubNub,
+    sessionsFor: SessionsForExchange | undefined,
+    connections: ConnectionsClient,
     onEnded: () => void,
+    streams: ProviderStreams | undefined,
   ) {
     this.ended = new Promise((resolve) => {
       this.markEnded = resolve;
@@ -99,6 +155,13 @@ class SessionWorker {
       offer,
       pubnub: this.client,
       handlers,
+      limits,
+      streams,
+      sessionsFor,
+      upload,
+      connections,
+      inputs,
+      readHistory: () => this.readHistory(),
       onEnded: () => {
         this.release();
         onEnded();
@@ -132,27 +195,73 @@ class SessionWorker {
       void this.session.endLocally('session_access_revoked', 'failed');
       return;
     }
+    if (this.started && category === 'reconnected') {
+      void this.readHistory();
+      return;
+    }
     if (this.started || category !== 'connected') return;
     this.started = true;
     clearTimeout(this.connectTimer);
     void this.catchUpThenStart();
   }
 
-  /** A creator's close published before this subscription is in History; it ends the session unopened. */
+  /**
+   * A creator's close published before this subscription is in History; it ends the session
+   * unopened. The open waits for the first attempt only; a failed one retries meanwhile.
+   */
   private async catchUpThenStart(): Promise<void> {
-    try {
-      const page = await this.client.fetchMessages({ channels: [this.offer.channel], count: HISTORY_CATCH_UP });
-      const messages = page.channels[this.offer.channel] ?? [];
-      for (const m of [...messages].sort((a, b) => (BigInt(a.timetoken) < BigInt(b.timetoken) ? -1 : 1))) {
-        if (typeof m.uuid === 'string') this.session.receive(m.uuid, m.message);
-      }
-    } catch (err) {
-      logger('warn', 'session history read at open failed', {
-        sessionId: this.offer.sessionId,
-        error: String(err),
-      });
-    }
+    await new Promise<void>((resolve) => void this.readHistory(resolve));
     this.session.start();
+  }
+
+  /** Reads run one at a time, each back to the session's cursor as it stood when the read began. */
+  private readHistory(onFirstAttempt?: () => void): Promise<void> {
+    const read = this.reads.then(() => this.readWithRetries(onFirstAttempt));
+    this.reads = read;
+    return read;
+  }
+
+  /**
+   * A failed attempt changes nothing: held messages stay held for the next. Once the last retry
+   * fails the read gives up, and the session skips its gaps as a successful read would.
+   */
+  private async readWithRetries(onFirstAttempt: () => void = () => {}): Promise<void> {
+    if (this.released) return onFirstAttempt();
+    const openAtStart = this.session.beginHistoryRead();
+    // Fixed for every retry: a live message applied meanwhile must not move the read past what it missed.
+    const end = this.session.historyCursor;
+    try {
+      for (let attempt = 0; !this.released; attempt++) {
+        try {
+          const entries = await fetchSessionHistory(
+            this.client,
+            this.offer.channel,
+            end,
+            () => this.released,
+          );
+          for (const entry of entries) {
+            if (this.released) return;
+            if (entry.uuid !== undefined) {
+              this.session.receive(entry.uuid, entry.message, entry.timetoken, true);
+            }
+          }
+          return;
+        } catch (err) {
+          const wait = HISTORY_RETRY_MS[attempt];
+          logger('warn', `session history read failed; ${wait === undefined ? 'giving up' : 'retrying'}`, {
+            sessionId: this.offer.sessionId,
+            attempt: attempt + 1,
+            error: String(err),
+          });
+          if (wait === undefined) return;
+          if (attempt === 0) onFirstAttempt();
+          await sleep(wait);
+        }
+      }
+    } finally {
+      onFirstAttempt();
+      this.session.endHistoryRead(openAtStart);
+    }
   }
 
   private release(): void {
@@ -201,8 +310,17 @@ export class InstanceSessions implements OpenSessions {
     if (!offer) return;
     // Deduped first: a repeated offer for a session held or ended must never publish another ending.
     if (this.workers.has(offer.sessionId) || this.ended.has(offer.sessionId)) return;
-    const worker = new SessionWorker(offer, this.options.handlers, this.options.createClient, () =>
-      this.markEnded(offer.sessionId),
+    const worker = new SessionWorker(
+      offer,
+      this.options.handlers,
+      this.options.limits,
+      this.options.upload,
+      this.options.inputs,
+      this.options.createClient,
+      this.options.sessionsFor,
+      this.options.connectionsFor(offer.sessionId),
+      () => this.markEnded(offer.sessionId),
+      this.options.streams,
     );
     this.workers.set(offer.sessionId, worker);
     // Counted before this session joins, so a full instance refuses it; a draining one refuses all.

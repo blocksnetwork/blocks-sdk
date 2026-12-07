@@ -18,8 +18,12 @@ export type {
 export type {
   SessionContext,
   ExchangeContext,
+  ExchangeSessions,
   PublishArtifactOptions,
+  SessionDelegation,
   SessionProviderOptions,
+  SessionStream,
+  SessionStreamOptions,
 } from './runtime/sessions/provider-types.js';
 
 export type { StreamObject, OnActivateCallback } from './runtime/stream-context.js';
@@ -127,6 +131,7 @@ export type { CdmConfig, CdmKeyset, CdmApiConfig } from './runtime/cdm-config.js
 // Sessions (consumer, experimental)
 export { BlocksClient } from './runtime/sessions/client.js';
 export type { BlocksClientOptions, OpenSessionOptions, CallOptions } from './runtime/sessions/client.js';
+export type { SessionTranscript, TranscriptTurn } from './runtime/sessions/transcript.js';
 export type {
   Session,
   Exchange,
@@ -135,6 +140,7 @@ export type {
   SessionInput,
   SessionState,
 } from './runtime/sessions/session.js';
+export type { SessionStreamReader } from './runtime/sessions/native-streams.js';
 export {
   SessionError,
   SessionsDisabledError,

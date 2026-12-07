@@ -32,7 +32,6 @@ export interface ProviderReceiverEvents {
   onCloseRequested?(): void;
   /** A backend notice ended the session: cancel the in-flight exchange and publish nothing. */
   onBackendNotice?(state: TerminalSessionState, detail: string | undefined): void;
-  onRouteProbe?(nonce: string): void;
   onGap?(gap: SeqGap): void;
 }
 
@@ -57,7 +56,7 @@ function startedExchange(value: unknown): StartedExchange | undefined {
 /**
  * The provider side of one session channel: counterpart filtering and
  * `(publisher, seq)` dedup. A gap is reported and processing continues;
- * the provider never holds messages back.
+ * ordering is the provider session's in-order intake.
  */
 export class ProviderSessionReceiver {
   private current: SessionState;
@@ -106,10 +105,6 @@ export class ProviderSessionReceiver {
   }
 
   private onNotice(message: SessionMessage): void {
-    if (message.type === 'route_probe') {
-      if (typeof message.nonce === 'string') this.events.onRouteProbe?.(message.nonce);
-      return;
-    }
     if (this.isTerminal) return;
     if (message.type === 'session_end') {
       const ending = sessionEndOf(message);

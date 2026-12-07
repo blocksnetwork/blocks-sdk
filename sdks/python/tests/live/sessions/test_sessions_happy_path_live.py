@@ -1,4 +1,5 @@
-"""Node mirrors: call.live.test.ts, multi-exchange.live.test.ts in sdks/node/tests/live/sessions/."""
+"""Node mirrors: call.live.test.ts, multi-exchange.live.test.ts and task-coexistence.live.test.ts
+in sdks/node/tests/live/sessions/."""
 
 from __future__ import annotations
 
@@ -47,6 +48,7 @@ def echo_provider(created_agents: List[str]) -> Iterator[str]:
             agent_name=agent_name,
             base_url=base_url(),
             on_exchange=lambda _ctx, exchange: echo_result(exchange),
+            handler=lambda _task, _ctx: {"artifacts": [{"data": "task", "mimeType": "text/plain"}]},
         )
     )
     try:
@@ -108,3 +110,18 @@ def test_exchange_reports_progress_before_its_outcome(client: Any, echo_provider
     assert state_name(outcome.state) == "completed"
     assert progress == [PROGRESS_MESSAGE]
     assert state_name(session.state) == "closed"
+
+
+def test_a_task_completes_on_an_instance_that_serves_sessions(echo_provider: str) -> None:
+    from blocks_network import TaskClient
+
+    tasks = TaskClient.create(billing_mode="free", api_key=LIVE_API_KEY, base_url=base_url())
+    try:
+        task = tasks.send_message(
+            agent_name=echo_provider, request_parts=[{"partId": "text", "text": "hi"}]
+        )
+        terminal = task.wait_for_terminal(timeout=OUTCOME_TIMEOUT_S)
+        assert terminal.get("state") == "completed", terminal.raw
+        task.close()
+    finally:
+        tasks.destroy()

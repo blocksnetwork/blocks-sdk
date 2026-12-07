@@ -4,7 +4,6 @@ import {
   createConsumer,
   liveGuard,
   recordBackendCalls,
-  routeRequest,
   sessionsFlagOn,
   startTestProvider,
   uniqueAgentName,
@@ -13,7 +12,7 @@ import { type BlocksClient, loadSessionSdk } from './session-sdk.js';
 
 describe.skipIf(liveGuard || !sessionsFlagOn)('session paid-agent refusal (live)', () => {
   it(
-    'a paid agent gets no route, and openSession and call raise SessionPaidAgentError',
+    'openSession and call on a paid agent raise SessionPaidAgentError',
     async () => {
       const sdk = await loadSessionSdk();
       const recorder = recordBackendCalls();
@@ -23,11 +22,6 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session paid-agent refusal (live)
       });
       let client: BlocksClient | undefined;
       try {
-        // The provider asked for a route and was refused; it runs task-only.
-        const route = await routeRequest(recorder.calls);
-        expect(route.status).toBe(422);
-        expect(route.body).toMatchObject({ code: 'SESSION_PAID_AGENT_UNSUPPORTED' });
-        expect(route.body).not.toHaveProperty('routeId');
         client = await createConsumer(sdk, 'paid');
         const consumer = client;
 

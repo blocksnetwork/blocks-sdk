@@ -14,6 +14,7 @@ import pytest
 
 from blocks_network import (
     AgentAuth,
+    ConnectionsClient,
     ConnectionAccessError,
     ConnectionRequiredError,
     ConnectionToken,
@@ -201,3 +202,32 @@ class TestGetToken:
 
         assert info.value.status == status
         assert info.value.code == expected_code
+
+
+class TestSessionClient:
+    def _client(self, backend: _Backend) -> ConnectionsClient:
+        auth = AgentAuth("bk_test", BASE_URL)
+        with _patch_urlopen(backend):
+            auth.init({"agentName": "test_agent"})
+        return ConnectionsClient(auth, BASE_URL, session_id="ses-1")
+
+    def test_asks_for_the_sessions_token_on_every_call(self) -> None:
+        backend = _Backend()
+        client = self._client(backend)
+
+        with _patch_urlopen(backend):
+            first = client.get_token("salesforce")
+            client.get_token("salesforce", force_refresh=True)
+
+        assert first.access_token == "sf-access"
+        assert [body for _req, body in backend.token_requests()] == [
+            {"sessionId": "ses-1", "integration": "salesforce"},
+            {"sessionId": "ses-1", "integration": "salesforce", "forceRefresh": True},
+        ]
+
+    @pytest.mark.parametrize(
+        "ids", [{}, {"task_id": "t", "session_id": "s"}], ids=["neither", "both"]
+    )
+    def test_refuses_a_client_without_exactly_one_holder(self, ids: Dict[str, str]) -> None:
+        with pytest.raises(ValueError, match="exactly one"):
+            ConnectionsClient(MagicMock(), BASE_URL, **ids)

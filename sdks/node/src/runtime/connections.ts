@@ -39,19 +39,18 @@ export class ConnectionAccessError extends Error {
   }
 }
 
-export function createConnectionsClient(opts: {
-  agentAuth: AgentAuth;
-  baseUrl: string;
-  taskId: string;
-}): ConnectionsClient {
-  const { agentAuth, baseUrl, taskId } = opts;
+export function createConnectionsClient(
+  opts: { agentAuth: AgentAuth; baseUrl: string } & ({ taskId: string } | { sessionId: string }),
+): ConnectionsClient {
+  const { agentAuth, baseUrl } = opts;
+  const holder = 'taskId' in opts ? { taskId: opts.taskId } : { sessionId: opts.sessionId };
 
   return {
     async getToken(integration: string, reqOpts?: { forceRefresh?: boolean }): Promise<ConnectionToken> {
       const url = `${baseUrl.replace(/\/+$/, '')}/api/v1/connections/token`;
 
-      const body: { taskId: string; integration: string; forceRefresh?: boolean } = {
-        taskId,
+      const body: ({ taskId: string } | { sessionId: string }) & { integration: string; forceRefresh?: boolean } = {
+        ...holder,
         integration,
       };
 
@@ -103,5 +102,16 @@ export function createConnectionsClient(opts: {
 
       throw new ConnectionAccessError(response.status, errorBody.code);
     },
+  };
+}
+
+export function unavailableConnectionsClient(): ConnectionsClient {
+  return {
+    getToken: () =>
+      Promise.reject(
+        new Error(
+          'Integration connections require authentication. Ensure BLOCKS_API_KEY and baseUrl are configured.',
+        ),
+      ),
   };
 }

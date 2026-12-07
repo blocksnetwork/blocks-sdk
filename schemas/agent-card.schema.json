@@ -559,12 +559,12 @@
         "maxSessionIdleSec": {
           "type": "integer",
           "minimum": 1,
-          "description": "Reserved: the longest a session may sit idle before its SDK closes it."
+          "description": "The most an instance may let a session sit with no exchange running before it closes it (idle_timeout). Caps the SDK default of 600 and any longer instance setting; at most 30 days."
         },
         "maxExchangeSec": {
           "type": "integer",
           "minimum": 1,
-          "description": "Reserved: the longest one exchange of a session may run."
+          "description": "The most an instance may let one exchange run before it fails (exchange_timeout). Caps the SDK default of 3600 and any longer instance setting; at most 30 days."
         }
       }
     },

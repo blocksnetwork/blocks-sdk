@@ -12,7 +12,6 @@ from ._callbacks import invoke, noop
 from .counterpart import Counterparts, InboundKind, classify_inbound
 from .scheduler import Cancellable, Scheduler, ThreadingScheduler
 from .sequencing import InOrderBuffer
-from .snapshot import SessionSnapshot, SnapshotExchange, merge_artifacts
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +19,7 @@ GAP_RECOVERY_DELAY_S = 0.75
 
 Message = Dict[str, Any]
 
-_TERMINAL_MESSAGES = frozenset({wire.SESSION_CLOSED, wire.SESSION_FAILED})
+_TERMINAL_MESSAGES = frozenset({wire.SESSION_CLOSED, wire.SESSION_FAILED, wire.SESSION_END})
 
 
 def _text(message: Message, key: str) -> Optional[str]:
@@ -56,7 +55,6 @@ class ExchangeArtifact:
 class _Recovery:
     cutoffs: Dict[str, int]
     deferred: List[Message] = field(default_factory=list)
-    record: Optional[SessionSnapshot] = None
     # The first local end asked for while the recovery is open or winding down.
     local_end: Optional[Tuple[str, Optional[str]]] = None
 
@@ -84,8 +82,7 @@ class ConsumerReceiver:
     is then skipped. A gap that opens during recovery gets its own window.
 
     A full recovery brackets that replay with :meth:`begin_recovery`,
-    :meth:`history_replayed` and :meth:`finish_recovery`, which applies the backend's
-    record in one order (see :meth:`finish_recovery`).
+    :meth:`history_replayed` and :meth:`finish_recovery`.
     """
 
     def __init__(
@@ -120,12 +117,11 @@ class ConsumerReceiver:
         self._order: InOrderBuffer[Message] = InOrderBuffer(self._dispatch)
         self._gap_timers: Dict[str, Tuple[object, Cancellable]] = {}
         self._artifacts_by_unsettled: Dict[str, List[Dict[str, Any]]] = {}
-        # Recorded outcomes waiting for their exchange's messages still held behind a live gap.
-        self._recorded_later: Dict[str, SnapshotExchange] = {}
         self._handlers: Dict[str, Callable[[Message], None]] = {
             wire.SESSION_READY: self._on_session_ready,
             wire.SESSION_CLOSED: self._on_session_closed,
             wire.SESSION_FAILED: self._on_session_failed,
+            wire.SESSION_END: self._on_session_end,
             wire.EXCHANGE_PROGRESS: self._on_exchange_progress,
             wire.EXCHANGE_ARTIFACT: self._on_exchange_artifact,
             wire.EXCHANGE_OUTCOME: self._on_exchange_outcome,
@@ -173,7 +169,6 @@ class ConsumerReceiver:
         """Stop tracking an exchange settled outside the channel, such as one whose publish failed."""
         with self._lock:
             self._artifacts_by_unsettled.pop(exchange_id, None)
-            self._recorded_later.pop(exchange_id, None)
 
     def begin_closing(self) -> None:
         """Enter ``closing`` once the consumer has asked to close; a later ready no longer applies."""
@@ -184,11 +179,11 @@ class ConsumerReceiver:
     def terminate(self, state: str, error: Optional[str] = None) -> None:
         """End the session, settling unsettled exchanges locally. A no-op once ending.
 
-        An open recovery ends first, so a terminal message it deferred, or a terminal state
-        it recorded, wins over this one; among local ends the first wins, including over one
-        a callback starts while the recovery winds down. A held artifact reaches its
-        exchange before the state turns terminal; any other held message is dropped, an
-        outcome included, as the messages before it never came.
+        An open recovery ends first, so a terminal message it deferred wins over this one;
+        among local ends the first wins, including over one a callback starts while the
+        recovery winds down. A held artifact reaches its exchange before the state turns
+        terminal; any other held message is dropped, an outcome included, as the messages
+        before it never came.
         """
         with self._lock:
             recovery = self._recovery or self._finishing
@@ -223,10 +218,7 @@ class ConsumerReceiver:
         for exchange_id in list(self._artifacts_by_unsettled):
             if exchange_id not in self._artifacts_by_unsettled:
                 continue
-            recorded = self._recorded_later.get(exchange_id)
-            if recorded is not None:
-                self._settle_from_record(recorded)
-            elif failed:
+            if failed:
                 self._settle(exchange_id, wire.OUTCOME_FAILED, error=error)
             else:
                 self._settle(exchange_id, wire.OUTCOME_CANCELED)
@@ -256,13 +248,10 @@ class ConsumerReceiver:
             for publisher, seq in self._order.replayed_cutoffs().items():
                 cutoffs[publisher] = max(seq, cutoffs.get(publisher, 0))
 
-    def finish_recovery(self, snapshot: Optional[SessionSnapshot] = None) -> None:
-        """End a recovery in one order, so no step cuts another short.
-
-        Skip the gaps history did not fill, settle the outcomes the backend recorded, apply
-        the deferred terminal messages, then follow the recorded state. Without a snapshot
-        only the skip and the deferred messages apply. A session about to end skips every
-        gap, as no live message will fill one in time.
+    def finish_recovery(self) -> None:
+        """End a recovery: skip the gaps history did not fill, then apply the deferred terminal
+        messages. A session about to end skips every gap, as no live message will fill one in
+        time.
         """
         with self._lock:
             recovery = self._recovery
@@ -270,21 +259,12 @@ class ConsumerReceiver:
                 return
             self._finishing = recovery
             try:
-                self._finish(recovery, snapshot)
+                self._finish(recovery)
             finally:
                 self._finishing = None
 
-    def _finish(self, recovery: _Recovery, snapshot: Optional[SessionSnapshot]) -> None:
-        matches = snapshot is not None and snapshot.session_id == self._counterparts.session_id
-        if snapshot is not None and not matches:
-            logger.warning("session snapshot names another session; ignored")
-        record = snapshot if matches else None
-        # An outcome released from behind a gap takes the recorded file refs too: the
-        # artifact message that carried one may be the message history lost.
-        recovery.record = record
-        ending = bool(recovery.deferred) or (
-            record is not None and record.state in wire.TERMINAL_STATES
-        )
+    def _finish(self, recovery: _Recovery) -> None:
+        ending = bool(recovery.deferred)
         # A requested local end applies even if a step raises, or the session would refuse
         # sends without ever ending.
         try:
@@ -292,12 +272,8 @@ class ConsumerReceiver:
                 self._skip_through(self._order.held_cutoffs() if ending else recovery.cutoffs)
             finally:
                 self._recovery = None
-            if record is not None:
-                self._apply_recorded_outcomes(record)
             for message in recovery.deferred:
                 self._dispatch(message)
-            if record is not None:
-                self._apply_recorded_state(record)
         finally:
             if recovery.local_end is not None:
                 self._end(*recovery.local_end)
@@ -309,49 +285,6 @@ class ConsumerReceiver:
             if released and publisher in self._gap_timers:
                 self._gap_timers.pop(publisher)[1].cancel()
             self._sync_gap_timer(publisher)
-
-    def _apply_recorded_outcomes(self, snapshot: SessionSnapshot) -> None:
-        """An exchange with a message still held behind a gap left open for live delivery
-        settles once that message is released, so a held artifact is not dropped by an
-        exchange already settled."""
-        if self._ended:
-            return
-        held = {_exchange_id(m) for m in self._order.held_items()}
-        for recorded in snapshot.exchanges:
-            exchange_id = recorded.exchange_id
-            if (
-                exchange_id not in self._artifacts_by_unsettled
-                or recorded.state not in wire.OUTCOME_STATES
-            ):
-                continue
-            if exchange_id in held:
-                self._recorded_later[exchange_id] = recorded
-            else:
-                self._settle_from_record(recorded)
-
-    def _settle_recorded_if_released(self, exchange_id: Any) -> None:
-        recorded = self._recorded_later.get(exchange_id)
-        if recorded is None or self._order.holds_any(lambda m: _exchange_id(m) == exchange_id):
-            return
-        if exchange_id in self._artifacts_by_unsettled:
-            self._settle_from_record(recorded)
-
-    def _settle_from_record(self, recorded: SnapshotExchange) -> None:
-        self._artifacts_by_unsettled[recorded.exchange_id] = merge_artifacts(
-            self._artifacts_by_unsettled[recorded.exchange_id], recorded.artifact_refs
-        )
-        self._settle(recorded.exchange_id, recorded.state, error=recorded.error)
-
-    def _apply_recorded_state(self, snapshot: SessionSnapshot) -> None:
-        if self._state in wire.TERMINAL_STATES:
-            return
-        if snapshot.state == wire.STATE_READY:
-            if self._state == wire.STATE_OPEN:
-                self._set_state(wire.STATE_READY)
-        elif snapshot.state == wire.STATE_FAILED:
-            self._end(wire.STATE_FAILED, snapshot.error)
-        elif snapshot.state in wire.TERMINAL_STATES:
-            self._end(snapshot.state)
 
     def deliver(self, publisher: Optional[str], message: Message, replayed: bool = False) -> bool:
         """Return True when the message passes counterpart filtering and dedup, even if held.
@@ -410,9 +343,6 @@ class ConsumerReceiver:
         handler = self._handlers.get(message.get("type"))
         if handler is not None:
             handler(message)
-        # Any released message of an exchange, even one ignored here, may end its recorded
-        # outcome's wait.
-        self._settle_recorded_if_released(_exchange_id(message))
 
     def _set_state(self, state: str) -> None:
         self._state = state
@@ -427,6 +357,12 @@ class ConsumerReceiver:
 
     def _on_session_failed(self, message: Message) -> None:
         self._end(wire.STATE_FAILED, _text(message, "error"))
+
+    def _on_session_end(self, message: Message) -> None:
+        ending = wire.session_end_of(message)
+        if ending is not None:
+            state, reason = ending
+            self._end(state, reason if state == wire.STATE_FAILED else None)
 
     def _on_exchange_progress(self, message: Message) -> None:
         exchange_id = _exchange_id(message)
@@ -456,15 +392,6 @@ class ConsumerReceiver:
             exchange_id in self._artifacts_by_unsettled
             and _text(message, "state") in wire.OUTCOME_STATES
         ):
-            record = self._recovery.record if self._recovery is not None else None
-            recorded = next(
-                (x for x in (record.exchanges if record else []) if x.exchange_id == exchange_id),
-                self._recorded_later.get(exchange_id),
-            )
-            if recorded is not None:
-                self._artifacts_by_unsettled[exchange_id] = merge_artifacts(
-                    self._artifacts_by_unsettled[exchange_id], recorded.artifact_refs
-                )
             self._settle(
                 exchange_id,
                 message.get("state"),
@@ -481,6 +408,5 @@ class ConsumerReceiver:
         reason: Optional[str] = None,
     ) -> None:
         artifacts = self._artifacts_by_unsettled.pop(exchange_id)
-        self._recorded_later.pop(exchange_id, None)
         outcome = ExchangeOutcome(exchange_id, state, error, reason, artifacts)
         invoke(self._on_outcome, outcome)

@@ -58,6 +58,8 @@ export interface StreamClientOptions {
    * Default: 'dedicated'.
    */
   affinity?: StreamAffinity;
+  /** For a token bound to a user id. Default: a generated `{agentName}-stream-{NNNN}`. */
+  userId?: string;
 }
 
 /** Options for StreamClient.fromDescriptor(). Keys not in the descriptor. */

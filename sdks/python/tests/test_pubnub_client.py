@@ -830,3 +830,19 @@ class TestQuietTransportLoggers:
                 isinstance(f, pc._PubNubTransportFilter)
                 for f in logging.getLogger(name).filters
             )
+
+
+def test_client_reuses_one_http_session_across_requests():
+    """The pubnub package keeps one httpx.Client (keep-alive pool) per
+    PubNub instance, so repeated REST calls reuse a connection instead of
+    paying a TLS handshake each. Pins the dependency behaviour the SDK
+    relies on; a pubnub upgrade that opens a session per request fails here."""
+    from blocks_network.pubnub_client import create_pubnub_client
+
+    pn = create_pubnub_client(subscribe_key="sub-key")
+    handler = pn._request_handler
+    try:
+        first = handler._ensure_session()
+        assert handler._ensure_session() is first
+    finally:
+        handler.close()

@@ -8,7 +8,7 @@
 import { utf8ByteLength } from './bytes.js';
 
 const STREAM_ID_REGEX = /^[a-zA-Z0-9\-_]+$/;
-const MAX_STREAM_ID_BYTES = 92;
+export const MAX_STREAM_ID_BYTES = 92;
 
 /**
  * Validate a stream ID. Throws if the ID is invalid.

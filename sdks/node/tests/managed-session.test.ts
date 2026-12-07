@@ -14,16 +14,23 @@ interface Listener {
   message?: (e: unknown) => void;
   status?: (s: unknown) => void;
 }
-const pubnubs: Array<{ listeners: Listener[]; publish: ReturnType<typeof vi.fn> }> = [];
+const pubnubs: Array<{
+  listeners: Listener[];
+  publish: ReturnType<typeof vi.fn>;
+  fetchMessages: ReturnType<typeof vi.fn>;
+}> = [];
 const { startForeignStream } = vi.hoisted(() => ({ startForeignStream: vi.fn() }));
 
 vi.mock('pubnub', () => ({
   default: vi.fn().mockImplementation(() => {
-    const fake = { listeners: [] as Listener[], publish: vi.fn(async () => ({ timetoken: '1' })) };
+    const fake = {
+      listeners: [] as Listener[],
+      publish: vi.fn(async () => ({ timetoken: '1' })),
+      fetchMessages: vi.fn(async () => ({ channels: {} })),
+    };
     pubnubs.push(fake);
     return {
       ...fake,
-      fetchMessages: vi.fn(async () => ({ channels: {} })),
       setToken: vi.fn(),
       subscribe: vi.fn(),
       reconnect: vi.fn(),
@@ -112,7 +119,7 @@ const callsTo = (suffix: string) => calls.filter((c) => c.path.endsWith(suffix))
 const exchangePosts = () => callsTo('/exchanges');
 const cancelPosts = () => callsTo('/cancel');
 const beacons = () => callsTo('/beacons').map((c) => c.body?.beacon);
-const snapshotReads = () => calls.filter((c) => c.method === 'GET').length;
+const historyReads = () => pubnubs.reduce((n, p) => n + p.fetchMessages.mock.calls.length, 0);
 
 type Reply = (call: Call) => Response | Promise<Response>;
 
@@ -298,6 +305,28 @@ describe('A managed session', () => {
     });
     expect(latest().publish).not.toHaveBeenCalled();
     expect(session.state).toBe('closed');
+  });
+
+  it('refuses a call whose input has a file part, sending it nowhere', async () => {
+    const client = await createClient();
+    const calling = client.call('connector', [
+      { partId: 'doc', file: new Uint8Array([1]), fileName: 'a.bin' },
+    ]);
+    calling.catch(() => undefined);
+    await flush();
+    connect();
+    await expect(calling).rejects.toThrow(TypeError);
+    expect(callsTo('/beacons').filter((c) => c.body?.exchange)).toEqual([]);
+    expect(exchangePosts()).toEqual([]);
+  });
+
+  it('refuses a file part, posting no exchange', async () => {
+    const session = await readySession();
+    expect(() =>
+      session.send([{ partId: 'doc', file: new Uint8Array([1]), fileName: 'a.bin' }]),
+    ).toThrow(TypeError);
+    expect(exchangePosts()).toEqual([]);
+    await session.close();
   });
 
   it('carries the call input on the opened beacon and resends it after a transport error', async () => {
@@ -685,21 +714,23 @@ describe('A managed session send queue', () => {
     await sentExchange();
     await flush();
     expect(exchangePosts()).toHaveLength(1);
+    const before = historyReads();
 
     await vi.advanceTimersByTimeAsync(749);
-    expect(snapshotReads()).toBe(0);
+    expect(historyReads()).toBe(before);
     await vi.advanceTimersByTimeAsync(1);
-    expect(snapshotReads()).toBe(1);
+    expect(historyReads()).toBe(before + 1);
   });
 
   it('does not recover when the outcome arrives inside the window', async () => {
     vi.useFakeTimers();
     const { exchange } = await sentExchange();
+    const before = historyReads();
 
     outcome(exchange.exchangeId);
     await vi.advanceTimersByTimeAsync(2_000);
 
-    expect(snapshotReads()).toBe(0);
+    expect(historyReads()).toBe(before);
   });
 });
 
@@ -975,7 +1006,17 @@ describe('exchange.stream()', () => {
     async (_name, overrides) => {
       managed = false;
       const exchange = (await readySession()).send('input');
-      startedAndSettled(exchange.exchangeId, overrides);
+      // On an ordinary session only the backend announces a stream.
+      fromBackend({
+        type: 'stream_started',
+        exchangeId: exchange.exchangeId,
+        streamId: 'st1',
+        kind: 'foreign_subscribe',
+        channel: 'live.eu',
+        mode: 'access_manager',
+        ...overrides,
+      });
+      outcome(exchange.exchangeId);
 
       expectStreamError(await collectError(exchange.stream()), 'stream_kind_unsupported');
       expect(callsTo('/token')).toHaveLength(0);

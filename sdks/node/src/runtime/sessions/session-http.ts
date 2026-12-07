@@ -1,4 +1,5 @@
 import { preflightAuthOrThrow, type AuthProvider } from '../auth-provider.js';
+import type { FileUploadAuth } from '../file-upload.js';
 import { createLogger } from '../logger.js';
 import { CURRENT_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER } from '../protocol-version.js';
 import { BlocksHttpError, isRateLimited, retryAfterFrom } from '../rate-limit.js';
@@ -6,10 +7,14 @@ import { stripProtectedHeaders } from '../rpc-client.js';
 import { captureAffinity, injectAffinity } from '../write-affinity.js';
 import { withinDeadline } from './deadlines.js';
 import { SessionError, sessionErrorFromResponse } from './session-errors.js';
+import type { NativeStreamCredentials } from './native-streams.js';
 import type { StreamCredentials } from './stream-types.js';
+import type { SessionReadGrant } from './transcript.js';
 import type { SessionState, StartedExchange } from './types.js';
 
 const logger = createLogger('Session');
+
+export const READ_TOKEN_TIMEOUT_MS = 10_000;
 
 export interface SessionHttpConfig {
   baseUrl: string;
@@ -66,28 +71,7 @@ export function answersFinal(answer: ManagedAnswer): boolean {
   return answer.status === 200 && FINAL_EXCHANGE_STATES.has(answer.state);
 }
 
-export const SNAPSHOT_TIMEOUT_MS = 10_000;
-
-export type RecordedFileRef = { fileId: string } & Record<string, unknown>;
-
-/** One settled exchange as the backend recorded it; `artifactRefs` holds file-type refs only. */
-export interface SnapshotExchange {
-  exchangeId: string;
-  state: string;
-  error: string | null;
-  artifactRefs: RecordedFileRef[];
-}
-
-/** What `GET /api/v1/sessions/{sessionId}` returns: the backend's record of the session. */
-export interface SessionSnapshot {
-  sessionId: string;
-  state: string;
-  reason: string | null;
-  error: string | null;
-  exchanges: SnapshotExchange[];
-}
-
-const SNAPSHOT_STATES: ReadonlySet<unknown> = new Set<SessionState>([
+const SESSION_STATES: ReadonlySet<unknown> = new Set<SessionState>([
   'open',
   'ready',
   'closing',
@@ -95,45 +79,6 @@ const SNAPSHOT_STATES: ReadonlySet<unknown> = new Set<SessionState>([
   'failed',
   'canceled',
 ]);
-const SNAPSHOT_OUTCOMES: ReadonlySet<unknown> = new Set(['completed', 'failed', 'canceled']);
-
-function isRecordedFileRef(ref: unknown): ref is RecordedFileRef {
-  return typeof (ref as { fileId?: unknown } | null)?.fileId === 'string';
-}
-
-function parseSessionSnapshot(body: unknown): SessionSnapshot {
-  const value = (body ?? {}) as Record<string, unknown>;
-  const exchanges = value.exchanges;
-  if (
-    typeof value.sessionId !== 'string' ||
-    !SNAPSHOT_STATES.has(value.state) ||
-    !Array.isArray(exchanges) ||
-    !exchanges.every(
-      (x) =>
-        typeof x === 'object' &&
-        x !== null &&
-        typeof (x as SnapshotExchange).exchangeId === 'string' &&
-        SNAPSHOT_OUTCOMES.has((x as SnapshotExchange).state) &&
-        Array.isArray((x as SnapshotExchange).artifactRefs) &&
-        (x as SnapshotExchange).artifactRefs.every(isRecordedFileRef),
-    )
-  ) {
-    throw new Error('GET /api/v1/sessions/{sessionId} returned an invalid snapshot');
-  }
-  const text = (v: unknown) => (typeof v === 'string' ? v : null);
-  return {
-    sessionId: value.sessionId,
-    state: value.state as string,
-    reason: text(value.reason),
-    error: text(value.error),
-    exchanges: (exchanges as SnapshotExchange[]).map((x) => ({
-      exchangeId: x.exchangeId,
-      state: x.state,
-      error: text(x.error),
-      artifactRefs: x.artifactRefs,
-    })),
-  };
-}
 
 function parseOpenedSession(body: unknown): OpenedSession {
   const value = (body ?? {}) as Record<string, unknown>;
@@ -146,7 +91,7 @@ function parseOpenedSession(body: unknown): OpenedSession {
   }
   if (value.managed !== undefined && typeof value.managed !== 'boolean') invalid.push('managed');
   // A replay's state decides whether it may be joined, so an unknown one is refused, not guessed.
-  if (value.idempotent === true && !SNAPSHOT_STATES.has(value.state)) invalid.push('state');
+  if (value.idempotent === true && !SESSION_STATES.has(value.state)) invalid.push('state');
   if (invalid.length > 0) {
     throw new Error(`POST /api/v1/sessions returned an invalid session: ${invalid.join(', ')}`);
   }
@@ -163,6 +108,32 @@ function parseSessionToken(body: unknown): SessionToken {
     throw new Error('session token ttlMinutes must be a positive number');
   }
   return { pamToken, ttlMinutes };
+}
+
+const READ_GRANT_STRINGS = [
+  'sessionId',
+  'agentName',
+  'sessionChannel',
+  'pamToken',
+  'readerTransportUuid',
+  'consumerTransportUuid',
+  'providerTransportUuid',
+  'backendTransportUuid',
+  'createdAt',
+] as const;
+
+function parseReadGrant(body: unknown, sessionId: string): SessionReadGrant {
+  const value = (body ?? {}) as Record<string, unknown>;
+  const invalid: string[] = READ_GRANT_STRINGS.filter((field) => !nonEmptyString(value[field]));
+  if (typeof value.ttlMinutes !== 'number') invalid.push('ttlMinutes');
+  if (!SESSION_STATES.has(value.state)) invalid.push('state');
+  if (invalid.length > 0) {
+    throw new Error(`POST /api/v1/sessions/{sessionId}/read-token returned an invalid grant: ${invalid.join(', ')}`);
+  }
+  if (value.sessionId !== sessionId) {
+    throw new Error(`POST /api/v1/sessions/{sessionId}/read-token returned the grant of another session (${String(value.sessionId)})`);
+  }
+  return value as unknown as SessionReadGrant;
 }
 
 function nonEmptyString(value: unknown): value is string {
@@ -238,14 +209,26 @@ function parseRefusal(text: string): { code?: unknown; error?: unknown } | undef
   }
 }
 
+/** The provider exchange a session is opened from, and the instance serving it. */
+export interface SessionParent {
+  sessionId: string;
+  exchangeId: string;
+  instanceId: string;
+}
+
 /** The consumer's session endpoints on the Blocks backend. */
 export class SessionHttp {
   constructor(private readonly config: SessionHttpConfig) {}
+
+  get uploadAuth(): FileUploadAuth {
+    return { baseUrl: this.config.baseUrl, authProvider: this.config.authProvider };
+  }
 
   async openSession(
     agentName: string,
     idempotencyKey?: string,
     signal?: AbortSignal,
+    parent?: SessionParent,
   ): Promise<OpenedSession> {
     const body = await this.request(
       '/api/v1/sessions',
@@ -253,10 +236,33 @@ export class SessionHttp {
         agentName,
         capabilities: [MANAGED_CAPABILITY],
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        ...(parent ? { parent } : {}),
       },
       signal,
     );
     return parseOpenedSession(body);
+  }
+
+  /** Gives up after `timeoutMs`, auth preparation included, or when `signal` aborts. */
+  async readToken(
+    sessionId: string,
+    signal?: AbortSignal,
+    timeoutMs = READ_TOKEN_TIMEOUT_MS,
+  ): Promise<SessionReadGrant> {
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal?.reason);
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      const body = await withinDeadline(
+        this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/read-token`, {}, controller.signal),
+        timeoutMs,
+        'session read token',
+        (err) => controller.abort(err),
+      );
+      return parseReadGrant(body, sessionId);
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
   }
 
   async refreshToken(sessionId: string): Promise<SessionToken> {
@@ -318,49 +324,41 @@ export class SessionHttp {
     return parseStreamCredentials(body);
   }
 
-  /**
-   * Gives up after `timeoutMs`, auth preparation included, so a stalled read cannot hold a
-   * recovery open.
-   */
-  async getSession(
+  async fetchNativeStreamToken(
     sessionId: string,
-    timeoutMs = SNAPSHOT_TIMEOUT_MS,
-  ): Promise<SessionSnapshot> {
-    const controller = new AbortController();
-    const body = await withinDeadline(
-      this.request(
-        `/api/v1/sessions/${encodeURIComponent(sessionId)}`,
-        undefined,
-        controller.signal,
-        'GET',
-      ),
-      timeoutMs,
-      'session snapshot',
-      (err) => controller.abort(err),
-    );
-    const snapshot = parseSessionSnapshot(body);
-    if (snapshot.sessionId !== sessionId) {
-      throw new Error(
-        `GET /api/v1/sessions/{sessionId} returned the snapshot of another session (${snapshot.sessionId})`,
-      );
+    streamId: string,
+    signal?: AbortSignal,
+  ): Promise<NativeStreamCredentials> {
+    const body = (await this.request(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/streams/${encodeURIComponent(streamId)}/token`,
+      {},
+      signal,
+    )) as Record<string, unknown> | null;
+    const value = body ?? {};
+    if (
+      !nonEmptyString(value.streamId) ||
+      !nonEmptyString(value.channel) ||
+      !nonEmptyString(value.token) ||
+      typeof value.ttlMinutes !== 'number' ||
+      !(value.ttlMinutes > 0)
+    ) {
+      throw new Error('stream credentials are invalid');
     }
-    return snapshot;
+    return value as unknown as NativeStreamCredentials;
   }
 
   private async request(
     path: string,
     body: unknown,
     signal?: AbortSignal,
-    method: 'GET' | 'POST' = 'POST',
   ): Promise<unknown> {
-    return (await this.exchange(path, body, signal, method)).body;
+    return (await this.exchange(path, body, signal)).body;
   }
 
   private async exchange(
     path: string,
     body: unknown,
     signal?: AbortSignal,
-    method: 'GET' | 'POST' = 'POST',
   ): Promise<{ status: number; body: unknown }> {
     const provider = this.config.authProvider;
     await preflightAuthOrThrow(provider);
@@ -370,7 +368,7 @@ export class SessionHttp {
     const send = async () => {
       const headers: Record<string, string> = { ...this.config.headers };
       stripProtectedHeaders(headers);
-      if (method === 'POST') headers['Content-Type'] = 'application/json';
+      headers['Content-Type'] = 'application/json';
       headers[PROTOCOL_VERSION_HEADER] = CURRENT_PROTOCOL_VERSION;
       const auth = provider?.getAuthHeader();
       if (auth) headers['Authorization'] = auth;
@@ -379,10 +377,10 @@ export class SessionHttp {
       // dashboard session cookie, the backend authenticates that instead and
       // CSRF then refuses the call. See the file-upload helper for the same rule.
       const response = await fetch(url, {
-        method,
+        method: 'POST',
         credentials: 'omit',
         headers,
-        ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
+        body: JSON.stringify(body),
         signal,
       });
       captureAffinity(response.headers);
@@ -411,7 +409,7 @@ export class SessionHttp {
       sessionErrorFromResponse(refusal?.code, refusal?.error) ??
       new SessionHttpError(
         response.status,
-        `${method} ${path} failed: HTTP ${response.status}${text ? ` ${text}` : ''}`,
+        `POST ${path} failed: HTTP ${response.status}${text ? ` ${text}` : ''}`,
         retryAfterFrom(response.headers),
       )
     );

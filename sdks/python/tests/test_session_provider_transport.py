@@ -1,4 +1,4 @@
-"""PubNubRouteClient against a stand-in for the pubnub-python client it wraps."""
+"""PubNubSessionClient against a stand-in for the pubnub-python client it wraps."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import Any, List, Optional
 
 import pytest
 
-from blocks_network._session.provider_transport import PubNubRouteClient
+from blocks_network._session.provider_transport import PubNubSessionClient
 
 
 class _Chain:
@@ -58,33 +58,33 @@ class _PubNub:
 
 def test_a_second_close_still_unsubscribes_and_stops() -> None:
     pubnub = _PubNub()
-    client = PubNubRouteClient(pubnub)
+    client = PubNubSessionClient(pubnub)
     client.listen(lambda *_: None, lambda _category: None)
-    client.close("sess.route1.*")
-    client.subscribe("sess.route1.*")
+    client.close("sess.s1")
+    client.subscribe("sess.s1")
     pubnub.calls.clear()
 
-    client.close("sess.route1.*")
+    client.close("sess.s1")
     assert pubnub.calls == ["unsubscribe", "stop"]
 
 
 @pytest.mark.parametrize("failing", ["remove_listener", "unsubscribe", "stop"])
 def test_close_runs_every_step_when_one_fails_and_raises_that_failure(failing) -> None:
     pubnub = _PubNub(failing=failing)
-    client = PubNubRouteClient(pubnub)
+    client = PubNubSessionClient(pubnub)
     client.listen(lambda *_: None, lambda _category: None)
 
     with pytest.raises(RuntimeError, match=f"{failing} failed"):
-        client.close("sess.route1.*")
+        client.close("sess.s1")
     assert pubnub.calls == ["remove_listener", "unsubscribe", "stop"]
 
 
 def test_a_close_during_listen_leaves_no_listener_after_the_next_close() -> None:
     pubnub = _PubNub()
-    client = PubNubRouteClient(pubnub)
-    pubnub.before_add_listener = lambda: client.close("sess.route1.*")
+    client = PubNubSessionClient(pubnub)
+    pubnub.before_add_listener = lambda: client.close("sess.s1")
     client.listen(lambda *_: None, lambda _category: None)
     pubnub.before_add_listener = lambda: None
 
-    client.close("sess.route1.*")
+    client.close("sess.s1")
     assert pubnub._listeners == []
