@@ -113,6 +113,9 @@ function mockBackend({ instanceChannel, renewable = true }: { instanceChannel?: 
         instanceId: INSTANCE_ID,
       });
     }
+    if (url.pathname === '/api/v1/connections/token') {
+      return json(200, { accessToken: 'oauth-access', tokenType: 'Bearer', expiresAt: '', scopes: [], extra: {} });
+    }
     return json(200, {});
   }) as unknown as typeof fetch;
   return calls;
@@ -194,6 +197,102 @@ describe('startAgentInstance with session handlers', () => {
     await vi.waitFor(() => expect(sessionClient.ofType('session_end')).toHaveLength(1));
     expect(calls.map((c) => c.path)).toEqual(['/api/v1/auth/agent/connect']);
     expect(calls[0].body).toMatchObject({ maxSessions: 3 });
+  });
+
+  it("gets a session handler the opener's token with the agent credential and the session id", async () => {
+    const calls = mockBackend({ instanceChannel: INSTANCE_CHANNEL });
+    const { pubnub, control } = controlPubNub();
+    const tokens: string[] = [];
+    const handle = await startAgentInstance({
+      pubnub: pubnub as never,
+      agentName: 'echo_agent',
+      card: makeTestCard(),
+      baseUrl: 'http://backend.test',
+      onSessionOpen: async (ctx) => {
+        tokens.push((await ctx.connections.getToken('google')).accessToken);
+      },
+      onExchange: () => ({}),
+    });
+    stop = handle.stop;
+    await vi.waitFor(() => expect(pubnub.setState).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: expect.objectContaining({ status: 'offered' }) }),
+    ));
+
+    control(sessionNew('s1'), INSTANCE_CHANNEL);
+
+    await vi.waitFor(() => expect(tokens).toEqual(['oauth-access']));
+    const tokenCalls = calls.filter((c) => c.path === '/api/v1/connections/token');
+    expect(tokenCalls).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        authorization: 'Bearer agent-jwt',
+        body: { sessionId: 's1', integration: 'google' },
+      }),
+    ]);
+  });
+
+  it('closes an idle session at the card’s maximum when the option asks for longer', async () => {
+    mockBackend({ instanceChannel: INSTANCE_CHANNEL });
+    const { pubnub, control } = controlPubNub();
+    const onSessionClose = vi.fn();
+    const handle = await startAgentInstance({
+      pubnub: pubnub as never,
+      agentName: 'echo_agent',
+      card: makeTestCard({ runtime: { handler: './h.ts', maxSessionIdleSec: 1 } }),
+      baseUrl: 'http://backend.test',
+      maxSessionIdleSec: 600,
+      onExchange: () => ({}),
+      onSessionClose,
+    });
+    stop = handle.stop;
+    await vi.waitFor(() =>
+      expect(pubnub.setState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ state: expect.objectContaining({ status: 'offered' }) }),
+      ),
+    );
+
+    control(sessionNew('s1'), INSTANCE_CHANNEL);
+
+    await vi.waitFor(() => expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'idle_timeout'), {
+      timeout: 3_000,
+    });
+  });
+
+  it('refuses an exchange that does not match the card’s declared inputs', async () => {
+    mockBackend({ instanceChannel: INSTANCE_CHANNEL });
+    const { pubnub, control } = controlPubNub();
+    const onExchange = vi.fn(() => ({}));
+    const handle = await startAgentInstance({
+      pubnub: pubnub as never,
+      agentName: 'echo_agent',
+      card: makeTestCard({
+        io: { inputs: [{ id: 'prompt', contentType: 'text/plain', required: true }] },
+      }),
+      baseUrl: 'http://backend.test',
+      onExchange,
+    });
+    stop = handle.stop;
+    await vi.waitFor(() =>
+      expect(pubnub.setState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ state: expect.objectContaining({ status: 'offered' }) }),
+      ),
+    );
+
+    control(sessionNew('s1'), INSTANCE_CHANNEL);
+    const sessionClient = clients.find((c) => c.userId === INSTANCE_ID) as FakeRouteClient;
+    await vi.waitFor(() => expect(sessionClient.ofType('session_ready')).toHaveLength(1));
+    sessionClient.deliver(
+      sessionChannel('s1'),
+      CONSUMER_UUID,
+      fromConsumer('s1', 1, 'exchange', { exchangeId: 'ex1', requestParts: [{ partId: 'other', text: 'x' }] }),
+    );
+
+    await vi.waitFor(() =>
+      expect(sessionClient.ofType('exchange_outcome')).toEqual([
+        expect.objectContaining({ exchangeId: 'ex1', error: 'invalid_input', reason: 'PART_ID_UNKNOWN' }),
+      ]),
+    );
+    expect(onExchange).not.toHaveBeenCalled();
   });
 
   it('sends no maxSessions at connect when it serves no sessions', async () => {

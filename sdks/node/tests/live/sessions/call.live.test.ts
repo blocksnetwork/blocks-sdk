@@ -6,7 +6,7 @@ import {
   liveGuard,
   sessionsFlagOn,
   uniqueAgentName,
-  withRoutedAgent,
+  withOfferedAgent,
 } from './session-harness.js';
 import { loadSessionSdk } from './session-sdk.js';
 
@@ -15,7 +15,7 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session call() (live)', () => {
     'one-shot call to a free agent settles exactly one completed outcome and closes its session',
     async () => {
       const sdk = await loadSessionSdk();
-      await withRoutedAgent(
+      await withOfferedAgent(
         sdk,
         { agentName: uniqueAgentName('sess_call') },
         async ({ provider, client }) => {

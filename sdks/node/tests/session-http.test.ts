@@ -10,53 +10,8 @@ const answer = (body: unknown) =>
     'fetch',
     vi.fn(async () => new Response(JSON.stringify(body), { status: 200 })),
   );
-const exchange = { exchangeId: 'x1', state: 'completed', error: null, artifactRefs: [] };
-const snapshot = { sessionId: 's1', state: 'ready', reason: null, error: null, exchanges: [] };
 
 afterEach(() => vi.unstubAllGlobals());
-
-describe('SessionHttp.getSession', () => {
-  it('returns a snapshot with every session state and its recorded outcomes', async () => {
-    for (const state of ['open', 'ready', 'closing', 'closed', 'failed', 'canceled']) {
-      answer({ ...snapshot, state, exchanges: [exchange] });
-      await expect(http.getSession('s1')).resolves.toEqual({
-        ...snapshot,
-        state,
-        exchanges: [exchange],
-      });
-    }
-  });
-
-  it.each([
-    ['an unknown session state', { ...snapshot, state: 'paused' }],
-    ['a missing sessionId', { ...snapshot, sessionId: undefined }],
-    ['exchanges that are not a list', { ...snapshot, exchanges: {} }],
-    ['an unknown outcome state', { ...snapshot, exchanges: [{ ...exchange, state: 'done' }] }],
-    ['an outcome without an exchangeId', { ...snapshot, exchanges: [{ ...exchange, exchangeId: 7 }] }],
-    ['an outcome without artifactRefs', { ...snapshot, exchanges: [{ ...exchange, artifactRefs: null }] }],
-    ['a recorded ref without a fileId', { ...snapshot, exchanges: [{ ...exchange, artifactRefs: [{ kind: 'file' }] }] }],
-    ['a recorded ref with a numeric fileId', { ...snapshot, exchanges: [{ ...exchange, artifactRefs: [{ kind: 'file', fileId: 7 }] }] }],
-    ['a null recorded ref', { ...snapshot, exchanges: [{ ...exchange, artifactRefs: [null] }] }],
-    ['an empty body', null],
-  ])('refuses %s', async (_name, body) => {
-    answer(body);
-    await expect(http.getSession('s1')).rejects.toThrow(/invalid snapshot/);
-  });
-
-  it('refuses the snapshot of another session', async () => {
-    answer({ ...snapshot, sessionId: 's2' });
-    await expect(http.getSession('s1')).rejects.toThrow(/another session/);
-  });
-
-  it('reads a missing close reason or error as null', async () => {
-    answer({ sessionId: 's1', state: 'failed', exchanges: [{ ...exchange, error: undefined }] });
-    await expect(http.getSession('s1')).resolves.toMatchObject({
-      reason: null,
-      error: null,
-      exchanges: [{ error: null }],
-    });
-  });
-});
 
 const accessManager = {
   streamId: 'st1',
@@ -187,5 +142,38 @@ describe('SessionHttp with a rate-limited credential refresh', () => {
     expect(isRefusal(err)).toBe(false);
     expect(retryAfterOf(err)).toBe(90_000);
     authProvider.destroy();
+  });
+});
+
+describe('SessionHttp.readToken', () => {
+  const never = () => new Promise<never>(() => {});
+
+  it.each([
+    [
+      'authentication',
+      () =>
+        new SessionHttp({
+          baseUrl: 'https://api.test',
+          authProvider: { getAuthHeader: () => 'Bearer t', onAuthFailure: async () => false, ensureReady: never },
+        }),
+      () => vi.fn(never),
+    ],
+    ['the request', () => http, () => vi.fn(never)],
+    [
+      'the response body',
+      () => http,
+      () => vi.fn(async () => ({ ok: true, status: 200, headers: new Headers(), json: never }) as unknown as Response),
+    ],
+  ])('gives up when %s stalls past the deadline', async (_, client, fetchFake) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', fetchFake());
+    try {
+      const reading = client().readToken('s1', undefined, 1_000);
+      const settled = expect(reading).rejects.toThrow(/session read token/);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await settled;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

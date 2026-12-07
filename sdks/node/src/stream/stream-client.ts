@@ -232,7 +232,7 @@ export class StreamClient {
 
     // Generate UUID: {agentName}-stream-{NNNN}
     uuidCounter++;
-    this._uuid = `${agentName}-stream-${String(uuidCounter).padStart(4, '0')}`;
+    this._uuid = options.userId ?? `${agentName}-stream-${String(uuidCounter).padStart(4, '0')}`;
 
     // Use explicit channel or compute from agentName + streamId
     this._channel = options.channel ?? `stream.${agentName}.${options.streamId}`;
@@ -284,6 +284,21 @@ export class StreamClient {
     if (canRead) {
       this.setupInbound();
     }
+  }
+
+  /** Replaces the stream token in place, without resubscribing. */
+  setToken(token: string): void {
+    this.pubnub.setToken(token);
+  }
+
+  /** Publishes everything written so far, leaving the stream open. No-op on a reading client. */
+  async flush(): Promise<void> {
+    await this.bundle?.drain();
+  }
+
+  /** Written messages dropped after their publish retries ran out. */
+  get publishFailures(): number {
+    return this.bundle?.publishFailures ?? 0;
   }
 
   // -- Properties ------------------------------------------------------------

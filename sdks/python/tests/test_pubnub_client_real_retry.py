@@ -76,6 +76,11 @@ def test_presence_timeout_is_actually_applied_to_pnconfiguration():
     # subscribe URL still carries heartbeat=N. Default is False; we
     # must flip it on whenever the caller asks for a presence timeout.
     assert pn.config.enable_presence_heartbeat is True
+    # Every subscribe must carry the same value as the heartbeats: a subscribe without it
+    # registers the uuid at Presence's 300 s default (parity with the Node SDK).
+    from pubnub.endpoints.pubsub.subscribe import Subscribe
+
+    assert Subscribe(pn).channels(["agent.a.control"]).custom_params()["heartbeat"] == 20
     pn.stop()
 
 

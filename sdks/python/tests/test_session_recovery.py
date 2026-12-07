@@ -1,8 +1,8 @@
-"""Consumer recovery in the receiver, and the snapshot and error helpers it relies on.
+"""Consumer recovery in the receiver, and the error helpers it relies on.
 
 Mirrors the Node SDK's recovery tests: recovery closes the gaps open when it began and those
-below a replayed message, terminal messages wait for the recorded outcomes, a held artifact
-reaches its exchange on any end, and recorded file refs merge on ``fileId``.
+below a replayed message, terminal messages wait for the recovery to finish, and a held
+artifact reaches its exchange on any end.
 """
 
 from __future__ import annotations
@@ -25,12 +25,6 @@ from blocks_network._session.errors import (
     session_error_from_response,
 )
 from blocks_network._session.sequencing import InOrderBuffer
-from blocks_network._session.snapshot import (
-    SessionSnapshot,
-    SnapshotExchange,
-    merge_artifacts,
-    parse_snapshot,
-)
 
 from tests.manual_scheduler import ManualScheduler
 
@@ -46,10 +40,6 @@ def _message(message_type: str, seq: int, **fields: Any) -> Dict[str, Any]:
 
 def _progress(seq: int) -> Dict[str, Any]:
     return _message("exchange_progress", seq, exchangeId="ex-1", message=str(seq))
-
-
-def _snapshot(state: str = "ready", *exchanges: SnapshotExchange, **fields: Any) -> SessionSnapshot:
-    return SessionSnapshot(session_id=SESSION, state=state, exchanges=list(exchanges), **fields)
 
 
 class _Consumer:
@@ -92,10 +82,6 @@ def _closed() -> Dict[str, Any]:
     return _message("session_closed", 0, reason="idle_timeout")
 
 
-def _completed() -> SessionSnapshot:
-    return _snapshot("ready", SnapshotExchange("ex-1", "completed"))
-
-
 class TestHeldCutoffs:
     def test_each_publisher_reports_its_own_highest_held_seq(self) -> None:
         buffer: InOrderBuffer[str] = InOrderBuffer(lambda _: None)
@@ -135,22 +121,6 @@ class TestRecoveryCutoffs:
         assert recovers == []
         c.scheduler.advance(1)
         assert recovers == [1]
-
-    def test_delivers_an_artifact_behind_a_replay_revealed_gap_before_the_record_settles(
-        self,
-    ) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(
-            PROVIDER,
-            _message("exchange_artifact", 3, exchangeId="ex-1", artifactRef=INLINE),
-            replayed=True,
-        )
-        c.receiver.history_replayed()
-
-        c.receiver.finish_recovery(_snapshot("ready", SnapshotExchange("ex-1", "completed")))
-
-        assert [(o.state, o.artifacts) for o in c.outcomes] == [("completed", [INLINE])]
 
     def test_leaves_a_gap_a_live_message_opens_during_the_replay_to_its_own_window(self) -> None:
         c = _Consumer()
@@ -192,89 +162,6 @@ class TestRecoveryCutoffs:
         c.receiver.finish_recovery()
 
         assert (c.progress, c.receiver.state) == (["2"], "closed")
-
-
-class TestHeldSettlement:
-    def test_settles_from_the_record_only_once_an_artifact_held_behind_a_live_gap_is_released(
-        self,
-    ) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(PROVIDER, _artifact(2))
-        c.receiver.history_replayed()
-        c.receiver.finish_recovery(_completed())
-        assert c.outcomes == []
-
-        c.receiver.deliver(PROVIDER, _progress(1))
-
-        assert [(o.state, o.artifacts) for o in c.outcomes] == [("completed", [INLINE])]
-
-    def test_waits_for_the_last_of_several_held_artifacts_before_settling_from_the_record(
-        self,
-    ) -> None:
-        second = {**INLINE, "data": "Mg=="}
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(PROVIDER, _artifact(2))
-        c.receiver.deliver(PROVIDER, {**_artifact(3), "artifactRef": second})
-        c.receiver.history_replayed()
-        c.receiver.finish_recovery(_completed())
-
-        c.receiver.deliver(PROVIDER, _progress(1))
-
-        assert [o.artifacts for o in c.outcomes] == [[INLINE, second]]
-
-    def test_settles_from_the_record_once_an_ignored_held_outcome_is_released(self) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(
-            PROVIDER, _message("exchange_outcome", 2, exchangeId="ex-1", state="done")
-        )
-        c.receiver.history_replayed()
-        c.receiver.finish_recovery(_completed())
-
-        c.receiver.deliver(PROVIDER, _progress(1))
-
-        assert [o.state for o in c.outcomes] == ["completed"]
-
-    def test_settles_from_the_record_once_any_held_message_of_its_exchange_is_released(
-        self,
-    ) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(PROVIDER, _message("stream_started", 2, exchangeId="ex-1"))
-        c.receiver.history_replayed()
-        c.receiver.finish_recovery(_completed())
-
-        c.receiver.deliver(PROVIDER, _progress(1))
-
-        assert [o.state for o in c.outcomes] == ["completed"]
-
-    def test_skips_a_live_gap_when_the_record_ends_the_session_keeping_its_artifact(
-        self,
-    ) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(PROVIDER, _artifact(2))
-        c.receiver.history_replayed()
-
-        c.receiver.finish_recovery(_snapshot("closed", SnapshotExchange("ex-1", "completed")))
-
-        assert [(o.state, o.artifacts) for o in c.outcomes] == [("completed", [INLINE])]
-        assert c.receiver.state == "closed"
-
-    def test_settles_a_waiting_exchange_from_the_record_when_the_session_ends_locally(
-        self,
-    ) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(PROVIDER, _artifact(2))
-        c.receiver.history_replayed()
-        c.receiver.finish_recovery(_completed())
-
-        c.receiver.terminate("closed")
-
-        assert [(o.state, o.artifacts) for o in c.outcomes] == [("completed", [INLINE])]
 
 
 class TestTerminalHandOver:
@@ -344,30 +231,6 @@ class TestTerminalHandOver:
         assert c.receiver.state == "failed"
         assert [(o.state, o.error) for o in c.outcomes] == [("failed", "session_access_revoked")]
 
-    def test_a_local_end_requested_during_recovery_applies_though_a_later_step_raises(
-        self,
-    ) -> None:
-        def end_on_first_outcome(outcome: ExchangeOutcome) -> None:
-            c.outcomes.append(outcome)
-            c.receiver.terminate("closed")
-
-        c = _Consumer(on_outcome=end_on_first_outcome)
-        c.receiver.track_exchange("ex-2")
-        c.receiver.begin_recovery()
-        # parse_snapshot rejects refs that are not a list; here one stands in for any fault.
-        faulty = SnapshotExchange("ex-2", "completed", artifact_refs=None)  # type: ignore[arg-type]
-
-        with pytest.raises(TypeError):
-            c.receiver.finish_recovery(
-                _snapshot("ready", SnapshotExchange("ex-1", "completed"), faulty)
-            )
-
-        assert (c.receiver.state, c.receiver.is_ending) == ("closed", True)
-        assert [(o.exchange_id, o.state) for o in c.outcomes] == [
-            ("ex-1", "completed"),
-            ("ex-2", "canceled"),
-        ]
-
     def test_settles_every_exchange_before_reporting_the_terminal_state(self) -> None:
         c = _Consumer()
 
@@ -415,128 +278,6 @@ class TestNonStringWireText:
             ("ex-1", None, None),
         ]
         assert (c.receiver.state, c.receiver.error) == ("failed", None)
-
-
-class TestRecordedOutcomes:
-    def test_settles_a_recorded_outcome_before_a_deferred_session_closed(self) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-        c.receiver.deliver(BACKEND, _message("session_closed", 0, reason="idle_timeout"))
-        assert c.receiver.state == "ready"
-
-        c.receiver.finish_recovery(_snapshot("ready", SnapshotExchange("ex-1", "completed")))
-
-        assert [o.state for o in c.outcomes] == ["completed"]
-        assert c.receiver.state == "closed"
-
-    def test_follows_a_recorded_failure_and_keeps_its_error(self) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-
-        c.receiver.finish_recovery(_snapshot("failed", error="route_lost"))
-
-        assert (c.receiver.state, c.receiver.error) == ("failed", "route_lost")
-        assert [(o.state, o.error) for o in c.outcomes] == [("failed", "route_lost")]
-
-    def test_ignores_a_snapshot_for_another_session(self) -> None:
-        c = _Consumer()
-        c.receiver.begin_recovery()
-
-        c.receiver.finish_recovery(
-            SessionSnapshot(
-                session_id="other",
-                state="closed",
-                exchanges=[SnapshotExchange("ex-1", "completed")],
-            )
-        )
-
-        assert (c.outcomes, c.receiver.state) == ([], "ready")
-
-    def test_a_live_outcome_released_during_recovery_takes_the_recorded_file_refs(self) -> None:
-        file_ref = {"kind": "file", "fileId": "f1", "fileName": "a.txt"}
-        c = _Consumer()
-        c.receiver.deliver(
-            PROVIDER, _message("exchange_outcome", 2, exchangeId="ex-1", state="completed")
-        )
-        c.receiver.begin_recovery()
-        c.receiver.history_replayed()
-
-        c.receiver.finish_recovery(
-            _snapshot("ready", SnapshotExchange("ex-1", "completed", artifact_refs=[file_ref]))
-        )
-
-        assert [o.artifacts for o in c.outcomes] == [[file_ref]]
-
-
-class TestMergeArtifacts:
-    def test_matches_a_reordered_file_ref_on_file_id(self) -> None:
-        live = {"kind": "file", "fileId": "f1", "fileName": "a.txt"}
-        recorded = {"fileName": "a.txt", "fileId": "f1", "kind": "file"}
-        recorded_only = {"kind": "file", "fileId": "f2", "fileName": "b.txt"}
-
-        assert merge_artifacts([live], [recorded, recorded_only]) == [live, recorded_only]
-
-    def test_keeps_a_recorded_ref_without_a_file_id(self) -> None:
-        unnamed = {"kind": "file", "fileName": "a.txt"}
-
-        assert merge_artifacts([INLINE], [unnamed]) == [INLINE, unnamed]
-
-
-class TestParseSnapshot:
-    def test_parses_a_recorded_session(self) -> None:
-        body = {
-            "sessionId": SESSION,
-            "state": "closed",
-            "reason": "consumer_closed",
-            "error": None,
-            "exchanges": [
-                {"exchangeId": "ex-1", "state": "failed", "error": "boom", "artifactRefs": []}
-            ],
-        }
-
-        assert parse_snapshot(body) == SessionSnapshot(
-            SESSION, "closed", "consumer_closed", None, [SnapshotExchange("ex-1", "failed", "boom")]
-        )
-
-    @pytest.mark.parametrize(
-        "body",
-        [
-            None,
-            {"sessionId": SESSION, "state": "paused", "exchanges": []},
-            {"sessionId": SESSION, "state": "ready"},
-            {"sessionId": SESSION, "state": ["ready"], "exchanges": []},
-            {
-                "sessionId": SESSION,
-                "state": "ready",
-                "exchanges": [{"exchangeId": "ex-1", "state": {}, "artifactRefs": []}],
-            },
-            {
-                "sessionId": SESSION,
-                "state": "ready",
-                "exchanges": [{"exchangeId": "ex-1", "state": "running", "artifactRefs": []}],
-            },
-            {
-                "sessionId": SESSION,
-                "state": "ready",
-                "exchanges": [{"exchangeId": "ex-1", "state": "completed"}],
-            },
-            {
-                "sessionId": SESSION,
-                "state": "ready",
-                "exchanges": [
-                    {"exchangeId": "ex-1", "state": "completed", "artifactRefs": [{"kind": "file"}]}
-                ],
-            },
-            {
-                "sessionId": SESSION,
-                "state": "ready",
-                "exchanges": [{"exchangeId": "ex-1", "state": "completed", "artifactRefs": ["f1"]}],
-            },
-        ],
-    )
-    def test_refuses_any_other_shape(self, body: Any) -> None:
-        with pytest.raises(ValueError, match="invalid snapshot"):
-            parse_snapshot(body)
 
 
 class TestSessionErrorFromResponse:
@@ -626,9 +367,9 @@ class TestConcurrentRecovery:
 
         thread = threading.Thread(target=live)
         thread.start()
-        receiver.finish_recovery(_snapshot("ready", SnapshotExchange("ex-1", "completed")))
+        receiver.finish_recovery()
         thread.join(timeout=5)
 
         assert not thread.is_alive()
-        # The live outcome waits for the recovery to finish, so the record settles the exchange.
-        assert [(o.exchange_id, o.reason) for o in outcomes] == [("ex-1", None)]
+        # The live outcome waits for the recovery to finish, then settles the exchange once.
+        assert [(o.exchange_id, o.reason) for o in outcomes] == [("ex-1", "live")]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Mapping, Optional, Tuple
+
 SESSION_OPEN = "session_open"
 SESSION_READY = "session_ready"
 EXCHANGE = "exchange"
@@ -12,7 +14,9 @@ EXCHANGE_OUTCOME = "exchange_outcome"
 SESSION_CLOSE = "session_close"
 SESSION_CLOSED = "session_closed"
 SESSION_FAILED = "session_failed"
-ROUTE_PROBE = "route_probe"
+# The new wire's one ending, from the instance or the backend.
+SESSION_END = "session_end"
+STREAM_STARTED = "stream_started"
 
 STATE_OPEN = "open"
 STATE_READY = "ready"
@@ -32,3 +36,12 @@ BACKEND_NOTICE_SEQ = 0
 # Node reads seq as a JS number, so both SDKs stop at its largest exact integer.
 MAX_SEQ = 2**53 - 1
 MAX_EXCHANGE_ID_LENGTH = 64
+
+
+def session_end_of(message: Mapping[str, Any]) -> Optional[Tuple[str, Optional[str]]]:
+    """A ``session_end``'s terminal state and reason, or ``None`` when its state is not one."""
+    state = message.get("state")
+    if not isinstance(state, str) or state not in TERMINAL_STATES:
+        return None
+    reason = message.get("reason")
+    return state, reason if isinstance(reason, str) else None

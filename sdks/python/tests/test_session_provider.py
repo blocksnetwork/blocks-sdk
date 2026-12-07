@@ -1,18 +1,20 @@
-"""The session provider runtime at its route boundary: the provider API and PubNub are faked."""
+"""An instance's session runtime at its boundary: offers arrive as the instance channel's
+messages, and each session's PubNub client is faked. Node mirror: tests/session-provider.test.ts."""
 
 from __future__ import annotations
 
 import base64
 import contextlib
+import json
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
-from blocks_network import RateLimitedError
-from blocks_network._session.provider_api import ProviderApiError, RouteToken
-from blocks_network._session.provider_checkpoints import CHECKPOINT_FLUSH_S
-from blocks_network._session.provider_route import SessionProviderRuntime
+from blocks_network._session.instance_sessions import (
+    SESSION_CONNECT_TIMEOUT_S,
+    InstanceSessions,
+)
 from blocks_network._session.provider_session import (
     MAX_PENDING_EXCHANGES,
     MAX_SETTLED_EXCHANGE_IDS,
@@ -20,23 +22,22 @@ from blocks_network._session.provider_session import (
 )
 from blocks_network._session.provider_session import spawn_daemon as real_spawn_daemon  # unpatched
 from blocks_network._session.provider_types import SessionHandlers
+from blocks_network._session.session_limits import SESSION_LIFETIME_S, SessionLimits
 from blocks_network.config import ARTIFACT_INLINE_LIMIT_BYTES
 from blocks_network.protocol_version import CURRENT_PROTOCOL_VERSION
 
 from tests.session_provider_fakes import (
-    BACKEND_UUID,
-    CONSUMER_UUID,
+    BACKEND_ID,
+    CREATOR_ID,
     INSTANCE_ID,
-    ROUTE_CHANNEL,
-    FakeApi,
-    FakeRouteClient,
-    FakeScheduler,
-    Gate,
-    from_consumer,
-    manifest_body,
-    route_grant,
-    session_channel,
     Activity,
+    FakeScheduler,
+    FakeSessionClient,
+    Gate,
+    PublishLog,
+    from_consumer,
+    session_channel,
+    session_new,
     text_parts,
     wait_for,
     wait_forever,
@@ -44,7 +45,6 @@ from tests.session_provider_fakes import (
 
 SESSION = "s1"
 CHANNEL = session_channel(SESSION)
-FLUSH_MS = CHECKPOINT_FLUSH_S * 1000
 
 
 _forever = wait_forever
@@ -54,7 +54,7 @@ _activity: List[Activity] = []
 @pytest.fixture(autouse=True)
 def activity(monkeypatch):
     """Tracks the runtime's threads and publishes, so ``quiesce`` can wait for them to settle."""
-    from blocks_network._session import provider_route, provider_session
+    from blocks_network._session import instance_sessions, provider_session
 
     tracker = Activity()
     real_spawn = provider_session.spawn_daemon
@@ -64,7 +64,7 @@ def activity(monkeypatch):
 
     real_submit = provider_session._Outbox.submit
     monkeypatch.setattr(provider_session, "spawn_daemon", spawn)
-    monkeypatch.setattr(provider_route, "spawn_daemon", spawn)
+    monkeypatch.setattr(instance_sessions, "spawn_daemon", spawn)
     monkeypatch.setattr(
         provider_session._Outbox,
         "submit",
@@ -94,56 +94,81 @@ def _exchange(seq: int, exchange_id: str, text: Optional[str] = None) -> Dict[st
     )
 
 
-class Harness:
-    def __init__(self, handlers: SessionHandlers, max_sessions: Any = 4, auto_connect: bool = True):
-        self.api = FakeApi()
-        self.scheduler = FakeScheduler()
-        self.clients: List[FakeRouteClient] = []
-        # Raised by the next client's creation, or by its subscribe, then cleared.
-        self.create_error: Optional[BaseException] = None
-        self.subscribe_error: Optional[BaseException] = None
-        self.token_error: Optional[BaseException] = None
-        self.before_listen: Callable[[], None] = lambda: None
-        self.after_listen: Callable[[], None] = lambda: None
+# Long enough that no test meets them unless it asks to.
+NO_LIMITS = SessionLimits(idle_s=SESSION_LIFETIME_S, exchange_s=SESSION_LIFETIME_S)
 
-        def create_client(user_id: str) -> FakeRouteClient:
-            error, self.create_error = self.create_error, None
-            if error is not None:
-                raise error
-            client = FakeRouteClient(user_id, auto_connect=auto_connect)
-            client.subscribe_error, self.subscribe_error = self.subscribe_error, None
+
+class Harness:
+    def __init__(
+        self,
+        handlers: SessionHandlers,
+        max_sessions: Any = 4,
+        auto_connect: bool = True,
+        limits: SessionLimits = NO_LIMITS,
+        inputs: Any = (),
+    ):
+        self.scheduler = FakeScheduler()
+        self.log = PublishLog()
+        self.clients: Dict[str, FakeSessionClient] = {}
+        self.instance_ended = 0
+        self._created: List[FakeSessionClient] = []
+        # Applied to the next session client, then cleared.
+        self.history: List[Any] = []
+        self.token_error: Optional[BaseException] = None
+
+        def create_client() -> FakeSessionClient:
+            client = FakeSessionClient(INSTANCE_ID, self.log, auto_connect=auto_connect)
+            client.history, self.history = self.history, []
             client.token_error, self.token_error = self.token_error, None
-            client.before_listen = self.before_listen
-            client.after_listen = self.after_listen
-            self.clients.append(client)
+            self._created.append(client)
             return client
 
-        self.runtime = SessionProviderRuntime(
-            api=self.api,
-            instance_id=INSTANCE_ID,
+        def ended() -> None:
+            self.instance_ended += 1
+
+        self.runtime = InstanceSessions(
             max_sessions=max_sessions,
             handlers=handlers,
+            limits=limits,
             create_client=create_client,
             scheduler=self.scheduler,
             clock=lambda: self.scheduler.now_ms / 1000,
+            inputs=inputs,
+            on_instance_ended=ended,
         )
 
     @property
-    def client(self) -> FakeRouteClient:
-        return self.clients[-1]
+    def client(self) -> PublishLog:
+        """What every session published, in order."""
+        return self.log
 
-    def deliver(self, message: Dict[str, Any], publisher: str = CONSUMER_UUID) -> None:
-        self.client.deliver(session_channel(message["sessionId"]), publisher, message)
+    def session_client(self, session_id: str = SESSION) -> FakeSessionClient:
+        return self.clients[session_id]
+
+    def offer(self, session_id: str = SESSION, **fields: Any) -> None:
+        created = len(self._created)
+        self.runtime.receive(session_new(session_id, **fields))
+        if len(self._created) > created:
+            self.clients.setdefault(session_id, self._created[-1])
+
+    def deliver(self, message: Dict[str, Any], publisher: str = CREATOR_ID) -> None:
+        session_id = message["sessionId"]
+        self.clients[session_id].deliver(session_channel(session_id), publisher, message)
 
     def open(self, session_id: str = SESSION, **exchange: Any) -> None:
-        fields = {"exchange": exchange} if exchange else {}
-        self.deliver(from_consumer(session_id, 1, "session_open", **fields))
+        """Offer the session; an exchange given here is its creator's first, seq 1."""
+        self.offer(session_id)
+        if exchange:
+            self.deliver(from_consumer(session_id, 1, "exchange", **exchange))
 
     def ready(self, count: int = 1) -> None:
         wait_for(lambda: len(self.client.of_type("session_ready")) == count)
 
-    def backend_notice(self, message_type: str, **fields: Any) -> None:
-        self.deliver(from_consumer(SESSION, 0, message_type, **fields), BACKEND_UUID)
+    def backend_end(self, state: str, reason: str, session_id: str = SESSION) -> None:
+        self.deliver(
+            {"type": "session_end", "sessionId": session_id, "state": state, "reason": reason, "ts": 1},
+            BACKEND_ID,
+        )
 
 
 @pytest.fixture
@@ -157,7 +182,6 @@ def start():
         )
         harness = Harness(handlers, **kwargs)
         harnesses.append(harness)
-        harness.runtime.start()
         return harness
 
     yield _start
@@ -165,14 +189,7 @@ def start():
         harness.runtime.stop()
 
 
-def test_subscribes_once_to_the_route_channel_as_the_issued_transport_uuid(start) -> None:
-    h = start()
-    assert h.client.user_id == "uuid-provider"
-    assert h.client.tokens == ["token-route1"]
-    assert h.client.subscribed == [ROUTE_CHANNEL]
-
-
-def test_answers_the_inline_exchange_after_session_ready_and_keeps_context_across_turns(
+def test_answers_the_first_exchange_after_session_ready_and_keeps_context_across_turns(
     start,
 ) -> None:
     turns: Dict[str, int] = {}
@@ -213,96 +230,6 @@ def test_answers_the_inline_exchange_after_session_ready_and_keeps_context_acros
         "turn 2: again",
     ]
     assert h.client.outcomes() == [("ex1", "completed", None), ("ex2", "completed", None)]
-
-
-def test_fetches_the_session_when_no_manifest_is_held_and_uses_a_held_one(start) -> None:
-    h = start()
-    h.open()
-    h.ready()
-    assert h.api.looked_up == [SESSION]
-
-    h.runtime.accept_manifest({"type": "SessionManifest", **manifest_body("s2")})
-    h.open("s2")
-    h.ready(2)
-    assert h.api.looked_up == [SESSION]
-
-
-def test_serves_a_session_whose_control_channel_manifest_has_no_org(start) -> None:
-    seen: List[Any] = []
-    h = start(on_session_open=lambda ctx: seen.append(ctx.org_id))
-    h.runtime.accept_manifest({"type": "SessionManifest", **manifest_body(SESSION), "orgId": None})
-    h.open()
-    h.ready()
-    assert seen == [None]
-    assert h.api.looked_up == []
-
-
-def test_drops_session_open_silently_when_the_backend_does_not_know_the_session(start) -> None:
-    opened: List[Any] = []
-    h = start(on_session_open=opened.append)
-    h.api.lookup_answers.append(ProviderApiError(404, "SESSION_NOT_FOUND", "nope"))
-    h.open(exchangeId="ex1", requestParts=[])
-    wait_for(lambda: h.api.looked_up)
-    quiesce()
-    assert opened == []
-    assert h.client.published == []
-
-
-def test_retries_a_session_lookup_that_fails_transiently(start) -> None:
-    h = start()
-    h.api.lookup_answers.append(ProviderApiError(503, None, "unavailable"))
-    timers = h.scheduler.pending()
-    h.open()
-    wait_for(lambda: h.scheduler.pending() > timers)
-    h.scheduler.advance(250)
-    h.ready()
-    assert h.api.looked_up == [SESSION, SESSION]
-
-
-@pytest.mark.parametrize(
-    "retry_after,wait_ms", [(20.0, 20_000), (None, 30_000)], ids=["retry-after", "no-hint"]
-)
-def test_waits_out_a_rate_limited_lookup_without_spending_a_retry(
-    start, retry_after: Optional[float], wait_ms: int
-) -> None:
-    h = start()
-    transient = ProviderApiError(503, None, "unavailable")
-    rate_limited = ProviderApiError(429, "RATE_LIMITED", "rate limited", retry_after)
-    h.api.lookup_answers.extend([transient, rate_limited, transient, transient])
-    timers = h.scheduler.pending()
-    h.open()
-    for looked_up, delay_ms in enumerate((250, wait_ms, 1_000, 3_000), start=1):
-        wait_for(lambda: len(h.api.looked_up) == looked_up and h.scheduler.pending() > timers)
-        h.scheduler.advance(delay_ms - 1)
-        assert len(h.api.looked_up) == looked_up
-        h.scheduler.advance(1)
-    h.ready()
-    assert len(h.api.looked_up) == 5
-
-
-def test_drops_session_open_when_a_lookup_retry_after_outlasts_the_consumer(start) -> None:
-    opened: List[Any] = []
-    h = start(on_session_open=opened.append)
-    h.api.lookup_answers.append(ProviderApiError(429, "RATE_LIMITED", "rate limited", 120.0))
-    h.open()
-    wait_for(lambda: h.api.looked_up)
-    quiesce()
-    h.scheduler.advance(200_000)
-    quiesce()
-    assert h.api.looked_up == [SESSION]
-    assert opened == []
-    assert h.client.published == []
-
-
-def test_admits_no_session_for_a_session_open_from_anyone_but_the_manifest_consumer(start) -> None:
-    h = start(max_sessions=1)
-    h.client.deliver(session_channel("s1"), "uuid-intruder", from_consumer("s1", 1, "session_open"))
-    wait_for(lambda: h.api.looked_up)
-    quiesce()
-    h.open("s2")
-    h.ready()
-    assert h.client.of_type("session_ready")[0]["sessionId"] == "s2"
-    assert h.client.of_type("session_failed") == []
 
 
 def test_runs_exchanges_one_at_a_time(start) -> None:
@@ -373,8 +300,8 @@ def test_fails_the_session_once_backpressure_refusals_outrun_their_publishes(sta
         h.deliver(_exchange(i + 1, f"ex{i}"))
     outcome_gate.open()
 
-    wait_for(lambda: len(h.client.of_type("session_failed")) == 1)
-    assert h.client.of_type("session_failed")[0]["error"] == "provider_error"
+    wait_for(lambda: len(h.client.ends("failed")) == 1)
+    assert h.client.ends("failed")[0]["reason"] == "provider_error"
     states = [f"{state}:{error or ''}" for _, state, error in h.client.outcomes()]
     assert states.count("failed:session_backpressure") == MAX_PENDING_EXCHANGES
     assert states.count("canceled:") == MAX_PENDING_EXCHANGES
@@ -527,14 +454,14 @@ def test_session_close_cancels_the_exchange_runs_on_session_close_then_publishes
     h.open(exchangeId="ex1", requestParts=[])
     wait_for(lambda: "session_ready" in order)
     h.deliver(from_consumer(SESSION, 2, "session_close"))
-    wait_for(lambda: "session_closed" in order)
+    wait_for(lambda: "session_end" in order)
 
-    assert order == ["session_ready", "exchange_outcome", "close:consumer_closed", "session_closed"]
+    assert order == ["session_ready", "exchange_outcome", "close:consumer_closed", "session_end"]
     assert h.client.outcomes() == [("ex1", "canceled", None)]
-    assert h.client.of_type("session_closed")[0]["reason"] == "consumer_closed"
+    assert h.client.ends("closed")[0]["reason"] == "consumer_closed"
 
     h.deliver(_exchange(3, "ex2"))
-    h.deliver(from_consumer(SESSION, 1, "session_open"))
+    h.offer(SESSION)
     quiesce()
     assert len(h.client.published) == 3
 
@@ -542,8 +469,8 @@ def test_session_close_cancels_the_exchange_runs_on_session_close_then_publishes
 def test_provider_close_from_the_handler_publishes_provider_closed(start) -> None:
     h = start(lambda ctx, _exchange: ctx.close())
     h.open(exchangeId="ex1", requestParts=[])
-    wait_for(lambda: h.client.of_type("session_closed"))
-    assert h.client.of_type("session_closed")[0]["reason"] == "provider_closed"
+    wait_for(lambda: h.client.ends("closed"))
+    assert h.client.ends("closed")[0]["reason"] == "provider_closed"
     assert h.client.outcomes() == [("ex1", "canceled", None)]
 
 
@@ -559,10 +486,10 @@ def test_fails_the_session_with_provider_error_when_on_session_open_raises(start
         on_session_close=lambda *_: calls.append("close"),
     )
     h.open(exchangeId="ex1", requestParts=[])
-    wait_for(lambda: h.client.of_type("session_failed"))
-    assert h.client.of_type("session_failed")[0]["error"] == "provider_error"
+    wait_for(lambda: h.client.ends("failed"))
+    assert h.client.ends("failed")[0]["reason"] == "provider_error"
     assert h.client.of_type("session_ready") == []
-    # The inline exchange never started, so the consumer settles it failed/provider_error.
+    # The first exchange never started, so the consumer settles it failed/provider_error.
     assert h.client.outcomes() == []
     assert calls == []
 
@@ -572,9 +499,9 @@ def test_fails_a_session_beyond_max_sessions_with_provider_at_capacity(start) ->
     h.open("s1")
     h.ready()
     h.open("s2")
-    wait_for(lambda: h.client.of_type("session_failed"))
-    failed = h.client.of_type("session_failed")[0]
-    assert (failed["sessionId"], failed["error"]) == ("s2", "provider_at_capacity")
+    wait_for(lambda: h.client.ends("failed"))
+    failed = h.client.ends("failed")[0]
+    assert (failed["sessionId"], failed["reason"]) == ("s2", "provider_at_capacity")
     assert [m["sessionId"] for m in h.client.of_type("session_ready")] == ["s1"]
 
 
@@ -587,7 +514,7 @@ def test_frees_a_closing_sessions_seat_before_its_slow_on_session_close_returns(
     h.open("s2")
 
     h.ready(2)
-    assert h.client.of_type("session_failed") == []
+    assert h.client.ends("failed") == []
     slow_close.open()
 
 
@@ -596,7 +523,7 @@ def test_on_a_backend_notice_ends_the_session_locally_and_publishes_nothing(star
     h = start(_forever, on_session_close=lambda _ctx, reason: reasons.append(reason))
     h.open(exchangeId="ex1", requestParts=[])
     h.ready()
-    h.backend_notice("session_closed", reason="idle_timeout")
+    h.backend_end("closed", "idle_timeout")
     wait_for(lambda: reasons == ["idle_timeout"])
     assert [p.message["type"] for p in h.client.published] == ["session_ready"]
 
@@ -607,10 +534,10 @@ def test_a_backend_notice_still_ends_a_closing_session_which_then_publishes_noth
     h.open()
     h.ready()
     h.deliver(from_consumer(SESSION, 2, "session_close"))
-    h.backend_notice("session_failed", error="route_lost")
+    h.backend_end("failed", "route_lost")
     slow_close.open()
     quiesce()
-    assert h.client.of_type("session_closed") == []
+    assert h.client.ends("closed") == []
 
 
 def test_drops_a_publish_queued_behind_a_slow_one_once_a_backend_notice_ends_it(start) -> None:
@@ -634,7 +561,7 @@ def test_drops_a_publish_queued_behind_a_slow_one_once_a_backend_notice_ends_it(
     h.client.before_publish = hold_first_artifact
     h.open(exchangeId="ex1", requestParts=[])
     wait_for(lambda: held)
-    h.backend_notice("session_failed", error="route_lost")
+    h.backend_end("failed", "route_lost")
     first_artifact.open()
     quiesce()
     assert len(h.client.of_type("exchange_artifact")) == 1
@@ -643,55 +570,6 @@ def test_drops_a_publish_queued_behind_a_slow_one_once_a_backend_notice_ends_it(
 def _ignore_errors(fn) -> None:
     with contextlib.suppress(Exception):
         fn()
-
-
-def test_echoes_a_backend_route_probe_in_the_next_checkpoint_and_no_one_elses(start) -> None:
-    h = start()
-    probe = lambda nonce: {
-        "type": "route_probe",
-        "protocolVersion": CURRENT_PROTOCOL_VERSION,
-        "nonce": nonce,
-    }  # noqa: E731
-    h.client.deliver("sess.route1.probe", BACKEND_UUID, probe("n-backend"))
-    h.client.deliver("sess.route1.probe", CONSUMER_UUID, probe("n-consumer"))
-    wait_for(lambda: h.api.checkpoints)
-    h.scheduler.advance(FLUSH_MS)
-
-    wait_for(lambda: h.api.probe_echoes() == ["n-backend"])
-    assert h.api.looked_up == []
-    assert h.client.published == []
-
-
-def test_checkpoints_a_session_end_at_once_without_waiting_for_a_tick(start) -> None:
-    h = start()
-    h.open()
-    h.ready()
-    h.deliver(from_consumer(SESSION, 2, "session_close"))
-    wait_for(lambda: any(e["type"] == "session_closed" for e in h.api.events()))
-
-
-def test_checkpoints_lifecycle_facts_and_no_artifact_data(start) -> None:
-    h = start(lambda *_: {"artifacts": [{"data": "small", "mimeType": "text/plain"}]})
-    h.open(exchangeId="ex1", requestParts=text_parts("secret input"))
-    wait_for(lambda: len(h.client.outcomes()) == 1)
-    h.deliver(from_consumer(SESSION, 2, "session_close"))
-    wait_for(lambda: h.client.of_type("session_closed"))
-
-    wait_for(lambda: any(e["type"] == "session_closed" for e in h.api.events()))
-    batches = [b for b in h.api.checkpoints if b["events"]]
-    assert all(b["routeId"] == "route1" and b["probeEchoes"] == [] for b in batches)
-    assert batches[-1]["openSessions"] == []
-    assert h.api.events() == [
-        {"type": "session_ready", "sessionId": SESSION},
-        {
-            "type": "exchange_outcome",
-            "sessionId": SESSION,
-            "exchangeId": "ex1",
-            "state": "completed",
-            "artifactRefs": [],
-        },
-        {"type": "session_closed", "sessionId": SESSION, "reason": "consumer_closed"},
-    ]
 
 
 def test_fails_the_exchange_for_an_artifact_over_the_inline_limit(start) -> None:
@@ -710,201 +588,9 @@ def test_defaults_a_mid_exchange_artifact_mime_type(start) -> None:
     assert ref["mimeType"] == "application/octet-stream"
 
 
-def test_on_route_lost_ends_the_route_sessions_locally_and_registers_a_new_route(start) -> None:
-    reasons: List[str] = []
-    h = start(_forever, on_session_close=lambda _ctx, reason: reasons.append(reason))
-    h.open(exchangeId="ex1", requestParts=[])
-    h.ready()
-    wait_for(lambda: h.api.checkpoints)
-
-    h.api.register_answers.append(route_grant("route2"))
-    h.api.checkpoint_answers.append(ProviderApiError(409, "ROUTE_LOST", "lost"))
-    h.scheduler.advance(FLUSH_MS)
-
-    wait_for(lambda: len(h.clients) == 2)
-    wait_for(lambda: reasons == ["route_lost"])
-    assert h.clients[0].closed
-    assert h.clients[1].subscribed == ["sess.route2.*"]
-    assert h.clients[0].of_type("exchange_outcome") == []
-
-
-@pytest.mark.parametrize("requested,sent", [(0, 1), (5000, 256), (float("nan"), 1), (3.7, 3)])
-def test_registers_max_sessions_clamped_to_the_backend_range(start, requested, sent) -> None:
-    h = start(max_sessions=requested)
-    assert h.api.registered == [(INSTANCE_ID, sent)]
-
-
-class TestRouteReadiness:
-    def test_sends_no_heartbeat_until_subscribed_then_one_at_once(self, start) -> None:
-        h = start(auto_connect=False)
-        h.client.status("network_down")
-        h.scheduler.advance(FLUSH_MS * 3)
-        quiesce()
-        assert h.api.checkpoints == []
-
-        h.client.connect()
-        wait_for(lambda: len(h.api.checkpoints) == 1)
-
-    def test_replaces_a_route_that_does_not_subscribe_in_time_backing_off(self, start) -> None:
-        h = start(auto_connect=False)
-        # Connect timeout (10 s), then the backoff: 1 s, 2 s, 4 s between registrations.
-        h.scheduler.advance(10_000)
-        assert h.clients[0].closed
-        assert len(h.api.registered) == 1
-        h.scheduler.advance(1_000)
-        assert len(h.api.registered) == 2
-        h.scheduler.advance(10_000 + 2_000)
-        assert len(h.api.registered) == 3
-        h.scheduler.advance(10_000 + 2_000)
-        assert len(h.api.registered) == 3
-        assert h.api.checkpoints == []
-
-
-@pytest.fixture
-def short_ttl_start():
-    """A route whose token has a one-minute TTL."""
-    harnesses: List[Harness] = []
-
-    def _start() -> Harness:
-        harness = Harness(SessionHandlers(on_exchange=_empty), max_sessions=1)
-        harness.api.register_answers.append(route_grant(ttl_minutes=1))
-        harnesses.append(harness)
-        harness.runtime.start()
-        return harness
-
-    yield _start
-    for harness in harnesses:
-        harness.runtime.stop()
-
-
-@pytest.mark.parametrize("status,registrations", [(403, 2), (404, 2), (429, 1)])
-def test_on_a_route_token_refresh_refused_registers_a_new_route(
-    short_ttl_start, status, registrations
-) -> None:
-    h = short_ttl_start()
-    h.api.refresh_answers.append(ProviderApiError(status, None, "refused"))
-    h.api.refresh_default = RouteToken("fresh", 60)
-    # 80% of the 1-minute TTL, then the first retry backoff (5 s) for a transient answer.
-    h.scheduler.advance(48_000 + 5_000)
-    wait_for(lambda: len(h.api.registered) == registrations)
-    if registrations == 1:
-        assert len(h.api.refreshed) == 2
-
-
-def test_replaces_the_route_when_a_token_refresh_answers_route_lost(short_ttl_start) -> None:
-    h = short_ttl_start()
-    h.api.refresh_answers.append(ProviderApiError(409, "ROUTE_LOST", "lost"))
-    h.scheduler.advance(60_000)
-    assert h.api.refreshed == ["route1"]
-    assert len(h.api.registered) == 2
-    assert h.clients[0].closed
-    assert len(h.clients) == 2
-
-
-def test_backs_off_between_failed_token_refreshes(short_ttl_start) -> None:
-    h = short_ttl_start()
-    h.api.refresh_default = RuntimeError("503")
-    h.scheduler.advance(48_000)
-    assert len(h.api.refreshed) == 1
-    h.scheduler.advance(5_000)
-    assert len(h.api.refreshed) == 2
-    h.scheduler.advance(5_000)
-    assert len(h.api.refreshed) == 2
-    h.scheduler.advance(5_000)
-    assert len(h.api.refreshed) == 3
-
-
-RATE_LIMITED_FAILURES = [
-    pytest.param(lambda wait: RateLimitedError("rate limited", wait), id="rate-limited-credential"),
-    pytest.param(
-        lambda wait: ProviderApiError(429, "RATE_LIMITED", "rate limited", wait), id="direct-429"
-    ),
-]
-
-
-@pytest.mark.parametrize("failure", RATE_LIMITED_FAILURES)
-def test_waits_out_a_rate_limited_token_refresh_retry_after(short_ttl_start, failure) -> None:
-    h = short_ttl_start()
-    h.api.refresh_answers.append(failure(30.0))
-    h.api.refresh_default = RouteToken("fresh", 60)
-    h.scheduler.advance(48_000)
-    assert len(h.api.refreshed) == 1
-    # The 5 s backoff alone would retry here.
-    h.scheduler.advance(29_000)
-    assert len(h.api.refreshed) == 1
-    h.scheduler.advance(1_000)
-    assert len(h.api.refreshed) == 2
-    assert len(h.api.registered) == 1
-
-
-@pytest.mark.parametrize("failure", RATE_LIMITED_FAILURES)
-def test_waits_out_a_rate_limited_route_registration_retry_after(failure) -> None:
-    h = Harness(SessionHandlers(on_exchange=_empty))
-    h.api.register_answers.append(failure(20.0))
-    h.runtime.start()
-    try:
-        assert len(h.api.registered) == 1
-        h.scheduler.advance(19_000)
-        assert len(h.api.registered) == 1
-        h.scheduler.advance(1_000)
-        assert len(h.api.registered) == 2
-    finally:
-        h.runtime.stop()
-
-
-class TestOnARouteTokenDenial:
-    def test_refreshes_once_and_resumes_the_same_route(self, start) -> None:
-        h = start()
-        h.api.refresh_answers.append(RouteToken("fresh", 60))
-        h.client.status("access_denied")
-        wait_for(lambda: h.client.resubscribes == 1)
-        assert h.client.tokens[-1] == "fresh"
-        assert h.client.active == {ROUTE_CHANNEL}
-        assert len(h.api.registered) == 1
-        assert len(h.clients) == 1
-
-    def test_replaces_the_route_when_denied_again_before_reconnecting(self, start) -> None:
-        h = start()
-        h.api.refresh_default = RouteToken("fresh", 60)
-        first = h.client
-        first.status("access_denied")
-        wait_for(lambda: first.resubscribes == 1)
-        quiesce()
-        first.status("access_denied")
-
-        wait_for(lambda: len(h.api.registered) == 2)
-        assert len(h.api.refreshed) == 1
-        wait_for(lambda: first.closed)
-
-    def test_refreshes_again_on_a_denial_after_the_route_reconnected(self, start) -> None:
-        h = start()
-        h.api.refresh_default = RouteToken("fresh", 60)
-        h.client.status("access_denied")
-        wait_for(lambda: h.client.resubscribes == 1)
-        quiesce()
-        h.client.status("connected")
-        h.client.status("access_denied")
-
-        wait_for(lambda: h.client.resubscribes == 2)
-        assert len(h.api.registered) == 1
-
-    def test_replaces_the_route_when_the_refresh_fails(self, start) -> None:
-        reasons: List[str] = []
-        h = start(on_session_close=lambda _ctx, reason: reasons.append(reason))
-        h.open()
-        h.ready()
-        h.api.refresh_answers.append(ProviderApiError(403, None, "revoked"))
-        first = h.client
-        first.status("access_denied")
-
-        wait_for(lambda: len(h.api.registered) == 2)
-        assert first.closed
-        wait_for(lambda: reasons == ["route_lost"])
-
-
 class TestWhenAPublishFails:
     @staticmethod
-    def _failing(client: FakeRouteClient, message_type: str, times: int) -> None:
+    def _failing(client: PublishLog, message_type: str, times: int) -> None:
         left = [times]
 
         def fail(message):
@@ -931,47 +617,188 @@ class TestWhenAPublishFails:
         h.open(exchangeId="ex1", requestParts=[])
         wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "handler_error")])
 
-    def test_fails_the_session_recording_no_outcome_when_one_cannot_be_published(
-        self, start
-    ) -> None:
+    def test_fails_the_session_when_an_outcome_cannot_be_published(self, start) -> None:
         h = start()
         self._failing(h.client, "exchange_outcome", 2)
         h.open(exchangeId="ex1", requestParts=[])
-        wait_for(lambda: h.client.of_type("session_failed"))
-        assert h.client.of_type("session_failed")[0]["error"] == "provider_error"
-
-        wait_for(lambda: any(e["type"] == "session_failed" for e in h.api.events()))
-        assert {"type": "session_failed", "sessionId": SESSION, "error": "provider_error"} in (
-            h.api.events()
-        )
-        assert "exchange_outcome" not in [e["type"] for e in h.api.events()]
+        wait_for(lambda: h.client.ends("failed"))
+        assert h.client.ends("failed")[0]["reason"] == "provider_error"
 
     def test_fails_the_session_when_session_ready_cannot_be_published(self, start) -> None:
         handled: List[Any] = []
         h = start(lambda *args: handled.append(args))
         self._failing(h.client, "session_ready", 2)
         h.open(exchangeId="ex1", requestParts=[])
-        wait_for(lambda: h.client.of_type("session_failed"))
-        assert h.client.of_type("session_failed")[0]["error"] == "provider_error"
+        wait_for(lambda: h.client.ends("failed"))
+        assert h.client.ends("failed")[0]["reason"] == "provider_error"
         assert handled == []
+
+
+class _PubNubRefusal(Exception):
+    """The PubNub exception a Before Publish abort raises: 403 with the abort body as JSON."""
+
+    def __init__(self, body: Dict[str, Any]) -> None:
+        super().__init__("Forbidden")
+        self._status_code = 403
+        self._errormsg = json.dumps(body)
+
+
+def _policy_refusal(error: str = "policy_rejected") -> _PubNubRefusal:
+    return _PubNubRefusal(
+        {
+            "message": {
+                "ok": False,
+                "error": {"code": "PolicyRejected", "error": error, "message": "Never quote a price."},
+            },
+            "status": 403,
+        }
+    )
+
+
+class TestWhenThePolicyGateRefusesAnAnswer:
+    @staticmethod
+    def _refusing(client: PublishLog, refusal: BaseException) -> None:
+        def refuse(message):
+            if message["type"] == "exchange_artifact":
+                raise refusal
+
+        client.before_publish = refuse
+
+    @staticmethod
+    def _publish_and_ignore(_ctx: Any, exchange: Any) -> Dict[str, Any]:
+        try:
+            exchange.publish_artifact("It costs $5.")
+        except Exception:
+            pass
+        return {}
+
+    @pytest.mark.parametrize("error", ["policy_rejected", "policy_unavailable"])
+    def test_ends_the_exchange_failed_policy_rejected_though_the_handler_returns(
+        self, start, error
+    ) -> None:
+        h = start(self._publish_and_ignore)
+        self._refusing(h.client, _policy_refusal(error))
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "policy_rejected")])
+
+    def test_does_not_retry_a_refused_publish(self, start) -> None:
+        h = start(lambda *_: {"artifacts": [{"data": "It costs $5.", "mimeType": "text/plain"}]})
+        self._refusing(h.client, _policy_refusal())
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "policy_rejected")])
+        attempts = [m for m in h.client.publish_attempts if m["type"] == "exchange_artifact"]
+        assert len(attempts) == 1
+
+    def test_ends_the_session_with_result_failed_after_a_rejected_last_exchange(self, start) -> None:
+        h = start(self._publish_and_ignore)
+        self._refusing(h.client, _policy_refusal())
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: len(h.client.outcomes()) == 1)
+        h.deliver(from_consumer(SESSION, 2, "session_close"))
+        wait_for(lambda: h.client.ends("closed"))
+        assert h.client.ends("closed")[0]["result"] == "failed"
+
+    @staticmethod
+    def _refuse_and_hang(_ctx: Any, exchange: Any) -> Dict[str, Any]:
+        try:
+            exchange.publish_artifact("It costs $5.")
+        except Exception:
+            pass
+        exchange.cancel_event.wait(5)
+        return {}
+
+    def _artifact_attempts(self, client: PublishLog) -> int:
+        return len([m for m in client.publish_attempts if m["type"] == "exchange_artifact"])
+
+    def test_still_ends_it_policy_rejected_when_a_close_cancels_it_after_the_refusal(
+        self, start
+    ) -> None:
+        h = start(self._refuse_and_hang)
+        self._refusing(h.client, _policy_refusal())
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: self._artifact_attempts(h.client) == 1)
+        h.deliver(from_consumer(SESSION, 2, "session_close"))
+        wait_for(lambda: h.client.ends("closed"))
+        assert h.client.outcomes() == [("ex1", "failed", "policy_rejected")]
+        assert h.client.ends("closed")[0]["result"] == "failed"
+
+    def test_still_ends_it_policy_rejected_when_a_close_lands_while_the_refusal_is_pending(
+        self, start
+    ) -> None:
+        held = threading.Event()
+
+        def refuse_late(message):
+            if message["type"] == "exchange_artifact":
+                held.wait(5)
+                raise _policy_refusal()
+
+        h = start(self._publish_and_ignore)
+        h.client.before_publish = refuse_late
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: self._artifact_attempts(h.client) == 1)
+        h.deliver(from_consumer(SESSION, 2, "session_close"))
+        held.set()
+        wait_for(lambda: h.client.ends("closed"))
+        assert h.client.outcomes() == [("ex1", "failed", "policy_rejected")]
+        assert h.client.ends("closed")[0]["result"] == "failed"
+
+    def test_ends_it_policy_rejected_not_exchange_timeout_after_the_refusal(self, start) -> None:
+        h = start(self._refuse_and_hang, limits=SessionLimits(idle_s=3600, exchange_s=30))
+        self._refusing(h.client, _policy_refusal())
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: self._artifact_attempts(h.client) == 1)
+        h.scheduler.advance(30_000)
+        wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "policy_rejected")])
+
+    def test_ends_it_policy_rejected_when_buffered_progress_is_refused(self, start) -> None:
+        def report(_ctx: Any, exchange: Any) -> Dict[str, Any]:
+            exchange.report_status("quoting")
+            return {}
+
+        def refuse_progress(message):
+            if message["type"] == "exchange_progress":
+                raise _policy_refusal()
+
+        h = start(report)
+        h.client.before_publish = refuse_progress
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "policy_rejected")])
+        h.deliver(from_consumer(SESSION, 2, "session_close"))
+        wait_for(lambda: h.client.ends("closed"))
+        assert h.client.ends("closed")[0]["result"] == "failed"
+
+    def test_treats_a_403_without_the_marker_as_an_ordinary_failure_retried(self, start) -> None:
+        h = start(lambda *_: {"artifacts": [{"data": "hi", "mimeType": "text/plain"}]})
+        left = [1]
+
+        def refuse_once(message):
+            if message["type"] == "exchange_artifact" and left[0] > 0:
+                left[0] -= 1
+                raise _PubNubRefusal({"message": "Forbidden", "status": 403})
+
+        h.client.before_publish = refuse_once
+        h.open(exchangeId="ex1", requestParts=[])
+        wait_for(lambda: h.client.outcomes() == [("ex1", "completed", None)])
 
 
 def test_defers_a_close_that_arrives_during_on_session_open_until_it_returns(start) -> None:
     opening = Gate()
+    entered = threading.Event()
     order: List[str] = []
     h = start(
-        on_session_open=lambda _ctx: opening.wait(),
+        on_session_open=lambda _ctx: (entered.set(), opening.wait()),
         on_session_close=lambda _ctx, reason: order.append(f"close:{reason}"),
     )
     h.client.before_publish = lambda message: order.append(message["type"])
     h.open()
+    assert entered.wait(2)
     h.deliver(from_consumer(SESSION, 2, "session_close"))
     quiesce()
     assert order == []
 
     opening.open()
-    wait_for(lambda: "session_closed" in order)
-    assert order == ["close:consumer_closed", "session_closed"]
+    wait_for(lambda: "session_end" in order)
+    assert order == ["close:consumer_closed", "session_end"]
 
 
 def test_fails_a_session_whose_on_session_open_never_returns_freeing_its_seat(start) -> None:
@@ -994,9 +821,9 @@ def test_fails_a_session_whose_on_session_open_never_returns_freeing_its_seat(st
     wait_for(lambda: entered == ["s1"])
 
     h.scheduler.advance(SESSION_OPEN_TIMEOUT_S * 1000)
-    wait_for(lambda: h.client.of_type("session_failed"))
-    failed = h.client.of_type("session_failed")[0]
-    assert (failed["sessionId"], failed["error"]) == ("s1", "provider_error")
+    wait_for(lambda: h.client.ends("failed"))
+    failed = h.client.ends("failed")[0]
+    assert (failed["sessionId"], failed["reason"]) == ("s1", "provider_error")
     assert closed == []
     h.open("s2")
     h.ready()
@@ -1004,27 +831,29 @@ def test_fails_a_session_whose_on_session_open_never_returns_freeing_its_seat(st
 
     opening.open()
     wait_for(lambda: closed == [("s1", "provider_error")])
-    assert h.client.of_type("session_closed") == []
+    assert h.client.ends("closed") == []
 
 
 def test_still_runs_on_session_close_when_a_notice_ends_a_session_whose_close_was_deferred(
     start,
 ) -> None:
     opening = Gate()
+    entered = threading.Event()
     reasons: List[str] = []
     h = start(
-        on_session_open=lambda _ctx: opening.wait(),
+        on_session_open=lambda _ctx: (entered.set(), opening.wait()),
         on_session_close=lambda _ctx, reason: reasons.append(reason),
     )
     h.open()
+    assert entered.wait(2)
     h.deliver(from_consumer(SESSION, 2, "session_close"))
-    h.backend_notice("session_failed", error="route_lost")
+    h.backend_end("failed", "route_lost")
     opening.open()
 
     wait_for(lambda: reasons == ["route_lost"])
     quiesce()
     assert reasons == ["route_lost"]
-    assert h.client.of_type("session_closed") == []
+    assert h.client.ends("closed") == []
 
 
 def test_an_open_timeout_firing_as_on_session_open_returns_fails_nothing(start) -> None:
@@ -1044,10 +873,10 @@ def test_an_open_timeout_firing_as_on_session_open_returns_fails_nothing(start) 
 
     open_timeout.callback()
     quiesce()
-    assert h.client.of_type("session_failed") == []
+    assert h.client.ends("failed") == []
 
 
-def test_records_an_outcome_published_before_a_close_ahead_of_the_close(start) -> None:
+def test_publishes_an_outcome_already_publishing_ahead_of_the_close(start) -> None:
     outcome_gate = Gate()
     h = start()
 
@@ -1061,11 +890,11 @@ def test_records_an_outcome_published_before_a_close_ahead_of_the_close(start) -
     h.deliver(from_consumer(SESSION, 2, "session_close"))
     outcome_gate.open()
 
-    wait_for(lambda: any(e["type"] == "session_closed" for e in h.api.events()))
-    assert [(e["type"], e.get("state")) for e in h.api.events()] == [
+    wait_for(lambda: h.client.ends("closed"))
+    assert [(m["type"], m.get("state")) for m in (p.message for p in h.client.published)] == [
         ("session_ready", None),
         ("exchange_outcome", "completed"),
-        ("session_closed", None),
+        ("session_end", "closed"),
     ]
 
 
@@ -1089,7 +918,7 @@ def test_runs_no_handler_for_an_exchange_a_close_settled_before_its_worker_start
     h.open(exchangeId="ex1", requestParts=[])
     wait_for(lambda: workers == ["ex1"])
     h.deliver(from_consumer(SESSION, 2, "session_close"))
-    wait_for(lambda: h.client.of_type("session_closed"))
+    wait_for(lambda: h.client.ends("closed"))
 
     worker_started.open()
     quiesce()
@@ -1109,20 +938,9 @@ def test_fails_a_closing_session_whose_canceled_outcome_cannot_be_published(star
     h.ready()
     h.deliver(from_consumer(SESSION, 2, "session_close"))
 
-    wait_for(lambda: h.client.of_type("session_failed") or h.client.of_type("session_closed"))
-    assert h.client.of_type("session_closed") == []
-    assert h.client.of_type("session_failed")[0]["error"] == "provider_error"
-
-
-def test_replaces_the_route_when_resubscribing_after_a_denial_refresh_raises(start) -> None:
-    h = start()
-    h.api.refresh_answers.append(RouteToken("fresh", 60))
-    first = h.client
-    first.subscribe_error = RuntimeError("subscribe failed")
-    first.status("access_denied")
-
-    wait_for(lambda: len(h.api.registered) == 2)
-    assert first.closed
+    wait_for(lambda: h.client.ends("failed") or h.client.ends("closed"))
+    assert h.client.ends("closed") == []
+    assert h.client.ends("failed")[0]["reason"] == "provider_error"
 
 
 def test_fails_a_closing_session_whose_in_flight_outcome_then_fails_to_publish(start) -> None:
@@ -1140,21 +958,22 @@ def test_fails_a_closing_session_whose_in_flight_outcome_then_fails_to_publish(s
     h.deliver(from_consumer(SESSION, 2, "session_close"))
     release.open()
 
-    wait_for(lambda: h.client.of_type("session_failed") or h.client.of_type("session_closed"))
-    assert h.client.of_type("session_closed") == []
-    assert h.client.of_type("session_failed")[0]["error"] == "provider_error"
+    wait_for(lambda: h.client.ends("failed") or h.client.ends("closed"))
+    assert h.client.ends("closed") == []
+    assert h.client.ends("failed")[0]["reason"] == "provider_error"
 
 
-@pytest.mark.parametrize("seq", [0, -1, "1", None])
-def test_admits_no_session_for_a_session_open_with_an_invalid_seq(start, seq) -> None:
-    h = start(max_sessions=1)
-    h.deliver(from_consumer("s1", seq, "session_open"))
-    wait_for(lambda: h.api.looked_up)
-    quiesce()
-    h.open("s2")
+@pytest.mark.parametrize("seq", [0, -1, "1", None, 2**53])
+def test_runs_no_exchange_whose_seq_is_not_a_sender_seq(start, seq) -> None:
+    handled: List[str] = []
+    h = start(lambda _ctx, exchange: handled.append(exchange.exchange_id) or {})
+    h.open()
     h.ready()
-    assert [m["sessionId"] for m in h.client.of_type("session_ready")] == ["s2"]
-    assert h.client.of_type("session_failed") == []
+    h.deliver(_exchange(seq, "bad"))
+    h.deliver(_exchange(1, "good"))
+    wait_for(lambda: len(h.client.outcomes()) == 1)
+    quiesce()
+    assert handled == ["good"]
 
 
 def test_fails_a_close_when_an_outcome_failed_after_the_close_began(start, monkeypatch) -> None:
@@ -1187,9 +1006,9 @@ def test_fails_a_close_when_an_outcome_failed_after_the_close_began(start, monke
     quiesce()
 
     close_started.open()
-    wait_for(lambda: h.client.of_type("session_failed") or h.client.of_type("session_closed"))
-    assert h.client.of_type("session_closed") == []
-    assert h.client.of_type("session_failed")[0]["error"] == "provider_error"
+    wait_for(lambda: h.client.ends("failed") or h.client.ends("closed"))
+    assert h.client.ends("closed") == []
+    assert h.client.ends("failed")[0]["reason"] == "provider_error"
 
 
 def test_does_not_retry_a_publish_once_a_backend_notice_ends_the_session(start) -> None:
@@ -1205,37 +1024,13 @@ def test_does_not_retry_a_publish_once_a_backend_notice_ends_the_session(start) 
     h.client.before_publish = hold_then_fail_outcome
     h.open(exchangeId="ex1", requestParts=[])
     wait_for(lambda: any(m["type"] == "exchange_outcome" for m in h.client.publish_attempts))
-    h.backend_notice("session_failed", error="route_lost")
+    h.backend_end("failed", "route_lost")
     wait_for(lambda: reasons == ["route_lost"])
     release.open()
     quiesce()
 
     attempts = [m for m in h.client.publish_attempts if m["type"] == "exchange_outcome"]
     assert len(attempts) == 1
-
-
-class TestARouteThatCannotStart:
-    def test_retries_when_the_route_client_cannot_be_created(self) -> None:
-        h = Harness(SessionHandlers(on_exchange=_empty))
-        h.create_error = ValueError("subscribe_key is required")
-        h.runtime.start()
-        assert h.clients == []
-
-        h.scheduler.advance(1_000)
-        assert len(h.api.registered) == 2
-        assert h.client.subscribed == [ROUTE_CHANNEL]
-        h.runtime.stop()
-
-    def test_retries_when_subscribing_raises(self) -> None:
-        h = Harness(SessionHandlers(on_exchange=_empty))
-        h.subscribe_error = RuntimeError("subscribe failed")
-        h.runtime.start()
-        assert h.clients[0].closed
-
-        h.scheduler.advance(1_000)
-        assert len(h.api.registered) == 2
-        assert h.client.subscribed == [ROUTE_CHANNEL]
-        h.runtime.stop()
 
 
 class TestReportStatus:
@@ -1319,7 +1114,7 @@ class TestReportStatus:
             wait_for(lambda: len(h.client.outcomes()) == 2)
         else:
             closing.open()
-            wait_for(lambda: h.client.of_type("session_closed"))
+            wait_for(lambda: h.client.ends("closed"))
 
         assert self._progress(h) == ["one"]
         assert h.client.outcomes()[0] == ("ex1", "canceled", None)
@@ -1370,7 +1165,7 @@ def test_a_notice_during_a_close_reports_the_notice_reason(start, monkeypatch) -
     h.ready()
     h.deliver(from_consumer(SESSION, 2, "session_close"))
     wait_for(lambda: any(m["type"] == "exchange_outcome" for m in h.client.publish_attempts))
-    h.backend_notice("session_failed", error="route_lost")
+    h.backend_end("failed", "route_lost")
     release.open()
     assert close_done.wait(3)
     notice_handled.open()
@@ -1396,25 +1191,13 @@ def test_runs_no_on_session_open_for_a_session_a_notice_ended_first(start, monke
     h = start(on_session_open=lambda ctx: opened.append(ctx.session_id))
     h.open()
     wait_for(lambda: opens)
-    h.backend_notice("session_failed", error="route_lost")
+    h.backend_end("failed", "route_lost")
     quiesce()
 
     open_started.open()
     quiesce()
     assert opened == []
     assert h.client.published == []
-
-
-def test_replaces_the_route_when_denied_again_while_resubscribing(start) -> None:
-    h = start()
-    h.api.refresh_answers.append(RouteToken("fresh", 60))
-    first = h.client
-    first.before_subscribe = lambda: first.status("access_denied")
-    first.status("access_denied")
-
-    wait_for(lambda: len(h.api.registered) == 2)
-    assert len(h.api.refreshed) == 1
-    wait_for(lambda: first.closed)
 
 
 def test_a_worker_that_raises_is_logged(caplog) -> None:
@@ -1428,42 +1211,6 @@ def test_a_worker_that_raises_is_logged(caplog) -> None:
         real_spawn_daemon(fail)
         assert raised.wait(3)
         wait_for(lambda: any("fail raised" in r.getMessage() for r in caplog.records))
-
-
-@pytest.mark.parametrize("hook", ["before_listen", "after_listen"])
-def test_closes_a_route_stopped_while_it_starts_without_subscribing(hook) -> None:
-    h = Harness(SessionHandlers(on_exchange=_empty))
-    setattr(h, hook, h.runtime.stop)
-    h.runtime.start()
-
-    client = h.clients[0]
-    assert "subscribe" not in client.lifecycle
-    assert client.lifecycle[-1] == "close"
-    assert client.active == set()
-
-
-def test_one_denial_refresh_finishing_does_not_free_a_second_to_run_beside_it(start) -> None:
-    h = start()
-    second_refresh = Gate()
-    h.api.refresh_answers.extend(
-        [RouteToken("fresh", 60), lambda: (second_refresh.wait(), RouteToken("fresh", 60))[1]]
-    )
-    first = h.client
-
-    def reconnect_then_deny_again() -> None:
-        first.before_subscribe = lambda: None
-        first.status("connected")
-        first.status("access_denied")
-        wait_for(lambda: len(h.api.refreshed) == 2)
-
-    first.before_subscribe = reconnect_then_deny_again
-    first.status("access_denied")
-    wait_for(lambda: first.resubscribes == 1)
-    first.status("access_denied")
-    quiesce()
-
-    assert len(h.api.refreshed) == 2
-    second_refresh.open()
 
 
 def test_the_status_throttle_measures_time_on_the_runtime_clock(start) -> None:
@@ -1491,18 +1238,6 @@ def test_the_status_throttle_measures_time_on_the_runtime_clock(start) -> None:
     finish.open()
 
 
-def test_closes_a_route_client_whose_token_cannot_be_set_and_retries() -> None:
-    h = Harness(SessionHandlers(on_exchange=_empty))
-    h.token_error = ValueError("bad token")
-    h.runtime.start()
-    assert h.clients[0].closed
-
-    h.scheduler.advance(1_000)
-    assert h.client is not h.clients[0]
-    assert h.client.subscribed == [ROUTE_CHANNEL]
-    h.runtime.stop()
-
-
 def test_a_timer_callback_that_raises_is_logged(caplog) -> None:
     from blocks_network._session.scheduler import ThreadingScheduler
 
@@ -1518,14 +1253,535 @@ def test_a_timer_callback_that_raises_is_logged(caplog) -> None:
         wait_for(lambda: any("timer" in r.getMessage() for r in caplog.records))
 
 
-def test_a_route_stopped_while_it_resubscribes_after_a_denial_keeps_no_subscription(start) -> None:
-    h = start()
-    h.api.refresh_answers.append(RouteToken("fresh", 60))
-    first = h.client
-    first.before_subscribe = h.runtime.stop
-    first.status("access_denied")
 
-    wait_for(lambda: first.resubscribes == 1)
+
+# -- instance sessions -------------------------------------------------------------------
+
+
+def test_runs_each_session_on_its_own_client_as_the_instance_with_its_token_on_its_channel(
+    start,
+) -> None:
+    h = start()
+    h.open("s1")
+    h.open("s2")
+    h.ready(2)
+
+    first, second = h.session_client("s1"), h.session_client("s2")
+    assert first is not second
+    assert (first.user_id, first.tokens, first.subscribed) == (INSTANCE_ID, ["token-s1"], ["sess.s1"])
+    assert (second.tokens, second.subscribed) == (["token-s2"], ["sess.s2"])
+    assert {p.channel for p in h.client.published} == {"sess.s1", "sess.s2"}
+
+
+def test_releases_a_sessions_client_once_the_session_ends(start) -> None:
+    h = start()
+    h.open()
+    h.ready()
+    assert not h.session_client().closed
+
+    h.deliver(from_consumer(SESSION, 1, "session_close"))
+
+    wait_for(lambda: h.session_client().closed)
+    assert h.runtime.open_session_count == 0
+
+
+def test_opens_a_session_once_however_often_it_is_offered_and_not_again_after_it_ends(
+    start,
+) -> None:
+    h = start()
+    h.open()
+    h.offer()
+    h.ready()
+    h.deliver(from_consumer(SESSION, 1, "session_close"))
+    wait_for(lambda: h.client.ends("closed"))
+
+    h.offer()
     quiesce()
-    assert first.lifecycle[-1] == "close"
-    assert first.active == set()
+
+    assert len(h._created) == 1
+    assert len(h.client.of_type("session_ready")) == 1
+    assert len(h.client.of_type("session_end")) == 1
+
+
+def test_acts_only_on_the_creators_exchanges_and_close_and_only_the_backends_ending(
+    start,
+) -> None:
+    handled: List[str] = []
+    h = start(lambda _ctx, exchange: handled.append(exchange.exchange_id) or {})
+    h.open()
+    h.ready()
+    for publisher in ("stranger", BACKEND_ID):
+        h.deliver(_exchange(1, "intruder"), publisher)
+        h.deliver(from_consumer(SESSION, 2, "session_close"), publisher)
+    for publisher in ("stranger", CREATOR_ID):
+        h.deliver(
+            {"type": "session_end", "sessionId": SESSION, "state": "failed", "reason": "x"},
+            publisher,
+        )
+    quiesce()
+    assert handled == []
+    assert h.client.of_type("session_end") == []
+
+    h.deliver(_exchange(1, "ex1"))
+    wait_for(lambda: handled == ["ex1"])
+
+
+def test_acts_on_no_managed_wire_ending_from_the_backend_only_on_session_end(start) -> None:
+    reasons: List[str] = []
+    h = start(on_session_close=lambda _ctx, reason: reasons.append(reason))
+    h.open()
+    h.ready()
+    h.deliver(from_consumer(SESSION, 0, "session_failed", error="route_lost"), BACKEND_ID)
+    h.deliver(from_consumer(SESSION, 0, "session_closed", reason="idle_timeout"), BACKEND_ID)
+    quiesce()
+    assert reasons == []
+
+    h.backend_end("failed", "route_lost")
+
+    wait_for(lambda: reasons == ["route_lost"])
+
+
+def test_ends_with_the_last_turns_outcome_as_the_sessions_result(start) -> None:
+    h = start()
+    h.open(exchangeId="ex1", requestParts=[])
+    wait_for(lambda: h.client.outcomes())
+
+    h.deliver(from_consumer(SESSION, 2, "session_close"))
+
+    wait_for(lambda: h.client.ends("closed"))
+    [end] = h.client.ends("closed")
+    assert (end["reason"], end["result"]) == ("consumer_closed", "completed")
+
+
+def test_ends_without_a_result_when_no_turn_ran(start) -> None:
+    h = start()
+    h.open()
+    h.ready()
+
+    h.deliver(from_consumer(SESSION, 1, "session_close"))
+
+    wait_for(lambda: h.client.ends("closed"))
+    assert "result" not in h.client.ends("closed")[0]
+
+
+def test_fails_a_session_whose_channel_does_not_subscribe_in_time_without_opening_it(
+    start,
+) -> None:
+    opened: List[str] = []
+    h = start(auto_connect=False, on_session_open=lambda ctx: opened.append(ctx.session_id))
+    h.open()
+
+    h.scheduler.advance(SESSION_CONNECT_TIMEOUT_S * 1000)
+
+    wait_for(lambda: h.client.ends("failed"))
+    assert h.client.ends("failed")[0]["reason"] == "provider_error"
+    assert opened == []
+    wait_for(lambda: h.session_client().closed)
+
+
+def test_reports_the_open_session_count_as_sessions_open_and_end(start) -> None:
+    h = start()
+    counts: List[int] = []
+    h.runtime.on_session_count_change(lambda: counts.append(h.runtime.open_session_count))
+    h.open("s1")
+    h.open("s2")
+    h.ready(2)
+    h.deliver(from_consumer("s1", 1, "session_close"))
+    wait_for(lambda: counts == [1, 2, 1])
+
+
+def test_closes_every_session_provider_closed_on_a_graceful_stop(start) -> None:
+    h = start()
+    h.open("s1")
+    h.open("s2")
+    h.ready(2)
+
+    h.runtime.close_sessions()
+
+    wait_for(lambda: h.runtime.open_session_count == 0 and len(h.client.ends("closed")) == 2)
+    assert {m["reason"] for m in h.client.ends("closed")} == {"provider_closed"}
+
+
+def test_refuses_an_offer_that_arrives_while_it_drains(start) -> None:
+    h = start()
+    h.runtime.close_sessions()
+
+    h.open()
+
+    wait_for(lambda: h.client.ends("failed"))
+    assert h.client.ends("failed")[0]["reason"] == "provider_at_capacity"
+    assert h.session_client().subscribed == []
+
+
+def test_on_a_hard_stop_ends_its_sessions_locally_publishing_nothing_and_takes_no_new_ones(
+    start,
+) -> None:
+    reasons: List[str] = []
+    h = start(on_session_close=lambda _ctx, reason: reasons.append(reason))
+    h.open()
+    h.ready()
+
+    h.runtime.stop()
+    h.open("s2")
+
+    wait_for(lambda: reasons == ["route_lost"])
+    quiesce()
+    assert [p.message["type"] for p in h.client.published] == ["session_ready"]
+    assert "s2" not in h.clients
+
+
+def test_reports_an_instance_ended_from_the_backend(start) -> None:
+    h = start()
+
+    h.runtime.receive({"type": "instance_ended"})
+
+    assert h.instance_ended == 1
+
+
+def test_retries_a_session_end_that_cannot_be_published_then_ends(start, monkeypatch) -> None:
+    from blocks_network._session import provider_session
+
+    monkeypatch.setattr(provider_session, "END_RETRY_MIN_S", 0.01)
+    h = start()
+    h.open()
+    h.ready()
+    failures = [3]
+
+    def fail_ends(message):
+        if message["type"] == "session_end" and failures[0] > 0:
+            failures[0] -= 1
+            raise RuntimeError("publish 503")
+
+    h.client.before_publish = fail_ends
+
+    h.deliver(from_consumer(SESSION, 1, "session_close"))
+
+    wait_for(lambda: h.client.ends("closed"))
+    assert failures == [0]
+    wait_for(lambda: h.session_client().closed)
+
+
+def test_stops_retrying_an_unsent_session_end_once_the_backend_ends_the_session(
+    start, monkeypatch
+) -> None:
+    from blocks_network._session import provider_session
+
+    monkeypatch.setattr(provider_session, "END_RETRY_MIN_S", 30.0)
+    h = start()
+    h.open()
+    h.ready()
+
+    def fail_ends(message):
+        if message["type"] == "session_end":
+            raise RuntimeError("publish 503")
+
+    h.client.before_publish = fail_ends
+    h.deliver(from_consumer(SESSION, 1, "session_close"))
+    wait_for(lambda: len([m for m in h.client.publish_attempts if m["type"] == "session_end"]) == 2)
+
+    h.backend_end("closed", "consumer_closed")
+
+    wait_for(lambda: h.session_client().closed, timeout=2)
+
+
+def test_honours_a_close_the_creator_published_before_the_channel_was_subscribed(start) -> None:
+    opened: List[str] = []
+    h = start(on_session_open=lambda ctx: opened.append(ctx.session_id))
+    h.history = [(1, CREATOR_ID, from_consumer(SESSION, 1, "session_close"))]
+
+    h.open()
+
+    wait_for(lambda: h.session_client().closed)
+    assert opened == []
+    assert h.client.of_type("session_ready") == []
+
+
+def test_ends_a_session_locally_when_its_token_is_refused_releasing_its_client(start) -> None:
+    reasons: List[str] = []
+    h = start(on_session_close=lambda _ctx, reason: reasons.append(reason))
+    h.open()
+    h.ready()
+
+    h.session_client().status("access_denied")
+
+    wait_for(lambda: reasons == ["session_access_revoked"])
+    wait_for(lambda: h.session_client().closed)
+    assert [p.message["type"] for p in h.client.published] == ["session_ready"]
+
+
+# -- time limits -------------------------------------------------------------------------
+
+
+def test_closes_a_session_idle_timeout_once_idle_past_its_limit_counting_from_its_last_turn(
+    start,
+) -> None:
+    reasons: List[str] = []
+    h = start(
+        limits=SessionLimits(idle_s=60, exchange_s=3600),
+        on_session_close=lambda _ctx, reason: reasons.append(reason),
+    )
+    h.open()
+    h.ready()
+    h.scheduler.advance(50_000)
+    h.deliver(_exchange(1, "ex1"))
+    wait_for(lambda: h.client.outcomes())
+    quiesce()
+
+    h.scheduler.advance(59_999)
+    assert h.client.ends("closed") == []
+    h.scheduler.advance(1)
+
+    wait_for(lambda: h.client.ends("closed"))
+    assert h.client.ends("closed")[0]["reason"] == "idle_timeout"
+    assert reasons == ["idle_timeout"]
+
+
+def test_closes_a_session_that_never_receives_an_exchange_once_its_idle_limit_passes(
+    start,
+) -> None:
+    h = start(limits=SessionLimits(idle_s=60, exchange_s=3600))
+    h.open()
+    h.ready()
+    quiesce()
+
+    h.scheduler.advance(60_000)
+
+    wait_for(lambda: h.client.ends("closed"))
+    assert h.client.ends("closed")[0]["reason"] == "idle_timeout"
+
+
+def test_fails_a_turn_past_its_limit_signals_its_handler_and_keeps_the_session_ready(
+    start,
+) -> None:
+    running = threading.Event()
+    signaled = threading.Event()
+    release = Gate()
+
+    def on_exchange(_ctx, exchange):
+        if exchange.exchange_id == "ex1":
+            running.set()
+            exchange.cancel_event.wait(5)
+            signaled.set()
+            release.wait()
+        return {}
+
+    h = start(on_exchange, limits=SessionLimits(idle_s=3600, exchange_s=30))
+    h.open(exchangeId="ex1", requestParts=[])
+    assert running.wait(2)
+
+    h.scheduler.advance(30_000)
+
+    wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "exchange_timeout")])
+    assert signaled.wait(2)
+    h.deliver(_exchange(2, "ex2"))
+    quiesce()
+    # The next exchange starts only once the handler returns.
+    assert len(h.client.outcomes()) == 1
+    release.open()
+    wait_for(lambda: len(h.client.outcomes()) == 2)
+    assert h.client.of_type("session_end") == []
+
+
+def test_publishes_a_timed_out_turns_outcome_before_the_next_turn_starts(start) -> None:
+    running = threading.Event()
+
+    def on_exchange(_ctx, exchange):
+        if exchange.exchange_id == "ex1":
+            running.set()
+            exchange.cancel_event.wait(5)
+        return {"artifacts": [{"data": exchange.exchange_id, "mimeType": "text/plain"}]}
+
+    h = start(on_exchange, limits=SessionLimits(idle_s=3600, exchange_s=30))
+    h.open(exchangeId="ex1", requestParts=[])
+    h.deliver(_exchange(2, "ex2"))
+    assert running.wait(2)
+
+    h.scheduler.advance(30_000)
+
+    wait_for(lambda: len(h.client.outcomes()) == 2)
+    assert [(m["type"], m.get("exchangeId")) for m in (p.message for p in h.client.published)] == [
+        ("session_ready", None),
+        ("exchange_outcome", "ex1"),
+        ("exchange_artifact", "ex2"),
+        ("exchange_outcome", "ex2"),
+    ]
+
+
+# -- the card's declared inputs ------------------------------------------------------------
+
+
+DECLARED = [("prompt", True), ("image", False)]
+
+
+@pytest.mark.parametrize(
+    "request_parts,reason",
+    [
+        pytest.param([{"text": "x"}], "PART_ID_MISSING", id="no-part-id"),
+        pytest.param(
+            [{"partId": "prompt", "text": "a"}, {"partId": "prompt", "text": "b"}],
+            "PART_ID_DUPLICATE",
+            id="repeated",
+        ),
+        pytest.param(
+            [{"partId": "prompt", "text": "a"}, {"partId": "audio", "text": "b"}],
+            "PART_ID_UNKNOWN",
+            id="undeclared",
+        ),
+        pytest.param([{"partId": None}], "PART_ID_UNKNOWN", id="null-part-id"),
+        pytest.param([{"partId": "image", "text": "a"}], "REQUIRED_INPUT_MISSING", id="no-required"),
+        pytest.param([], "REQUIRED_INPUT_MISSING", id="no-parts"),
+    ],
+)
+def test_refuses_an_exchange_that_misses_the_cards_inputs_without_the_handler_and_stays_ready(
+    start, request_parts: List[Any], reason: str
+) -> None:
+    handled: List[str] = []
+    h = start(lambda _ctx, exchange: handled.append(exchange.exchange_id) or {}, inputs=DECLARED)
+    h.open(exchangeId="bad", requestParts=request_parts)
+
+    wait_for(lambda: h.client.outcomes())
+    [refused] = h.client.of_type("exchange_outcome")
+    assert (refused["state"], refused["error"], refused["reason"]) == (
+        "failed",
+        "invalid_input",
+        reason,
+    )
+    h.deliver(_exchange(2, "good", None) | {"requestParts": [{"partId": "prompt", "text": "ok"}]})
+    wait_for(lambda: len(h.client.outcomes()) == 2)
+    assert handled == ["good"]
+    assert h.client.of_type("session_end") == []
+
+
+@pytest.mark.parametrize(
+    "inputs,request_parts",
+    [
+        pytest.param([("image", False)], [], id="every-input-optional"),
+        pytest.param([], [{"text": "unlabeled"}], id="no-declared-inputs"),
+    ],
+)
+def test_runs_an_exchange_the_cards_inputs_allow(start, inputs: Any, request_parts: Any) -> None:
+    h = start(inputs=inputs)
+    h.open(exchangeId="ex1", requestParts=request_parts)
+    wait_for(lambda: h.client.outcomes() == [("ex1", "completed", None)])
+
+
+def test_restarts_the_idle_clock_once_a_refused_turns_outcome_is_published(start) -> None:
+    h = start(limits=SessionLimits(idle_s=60, exchange_s=3600), inputs=DECLARED)
+    h.open()
+    h.ready()
+    quiesce()
+    h.scheduler.advance(59_000)
+    h.deliver(from_consumer(SESSION, 1, "exchange", exchangeId="bad", requestParts=[]))
+    wait_for(lambda: h.client.outcomes())
+    quiesce()
+
+    h.scheduler.advance(59_999)
+    assert h.client.ends("closed") == []
+    h.scheduler.advance(1)
+
+    wait_for(lambda: h.client.ends("closed"))
+    assert h.client.ends("closed")[0]["reason"] == "idle_timeout"
+
+
+def test_counts_a_closing_session_until_its_ending_is_published(start) -> None:
+    slow_close = Gate()
+    h = start(on_session_close=lambda *_: slow_close.wait())
+    h.open()
+    h.ready()
+
+    h.runtime.close_sessions()
+    quiesce()
+
+    assert h.runtime.open_session_count == 1
+    assert h.client.ends("closed") == []
+    slow_close.open()
+    wait_for(lambda: h.runtime.open_session_count == 0 and h.client.ends("closed"))
+
+
+
+def test_holds_off_the_idle_limit_while_an_exchange_runs_past_it_then_restarts_it(start) -> None:
+    running = threading.Event()
+    release = Gate()
+
+    def on_exchange(_ctx, _exchange):
+        running.set()
+        release.wait()
+        return {}
+
+    h = start(on_exchange, limits=SessionLimits(idle_s=60, exchange_s=3600))
+    h.open()
+    h.ready()
+    quiesce()
+    # The idle clock is running when the exchange arrives, 10 s before it would expire.
+    h.scheduler.advance(50_000)
+    h.deliver(from_consumer(SESSION, 1, "exchange", exchangeId="ex1", requestParts=[]))
+    assert running.wait(2)
+
+    h.scheduler.advance(120_000)
+    quiesce()
+    assert h.client.ends("closed") == []
+
+    release.open()
+    wait_for(lambda: h.client.outcomes())
+    quiesce()
+    h.scheduler.advance(59_999)
+    assert h.client.ends("closed") == []
+    h.scheduler.advance(1)
+    wait_for(lambda: h.client.ends("closed"))
+    assert h.client.ends("closed")[0]["reason"] == "idle_timeout"
+
+
+def _raise(*_: Any) -> Dict[str, Any]:
+    raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize(
+    "turns,result",
+    [
+        pytest.param([_empty], "completed", id="completed"),
+        pytest.param([_raise], "failed", id="failed"),
+        pytest.param([_empty, _raise], "failed", id="last-of-two"),
+        pytest.param([_raise, _empty], "completed", id="last-recovers"),
+    ],
+)
+def test_ends_with_the_outcome_of_the_last_turn_as_its_result(start, turns, result) -> None:
+    handlers = {f"ex{i}": turn for i, turn in enumerate(turns, start=1)}
+    h = start(lambda ctx, exchange: handlers[exchange.exchange_id](ctx, exchange))
+    h.open()
+    h.ready()
+    for i in range(1, len(turns) + 1):
+        h.deliver(_exchange(i, f"ex{i}"))
+        wait_for(lambda i=i: len(h.client.outcomes()) == i)
+
+    h.deliver(from_consumer(SESSION, len(turns) + 1, "session_close"))
+
+    wait_for(lambda: h.client.ends("closed"))
+    assert h.client.ends("closed")[0]["result"] == result
+
+
+def test_ends_with_canceled_as_its_result_when_a_close_cancels_the_turn(start) -> None:
+    h = start(_forever)
+    h.open(exchangeId="ex1", requestParts=[])
+    wait_for(lambda: h.client.of_type("session_ready"))
+
+    h.deliver(from_consumer(SESSION, 2, "session_close"))
+
+    wait_for(lambda: h.client.ends("closed"))
+    assert h.client.ends("closed")[0]["result"] == "canceled"
+
+
+def test_fails_a_turn_that_asks_for_a_connection_without_an_agent_credential(start) -> None:
+    raised: List[BaseException] = []
+
+    def on_exchange(ctx, _exchange):
+        try:
+            ctx.connections.get_token("github")
+        except RuntimeError as err:
+            raised.append(err)
+            raise
+
+    h = start(on_exchange)
+    h.open(exchangeId="ex1", requestParts=[])
+
+    wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "handler_error")])
+    assert "require authentication" in str(raised[0])

@@ -1,4 +1,4 @@
-"""End-user OAuth access tokens for a task; Node parity: sdks/node/src/runtime/connections.ts."""
+"""End-user OAuth access tokens for a task or a session; Node parity: sdks/node/src/runtime/connections.ts."""
 
 from __future__ import annotations
 
@@ -44,17 +44,34 @@ class ConnectionAccessError(Exception):
         self.code = code
 
 
+UNAVAILABLE_MESSAGE = (
+    "Integration connections require authentication. "
+    "Ensure BLOCKS_API_KEY and base_url are configured."
+)
+
+
 class ConnectionsClient:
-    def __init__(self, agent_auth: "AgentAuth", base_url: str, task_id: str) -> None:
+    """Asks the backend on every call; it holds no token, so a reconnect or revoke reaches the next."""
+
+    def __init__(
+        self,
+        agent_auth: "AgentAuth",
+        base_url: str,
+        task_id: Optional[str] = None,
+        *,
+        session_id: Optional[str] = None,
+    ) -> None:
+        if (task_id is None) == (session_id is None):
+            raise ValueError("ConnectionsClient needs exactly one of task_id or session_id")
         self._agent_auth = agent_auth
         self._url = f"{base_url.rstrip('/')}{CONNECTIONS_TOKEN_PATH}"
-        self._task_id = task_id
+        self._holder = {"taskId": task_id} if task_id is not None else {"sessionId": session_id}
 
     def get_token(
         self, integration: str, *, force_refresh: Optional[bool] = None
     ) -> ConnectionToken:
         """Raises :class:`ConnectionRequiredError` to connect or approve, else :class:`ConnectionAccessError`."""
-        body: Dict[str, Any] = {"taskId": self._task_id, "integration": integration}
+        body: Dict[str, Any] = {**self._holder, "integration": integration}
         if force_refresh is not None:
             body["forceRefresh"] = force_refresh
 
@@ -105,3 +122,10 @@ def create_connections_client(
     agent_auth: "AgentAuth", base_url: str, task_id: str
 ) -> ConnectionsClient:
     return ConnectionsClient(agent_auth, base_url, task_id)
+
+
+class UnavailableConnectionsClient:
+    """For an instance with no agent credential: every call raises."""
+
+    def get_token(self, integration: str, *, force_refresh: Optional[bool] = None) -> ConnectionToken:
+        raise RuntimeError(UNAVAILABLE_MESSAGE)

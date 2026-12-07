@@ -21,11 +21,12 @@ export type SessionMessageType =
   | 'exchange_artifact'
   | 'exchange_outcome'
   | 'stream_started'
+  | 'stream_ended'
+  | 'stream_failed'
   | 'session_close'
   | 'session_closed'
   | 'session_failed'
-  | 'session_end'
-  | 'route_probe';
+  | 'session_end';
 
 /** A session-channel message body as received; fields beyond `type` are read per type. */
 export type SessionMessage = Record<string, unknown> & { type: string; seq?: unknown };

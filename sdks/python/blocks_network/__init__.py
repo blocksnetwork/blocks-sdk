@@ -70,7 +70,7 @@ Sessions (experimental preview, refused with SESSIONS_DISABLED until enabled for
     SessionNotFoundError    - Unknown session, or one the caller is not a party to.
     SessionBackpressureError - send() would exceed the pending-exchange bound.
     SessionFailedError      - The session failed; ``code`` is the reason.
-    SessionRecoveryError    - Session.recover() could read neither history nor the snapshot.
+    SessionRecoveryError    - Session.recover() could not replay the session's history.
 """
 
 from .agent_auth import AgentAuth, AgentAuthFatalError

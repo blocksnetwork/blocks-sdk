@@ -1,7 +1,7 @@
 import { isolateCallbacks } from './callbacks.js';
 import { classifyInbound } from './counterpart.js';
 import { InOrderDelivery } from './in-order-delivery.js';
-import type { RecordedFileRef, SessionSnapshot, SnapshotExchange } from './session-http.js';
+import type { NativeStreamStarted } from './native-streams.js';
 import type { StreamMode, StreamStarted } from './stream-types.js';
 import {
   TERMINAL_SESSION_STATES,
@@ -19,6 +19,11 @@ import {
 const TERMINAL_MESSAGES: ReadonlySet<unknown> = new Set(['session_closed', 'session_failed', 'session_end']);
 
 const FOREIGN_SUBSCRIBE = 'foreign_subscribe';
+const NATIVE = 'native';
+const STREAM_FORMATS: ReadonlySet<unknown> = new Set(['bytes', 'events']);
+const STREAM_AFFINITIES: ReadonlySet<unknown> = new Set(['dedicated', 'shared']);
+const MAX_KNOWN_EXCHANGES = 256;
+const MAX_KNOWN_STREAMS = 1_024;
 const UNKNOWN_STREAM_KIND = 'session_stream';
 
 const STREAM_MODES: ReadonlySet<unknown> = new Set<StreamMode>(['access_manager', 'consent']);
@@ -37,6 +42,10 @@ export interface ConsumerReceiverEvents {
   onOutcome?(outcome: ExchangeOutcome): void;
   /** A stream began for an exchange this session sent; at most once per stream. */
   onStreamStarted?(started: StreamStarted): void;
+  /** The backend announced a stream the agent opened from an exchange this session sent. */
+  onNativeStreamStarted?(started: NativeStreamStarted): void;
+  onStreamEnded?(exchangeId: string, streamId: string): void;
+  onStreamFailed?(exchangeId: string, streamId: string, reason: string): void;
 }
 
 export interface ConsumerSessionReceiverOptions {
@@ -50,7 +59,6 @@ export interface ConsumerSessionReceiverOptions {
 interface Recovery {
   deferred: SessionMessage[];
   cutoffs: Map<string, number>;
-  record?: SessionSnapshot;
   /** The first local end asked for while the recovery is open or winding down. */
   localEnd?: { state: TerminalState; error?: string };
 }
@@ -83,20 +91,6 @@ function withoutUndefined<T extends object>(value: T): T {
 }
 
 /**
- * The artifacts already received, then any recorded one not among them. A recorded ref's keys may
- * come back in another order, so file refs match on `fileId`.
- */
-function mergeArtifacts(received: unknown[], recorded: RecordedFileRef[]): unknown[] {
-  const fileIds = new Set(received.map(fileIdOf));
-  return [...received, ...recorded.filter((ref) => !fileIds.has(ref.fileId))];
-}
-
-function fileIdOf(ref: unknown): string | undefined {
-  const fileId = (ref as { fileId?: unknown } | null)?.fileId;
-  return typeof fileId === 'string' ? fileId : undefined;
-}
-
-/**
  * The consumer side of one session channel: counterpart filtering, in-order
  * delivery per sender, and exchange settlement. Each exchange settles once,
  * and the terminal state reaches `onStateChange` at most once.
@@ -108,9 +102,12 @@ export class ConsumerSessionReceiver {
   private endRequested = false;
   /** Unsettled exchanges, in the order they were tracked, with artifacts received so far. */
   private readonly unsettled = new Map<string, unknown[]>();
-  /** Recorded outcomes waiting for their exchange's messages still held behind a live gap. */
-  private readonly recordedLater = new Map<string, SnapshotExchange>();
   private readonly startedStreams = new Set<string>();
+  private readonly knownExchanges = new Set<string>();
+  /** `{exchangeId}/{streamId}`: two exchanges may each start the same shared stream. */
+  private readonly nativeStreams = new Set<string>();
+  /** Stopped streams, bounded: only a replayed `stream_started` consults it. */
+  private readonly stoppedNative = new Set<string>();
   private readonly delivery: InOrderDelivery<SessionMessage>;
   private readonly events: ConsumerReceiverEvents;
   private recovery?: Recovery;
@@ -147,12 +144,16 @@ export class ConsumerSessionReceiver {
   trackExchange(exchangeId: string): void {
     if (this.isTerminal) return;
     this.unsettled.set(exchangeId, []);
+    this.knownExchanges.add(exchangeId);
+    if (this.knownExchanges.size > MAX_KNOWN_EXCHANGES) {
+      const [oldest] = this.knownExchanges;
+      this.knownExchanges.delete(oldest);
+    }
   }
 
   /** Stops tracking an exchange settled outside the channel, such as one whose publish failed. */
   forgetExchange(exchangeId: string): void {
     this.unsettled.delete(exchangeId);
-    this.recordedLater.delete(exchangeId);
   }
 
   /**
@@ -203,11 +204,6 @@ export class ConsumerSessionReceiver {
     for (const message of heldArtifacts) this.onArtifact(message);
     this.current = state;
     for (const [exchangeId, artifacts] of [...this.unsettled]) {
-      const recorded = this.recordedLater.get(exchangeId);
-      if (recorded) {
-        this.settleFromRecord(recorded, artifacts);
-        continue;
-      }
       this.settle(
         state === 'failed'
           ? { exchangeId, state: 'failed', error, artifacts }
@@ -242,28 +238,22 @@ export class ConsumerSessionReceiver {
 
   /**
    * Ends a recovery in one order, so no step cuts another short: skip the gaps history did not
-   * fill, settle the outcomes the backend recorded, apply the deferred terminal messages, then
-   * follow the recorded state. Without a snapshot only the skip and the deferred messages apply.
-   * A session about to end skips every gap, as no live message will fill one in time.
+   * fill, then apply the deferred terminal messages. A session about to end skips every gap, as
+   * no live message will fill one in time.
    */
-  finishRecovery(snapshot?: SessionSnapshot): void {
+  finishRecovery(): void {
     const recovery = this.recovery;
     if (!recovery || this.finishing) return;
     this.finishing = recovery;
     try {
-      this.finish(recovery, snapshot);
+      this.finish(recovery);
     } finally {
       this.finishing = undefined;
     }
   }
 
-  private finish(recovery: Recovery, snapshot?: SessionSnapshot): void {
-    // An outcome released from behind a gap takes the recorded file refs too: the artifact message
-    // that carried one may be the message history lost.
-    recovery.record = snapshot;
-    const ending =
-      recovery.deferred.length > 0 ||
-      TERMINAL_SESSION_STATES.has(snapshot?.state as SessionState);
+  private finish(recovery: Recovery): void {
+    const ending = recovery.deferred.length > 0;
     // A requested local end applies even if a step throws, or the session would refuse sends
     // without ever ending.
     try {
@@ -272,63 +262,9 @@ export class ConsumerSessionReceiver {
       } finally {
         this.recovery = undefined;
       }
-      if (snapshot) this.applyRecordedOutcomes(snapshot);
       for (const message of recovery.deferred) this.dispatch(message);
-      if (snapshot) this.applyRecordedState(snapshot);
     } finally {
       if (recovery.localEnd) this.end(recovery.localEnd.state, recovery.localEnd.error);
-    }
-  }
-
-  /**
-   * An exchange with a message still held behind a gap left open for live delivery settles once
-   * that message is released, so a held artifact is not dropped by an exchange already settled.
-   */
-  private applyRecordedOutcomes(snapshot: SessionSnapshot): void {
-    if (this.isTerminal) return;
-    const held = this.heldExchangeIds();
-    for (const recorded of snapshot.exchanges) {
-      const received = this.unsettled.get(recorded.exchangeId);
-      if (received === undefined || !OUTCOME_STATES.has(recorded.state)) continue;
-      if (held.has(recorded.exchangeId)) this.recordedLater.set(recorded.exchangeId, recorded);
-      else this.settleFromRecord(recorded, received);
-    }
-  }
-
-  private heldExchangeIds(): Set<string | undefined> {
-    return new Set(this.delivery.heldMessages().map((m) => optionalString(m.exchangeId)));
-  }
-
-  /** Settles an exchange whose recorded outcome waited, once nothing of it is held any longer. */
-  private settleRecordedIfReleased(exchangeId: string | undefined): void {
-    const recorded = exchangeId === undefined ? undefined : this.recordedLater.get(exchangeId);
-    if (!recorded || this.delivery.holdsAny((m) => m.exchangeId === exchangeId)) return;
-    const received = this.unsettled.get(recorded.exchangeId);
-    if (received !== undefined) this.settleFromRecord(recorded, received);
-  }
-
-  private settleFromRecord(recorded: SnapshotExchange, received: unknown[]): void {
-    this.settle(
-      withoutUndefined({
-        exchangeId: recorded.exchangeId,
-        state: recorded.state as ExchangeOutcomeState,
-        error: recorded.error ?? undefined,
-        artifacts: mergeArtifacts(received, recorded.artifactRefs),
-      }),
-    );
-  }
-
-  private applyRecordedState(snapshot: SessionSnapshot): void {
-    if (this.isTerminal) return;
-    switch (snapshot.state) {
-      case 'ready':
-        if (this.current === 'open') this.changeState('ready');
-        return;
-      case 'closed':
-      case 'canceled':
-        return this.end(snapshot.state);
-      case 'failed':
-        return this.end('failed', snapshot.error ?? undefined);
     }
   }
 
@@ -339,8 +275,6 @@ export class ConsumerSessionReceiver {
       return;
     }
     this.apply(message);
-    // Any released message of an exchange, even one ignored here, may end its recorded outcome's wait.
-    this.settleRecordedIfReleased(optionalString(message.exchangeId));
   }
 
   private apply(message: SessionMessage): void {
@@ -355,7 +289,12 @@ export class ConsumerSessionReceiver {
       case 'exchange_outcome':
         return this.onOutcome(message);
       case 'stream_started':
-        return this.onStreamStarted(message);
+        return message.kind === NATIVE
+          ? this.onNativeStreamStarted(message)
+          : this.onStreamStarted(message);
+      case 'stream_ended':
+      case 'stream_failed':
+        return this.onStreamStopped(message);
       case 'session_closed':
         return this.end('closed');
       case 'session_failed':
@@ -423,25 +362,70 @@ export class ConsumerSessionReceiver {
     this.events.onStreamStarted?.(withoutUndefined({ exchangeId, streamId, kind, ...fields }));
   }
 
+  private onNativeStreamStarted(message: SessionMessage): void {
+    const exchangeId = optionalString(message.exchangeId);
+    const streamId = optionalString(message.streamId);
+    if (
+      exchangeId === undefined ||
+      streamId === undefined ||
+      !this.knownExchanges.has(exchangeId) ||
+      this.nativeStreams.has(`${exchangeId}/${streamId}`) ||
+      this.stoppedNative.has(`${exchangeId}/${streamId}`) ||
+      !STREAM_FORMATS.has(message.format) ||
+      !STREAM_AFFINITIES.has(message.affinity)
+    ) {
+      return;
+    }
+    this.nativeStreams.add(`${exchangeId}/${streamId}`);
+    const { metadata } = message;
+    this.events.onNativeStreamStarted?.(
+      withoutUndefined({
+        exchangeId,
+        streamId,
+        format: message.format as NativeStreamStarted['format'],
+        affinity: message.affinity as NativeStreamStarted['affinity'],
+        declaredStream: optionalString(message.declaredStream),
+        metadata:
+          typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
+            ? (metadata as Record<string, unknown>)
+            : undefined,
+      }),
+    );
+  }
+
+  private onStreamStopped(message: SessionMessage): void {
+    const exchangeId = optionalString(message.exchangeId);
+    const streamId = optionalString(message.streamId);
+    if (exchangeId === undefined || streamId === undefined) return;
+    const key = `${exchangeId}/${streamId}`;
+    if (!this.nativeStreams.delete(key)) return;
+    this.stoppedNative.add(key);
+    if (this.stoppedNative.size > MAX_KNOWN_STREAMS) {
+      const [oldest] = this.stoppedNative;
+      this.stoppedNative.delete(oldest);
+    }
+    if (message.type === 'stream_ended') this.events.onStreamEnded?.(exchangeId, streamId);
+    else {
+      const reason = optionalString(message.reason) ?? 'stream_failed';
+      this.events.onStreamFailed?.(exchangeId, streamId, reason);
+    }
+  }
+
   private onOutcome(message: SessionMessage): void {
     const exchangeId = this.unsettledId(message);
     if (exchangeId === undefined || !OUTCOME_STATES.has(message.state as string)) return;
     const received = this.unsettled.get(exchangeId) ?? [];
-    const recorded =
-      this.recovery?.record?.exchanges.find((x) => x.exchangeId === exchangeId) ??
-      this.recordedLater.get(exchangeId);
     this.settle({
       exchangeId,
       state: message.state as ExchangeOutcomeState,
       error: optionalString(message.error),
       reason: optionalString(message.reason),
-      artifacts: recorded ? mergeArtifacts(received, recorded.artifactRefs) : received,
+      artifacts: received,
     });
   }
 
   private settle(outcome: ExchangeOutcome): void {
     this.unsettled.delete(outcome.exchangeId);
-    this.recordedLater.delete(outcome.exchangeId);
     this.events.onOutcome?.(withoutUndefined(outcome));
   }
 }

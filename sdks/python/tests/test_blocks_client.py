@@ -1,17 +1,11 @@
 """BlocksClient and Session against a fake PubNub and a fake backend.
 
 Mirrors the Node SDK's blocks-client tests. The receiver's own ordering rules (gap skips,
-deferred terminal notices, recorded file-ref merges) are owned by test_session_recovery.py
+deferred terminal notices) are owned by test_session_recovery.py
 and test_session_receive.py; these tests cover what the client and session add on top.
 """
 
 from __future__ import annotations
-
-import pytest
-
-# BlocksClient refuses every open until the Python session runtime moves to the new wire
-# (test_blocks_client_refused.py); these tests hold the retired wire's behavior for that port.
-pytestmark = pytest.mark.skip(reason="Python sessions are on the retired wire until phase 3")
 
 import io
 import json
@@ -39,7 +33,6 @@ from blocks_network import (
     SessionsDisabledError,
 )
 from blocks_network._session import client as client_module
-from blocks_network._session import http as http_module
 from blocks_network._session import session as session_module
 from blocks_network._session.futures import spawn
 from blocks_network.cdm_config import CdmApiConfig, CdmConfig, CdmKeyset
@@ -58,7 +51,6 @@ OPENED = {
 }
 OPEN_URL = f"{API}/api/v1/sessions"
 SESSION_URL = f"{API}/api/v1/sessions/ses1"
-BEACON_URL = f"{SESSION_URL}/beacons"
 TOKEN_URL = f"{SESSION_URL}/token"
 TT_BASE = 17000000000000000
 INLINE = {"kind": "inline", "mimeType": "text/plain", "data": "aGk="}
@@ -125,10 +117,6 @@ class Backend:
     def __init__(self) -> None:
         self.requests: List[Dict[str, Any]] = []
         self.open: Callable[[], Answer] = lambda: (201, OPENED)
-        self.snapshot: Callable[[], Answer] = lambda: (
-            200,
-            {"sessionId": "ses1", "state": "ready", "exchanges": []},
-        )
         self.tokens: List[Callable[[], Answer]] = []
         self._hangs: List[threading.Event] = []
 
@@ -166,8 +154,6 @@ class Backend:
         headers: Dict[str, str] = {}
         if url == OPEN_URL:
             status, payload = self.open()
-        elif url == SESSION_URL and method == "GET":
-            status, payload = self.snapshot()
         elif url == TOKEN_URL:
             status, payload, *rest = (
                 self.tokens.pop(0)() if self.tokens else (200, {"pamToken": "fresh", "ttlMinutes": 60})
@@ -183,8 +169,9 @@ class Backend:
     def calls(self, url: str, method: Optional[str] = None) -> List[Dict[str, Any]]:
         return [r for r in self.requests if r["url"] == url and method in (None, r["method"])]
 
-    def beacons(self, beacon: Optional[str] = None) -> List[Dict[str, Any]]:
-        return [r for r in self.calls(BEACON_URL) if beacon in (None, r["body"]["beacon"])]
+    def session_calls(self) -> List[Dict[str, Any]]:
+        """Every call but the open: the new wire's caller asks the backend for tokens only."""
+        return [r for r in self.requests if r["url"] != OPEN_URL]
 
 
 # -- fake PubNub -------------------------------------------------------------------------
@@ -336,12 +323,11 @@ class Harness:
         monkeypatch.setattr(
             client_module, "_default_timing", lambda: (self.scheduler, self.scheduler.clock)
         )
-        monkeypatch.setattr(session_module, "SESSION_CLOSE_TIMEOUT_S", 0.2)
-        monkeypatch.setattr(http_module, "SNAPSHOT_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(session_module, "SESSION_CLOSE_SETTLE_S", 0.2)
 
     def _create_pubnub(self, **kwargs: Any) -> FakePubNub:
-        assert kwargs["subscribe_retry_unbounded"] is True
         fake = FakePubNub(kwargs["user_id"])
+        fake.options = kwargs
         self.pubnubs.append(fake)
         return fake
 
@@ -378,7 +364,8 @@ class Harness:
         self.pn.deliver("provider-uuid", message, TT_BASE + self.provider_seq)
 
     def from_backend(self, **fields: Any) -> None:
-        message = {"protocolVersion": "2026-05-01", "sessionId": "ses1", "seq": 0, **fields}
+        """The backend's session_end carries no seq or protocolVersion."""
+        message = {"type": "session_end", "sessionId": "ses1", "ts": 1, **fields}
         self.pn.deliver("backend-uuid", message)
 
     def opening(self, client: BlocksClient, **options: Any) -> "Future[Any]":
@@ -393,9 +380,17 @@ class Harness:
         opening = self.opening(client or self.client(), **options)
         pn = self.subscribed(expected)
         pn.connect()
-        wait_until(lambda: "session_open" in pn.types())
+        # The History read at open, which a session_ready published before the subscription
+        # would come from.
+        wait_until(lambda: bool(pn.history_calls))
         self.from_provider(type="session_ready")
-        return opening.result(timeout=2)
+        session = opening.result(timeout=2)
+        # The History read at open is done, so a test sees only the reads it causes.
+        wait_until(
+            lambda: not any(t.name == "blocks-session-catch-up" for t in threading.enumerate())
+        )
+        pn.history_calls.clear()
+        return session
 
     def send(self, session: Any, text: str = "hi") -> Tuple[Any, str]:
         exchange = session.send(text)
@@ -420,7 +415,7 @@ def error_of(future: "Future[Any]", timeout: float = 2) -> BaseException:
 
 
 class TestOpenSession:
-    def test_opens_connects_as_the_issued_uuid_and_publishes_session_open_once_connected(
+    def test_opens_connects_as_the_issued_uuid_and_publishes_nothing_before_the_instance_is_ready(
         self, h: Harness
     ) -> None:
         opening = h.opening(h.client(), idempotency_key="k1")
@@ -435,22 +430,46 @@ class TestOpenSession:
         assert pn.tokens == ["pam-token"]
         assert pn.subscribes == [["sess.rt1.ses1"]]
 
+        assert pn.options["subscribe_retry_unbounded"] is True
         pn.connect()
-        wait_until(lambda: bool(pn.published) and bool(h.backend.beacons("opened")))
-        [publish] = pn.published
-        assert publish["after_connect"] is True
-        assert publish["channel"] == "sess.rt1.ses1"
-        assert publish["should_store"] is True
-        assert publish["meta"] == {"sessionId": "ses1", "protocolVersion": "2026-05-01"}
-        assert publish["message"]["type"] == "session_open"
-        assert publish["message"]["seq"] == 1
-        assert "exchange" not in publish["message"]
+        wait_until(lambda: bool(pn.history_calls))
+        assert pn.history_calls[0]["channels"] == ["sess.rt1.ses1"]
+        assert pn.published == []
         assert not opening.done()
 
         h.from_provider(type="session_ready")
         session = opening.result(timeout=2)
         assert session.session_id == "ses1"
         assert session.state == "ready"
+        assert pn.published == []
+        assert h.backend.session_calls() == []
+
+    def test_opens_on_a_session_ready_published_before_the_subscription_connected(
+        self, h: Harness
+    ) -> None:
+        opening = h.opening(h.client())
+        pn = h.subscribed()
+        pn.history_impl = history_of([history_item(1, type="session_ready")])
+
+        pn.connect()
+
+        assert opening.result(timeout=2).state == "ready"
+
+    def test_still_opens_on_a_live_session_ready_when_the_history_read_at_open_fails(
+        self, h: Harness
+    ) -> None:
+        opening = h.opening(h.client())
+        pn = h.subscribed()
+
+        def fail(_: Dict[str, Any]) -> List[Any]:
+            raise RuntimeError("history down")
+
+        pn.history_impl = fail
+        pn.connect()
+        wait_until(lambda: bool(pn.history_calls))
+        h.from_provider(type="session_ready")
+
+        assert opening.result(timeout=2).state == "ready"
 
     @pytest.mark.parametrize(
         "status,code,error_class",
@@ -458,7 +477,8 @@ class TestOpenSession:
             (404, "SESSIONS_DISABLED", SessionsDisabledError),
             (422, "SESSION_PAID_AGENT_UNSUPPORTED", SessionPaidAgentError),
             (503, "SESSION_NO_ROUTE", SessionNoRouteError),
-            (503, "SESSION_AGENT_BUSY", SessionAgentBusyError),
+            (422, "SESSION_E2E_UNSUPPORTED", SessionError),
+            (422, "SESSION_MANAGED_UNSUPPORTED", SessionError),
         ],
     )
     def test_raises_a_refusal_as_its_typed_session_error(
@@ -479,15 +499,31 @@ class TestOpenSession:
         opening = h.opening(h.client())
         pn = h.subscribed()
         pn.connect()
-        wait_until(lambda: bool(pn.published))
+        wait_until(lambda: bool(pn.history_calls))
 
-        h.from_backend(type="session_failed", error="provider_at_capacity")
+        h.from_provider(type="session_end", state="failed", reason="provider_at_capacity")
 
         err = error_of(opening)
         assert isinstance(err, SessionFailedError)
         assert err.code == "provider_at_capacity"
         wait_until(lambda: pn.stops == 1)
-        assert pn.types() == ["session_open"]
+        assert pn.types() == []
+
+    def test_raises_the_real_failure_when_the_session_fails_as_it_becomes_ready(
+        self, h: Harness
+    ) -> None:
+        opening = h.opening(h.client())
+        pn = h.subscribed()
+        pn.history_impl = history_of(
+            [
+                history_item(1, type="session_ready"),
+                history_item(2, type="session_end", state="failed", reason="provider_error"),
+            ]
+        )
+        pn.connect()
+
+        err = error_of(opening)
+        assert isinstance(err, SessionFailedError) and err.code == "provider_error"
 
     def test_cancels_the_session_when_the_provider_is_not_ready_in_time(self, h: Harness) -> None:
         opening = h.opening(h.client(), ready_timeout=0.1)
@@ -497,7 +533,7 @@ class TestOpenSession:
         assert isinstance(err, SessionError) and err.code == "session_canceled"
         assert "not ready within 0.1 s" in str(err)
         wait_until(lambda: h.pn.stops == 1)
-        assert h.pn.types() == ["session_open", "session_close"]
+        assert h.pn.types() == ["session_close"]
 
     def test_accepts_ready_timeout_at_its_two_minute_ceiling(self, h: Harness) -> None:
         client = h.client()
@@ -549,7 +585,7 @@ class TestOpenSession:
         assert raised.value.code == "session_canceled"
         assert h.backend.calls(OPEN_URL) == []
 
-    def test_gives_up_on_an_open_whose_session_open_publish_never_completes(
+    def test_lets_go_of_an_unready_open_whose_session_close_never_publishes(
         self, h: Harness
     ) -> None:
         stalled = threading.Event()
@@ -560,10 +596,49 @@ class TestOpenSession:
 
         err = error_of(opening)
         assert "not ready within" in str(err)
+        wait_until(lambda: pn.types() == ["session_close"])
         assert pn.stops == 0
-        # session_close queues behind the stalled publish, so close ends once its bound passes.
+        # The close publish is bounded, so the session lets go once its bound passes.
         wait_until(lambda: pn.stops == 1)
         stalled.set()
+
+    def test_closes_a_session_that_sends_nothing_once_idle_timeout_passes(
+        self, h: Harness
+    ) -> None:
+        session = h.open_ready(idle_timeout=5)
+
+        h.scheduler.advance(4_999)
+        assert h.pn.types() == []
+        h.scheduler.advance(1)
+
+        wait_until(lambda: h.pn.types() == ["session_close"])
+        h.from_provider(type="session_end", state="closed", reason="consumer_closed")
+        wait_until(lambda: session.state == "closed")
+
+    def test_closes_a_session_idle_past_idle_timeout_counting_from_its_last_outcome(
+        self, h: Harness
+    ) -> None:
+        session = h.open_ready(idle_timeout=5)
+        h.scheduler.advance(4_000)
+        exchange, exchange_id = h.send(session)
+        h.scheduler.advance(10_000)
+        assert h.pn.types() == ["exchange"]
+
+        h.from_provider(type="exchange_outcome", exchangeId=exchange_id, state="completed")
+        exchange.wait_for_outcome(2)
+        h.scheduler.advance(4_999)
+        assert h.pn.types() == ["exchange"]
+        h.scheduler.advance(1)
+
+        wait_until(lambda: h.pn.types() == ["exchange", "session_close"])
+
+    @pytest.mark.parametrize("idle_timeout", [0, -1, 30 * 24 * 3600 + 1, float("inf"), True])
+    def test_refuses_an_invalid_idle_timeout_before_asking_the_backend(
+        self, h: Harness, idle_timeout: Any
+    ) -> None:
+        with pytest.raises(ValueError, match="idle_timeout"):
+            h.client().open_session("echo-agent", idle_timeout=idle_timeout)
+        assert h.backend.requests == []
 
     def test_keeps_the_sdk_credential_when_a_caller_header_differs_only_in_case(
         self, h: Harness
@@ -602,6 +677,92 @@ class TestOpenSession:
             )
 
 
+# -- an open every instance is too full to take -------------------------------------------
+
+
+BUSY: Answer = (503, {"error": "busy", "code": "SESSION_AGENT_BUSY"})
+
+
+class TestBusyOpen:
+    @pytest.fixture(autouse=True)
+    def no_jitter(self, monkeypatch: pytest.MonkeyPatch) -> List[float]:
+        waits: List[float] = []
+        monkeypatch.setattr(client_module.random, "random", lambda: 0.5)
+        monkeypatch.setattr(
+            client_module.BlocksClient, "_sleep_unless_destroyed", lambda _self, s: waits.append(s)
+        )
+        return waits
+
+    def test_retries_after_about_1_2_and_4_s_then_raises_session_agent_busy(
+        self, h: Harness, no_jitter: List[float]
+    ) -> None:
+        h.backend.open = lambda: BUSY
+
+        with pytest.raises(SessionAgentBusyError):
+            h.client().open_session("echo-agent")
+
+        assert no_jitter == [1.0, 2.0, 4.0]
+        assert len(h.backend.calls(OPEN_URL)) == 4
+        assert h.pubnubs == []
+
+    def test_opens_once_an_instance_has_room(self, h: Harness) -> None:
+        answers = [BUSY, BUSY, (201, OPENED)]
+        h.backend.open = lambda: answers.pop(0)
+
+        session = h.open_ready()
+
+        assert session.state == "ready"
+        assert len(h.backend.calls(OPEN_URL)) == 3
+
+    def test_does_not_wait_past_the_ready_deadline_for_another_try(
+        self, h: Harness, no_jitter: List[float]
+    ) -> None:
+        h.backend.open = lambda: BUSY
+
+        with pytest.raises(SessionAgentBusyError):
+            h.client().open_session("echo-agent", ready_timeout=1.5)
+
+        assert no_jitter == [1.0]
+        assert len(h.backend.calls(OPEN_URL)) == 2
+
+
+class TestBusyOpenWaits:
+    """Real backoff waits, scaled down, with no jitter."""
+
+    @pytest.fixture(autouse=True)
+    def short_delays(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(client_module.random, "random", lambda: 0.5)
+        monkeypatch.setattr(client_module, "OPEN_BUSY_DELAYS_S", (0.1, 0.2, 0.4))
+
+    def test_counts_each_wait_against_the_ready_deadline(self, h: Harness) -> None:
+        h.backend.open = lambda: BUSY
+
+        started = time.monotonic()
+        with pytest.raises(SessionAgentBusyError):
+            h.client().open_session("echo-agent", ready_timeout=0.45)
+
+        # Asked at 0, 0.1 and 0.3 s; the 0.4 s wait would end past the deadline.
+        assert len(h.backend.calls(OPEN_URL)) == 3
+        assert time.monotonic() - started < 0.45
+
+    def test_destroy_ends_a_wait_at_once_with_session_canceled(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(client_module, "OPEN_BUSY_DELAYS_S", (30.0,))
+        h.backend.open = lambda: BUSY
+        client = h.client()
+        opening = h.opening(client, ready_timeout=60)
+        wait_until(lambda: len(h.backend.calls(OPEN_URL)) == 1)
+        time.sleep(0.05)
+
+        started = time.monotonic()
+        client.destroy()
+
+        assert getattr(error_of(opening), "code", None) == "session_canceled"
+        assert time.monotonic() - started < 1
+        assert len(h.backend.calls(OPEN_URL)) == 1
+
+
 # -- idempotent open ---------------------------------------------------------------------
 
 
@@ -623,7 +784,6 @@ class TestReplayedOpen:
             assert raised.value.code == "session_already_open"
 
         assert h.pubnubs == []
-        assert h.backend.beacons() == []
         assert len(h.backend.calls(OPEN_URL)) == 2
 
     def test_refuses_a_second_open_under_a_key_while_its_session_is_held_here(
@@ -636,7 +796,7 @@ class TestReplayedOpen:
         with pytest.raises(SessionError, match="already names a session"):
             client.open_session("echo-agent", idempotency_key="k1")
         h.pn.connect()
-        wait_until(lambda: bool(h.pn.published))
+        wait_until(lambda: bool(h.pn.history_calls))
         h.from_provider(type="session_ready")
         session = first.result(timeout=2)
         with pytest.raises(SessionError, match="already names a session"):
@@ -645,7 +805,7 @@ class TestReplayedOpen:
 
         closing = spawn(session.close)
         wait_until(lambda: "session_close" in h.pn.types())
-        h.from_provider(type="session_closed", reason="consumer_closed")
+        h.from_provider(type="session_end", state="closed", reason="consumer_closed")
         closing.result(timeout=2)
         again = h.opening(client, idempotency_key="k1")
         wait_until(lambda: len(h.backend.calls(OPEN_URL)) == 2)
@@ -698,7 +858,13 @@ class TestReplayedOpen:
             client.open_session("echo-agent", idempotency_key="k1")
         assert raised.value.code == "session_already_open"
         answer((201, OPENED))
-        wait_until(lambda: bool(h.backend.beacons("closed")))
+        # The abandoned open's close goes on its channel, from a client made for that one publish.
+        wait_until(lambda: len(h.pubnubs) == 1 and h.pn.types() == ["session_close"])
+        assert h.pn.user_id == "consumer-uuid"
+        assert h.pn.tokens == ["pam-token"]
+        assert h.pn.subscribes == []
+        assert h.pn.messages()[0]["seq"] == 1
+        wait_until(lambda: h.pn.stops == 1)
         h.backend.open = lambda: (201, OPENED)
         wait_until(lambda: "k1" not in client._keys_held)
         again = h.opening(client, idempotency_key="k1")
@@ -706,7 +872,7 @@ class TestReplayedOpen:
         client.destroy()
         error_of(again)
 
-    def test_sends_no_closed_beacon_when_a_replay_answers_an_abandoned_open(
+    def test_closes_nothing_when_a_replay_answers_an_abandoned_open(
         self, h: Harness
     ) -> None:
         answer_open, answer = h.backend.deferred()
@@ -718,9 +884,9 @@ class TestReplayedOpen:
         answer((200, {**OPENED, "idempotent": True, "state": "open"}))
         wait_until(lambda: "k1" not in client._keys_held)
 
-        assert h.backend.beacons() == []
+        assert h.pubnubs == []
 
-    def test_sends_no_closed_beacon_for_a_replay_answered_as_the_client_is_destroyed(
+    def test_closes_nothing_for_a_replay_answered_as_the_client_is_destroyed(
         self, h: Harness
     ) -> None:
         client = h.client()
@@ -735,8 +901,7 @@ class TestReplayedOpen:
         with pytest.raises(SessionError) as raised:
             client.open_session("echo-agent", idempotency_key="k1")
         assert raised.value.code == "session_canceled"
-        wait_until(lambda: not any(t.name == "blocks-session-beacon" for t in threading.enumerate()))
-        assert h.backend.beacons() == []
+        assert h.pubnubs == []
 
     @pytest.mark.parametrize(
         "fields",
@@ -761,7 +926,6 @@ class TestReplayedOpen:
         session = h.open_ready(idempotency_key="k1")
 
         assert session.state == "ready"
-        assert "session_open" in h.pn.types()
 
     def test_refuses_call_on_a_replay_of_a_ready_session_sending_nothing(self, h: Harness) -> None:
         h.backend.open = replayed("ready")
@@ -781,8 +945,8 @@ class TestExchanges:
     ) -> None:
         session = h.open_ready()
         exchange, exchange_id = h.send(session, "hello")
-        sent = h.pn.messages()[1]
-        assert sent["type"] == "exchange" and sent["seq"] == 2
+        sent = h.pn.messages()[0]
+        assert sent["type"] == "exchange" and sent["seq"] == 1
         assert sent["requestParts"] == [{"partId": "text", "text": "hello"}]
 
         progress: List[Any] = []
@@ -837,7 +1001,7 @@ class TestExchanges:
     ) -> None:
         session = h.open_ready()
         exchanges = [session.send(f"m{i}") for i in range(8)]
-        wait_until(lambda: len(h.pn.published) == 9)
+        wait_until(lambda: len(h.pn.published) == 8)
 
         with pytest.raises(SessionBackpressureError):
             session.send("refused")
@@ -845,28 +1009,27 @@ class TestExchanges:
         h.from_provider(type="exchange_outcome", exchangeId=exchanges[0].exchange_id, state="completed")
         session.send("m8")
         # Publishes go out in order, so the refused one would have gone out before this.
-        wait_until(lambda: len(h.pn.published) == 10)
+        wait_until(lambda: len(h.pn.published) == 9)
         assert h.pn.messages()[-1]["requestParts"] == [{"partId": "text", "text": "m8"}]
 
     def test_settles_an_unsettled_exchange_canceled_when_close_completes(self, h: Harness) -> None:
         session = h.open_ready()
         exchange = session.send("hello")
-        wait_until(lambda: len(h.pn.published) == 2)
+        wait_until(lambda: len(h.pn.published) == 1)
         publishing = threading.Event()
         h.pn.publish_impl = lambda _: publishing.wait(2)
         closing = spawn(session.close)
         wait_until(lambda: "session_close" in h.pn.types())
         # Closing from the moment the close is asked for, before session_close is out.
         assert session.state == "closing"
-        assert h.pn.messages()[-1]["seq"] == 3
+        assert h.pn.messages()[-1]["seq"] == 2
         publishing.set()
 
-        h.from_provider(type="session_closed", reason="consumer_closed")
+        h.from_provider(type="session_end", state="closed", reason="consumer_closed")
         closing.result(timeout=2)
         assert exchange.wait_for_outcome(1).state == "canceled"
         assert session.state == "closed"
         assert h.pn.stops == 1
-        wait_until(lambda: bool(h.backend.beacons("closed")))
         session.close()
         assert h.pn.types().count("session_close") == 1
 
@@ -878,7 +1041,7 @@ class TestExchanges:
         with pytest.raises(SessionError) as raised:
             session.send("late")
         assert raised.value.code == "session_not_ready"
-        assert h.pn.types() == ["session_open", "session_close"]
+        assert h.pn.types() == ["session_close"]
 
     def test_a_state_callback_that_closes_again_publishes_one_session_close(
         self, h: Harness
@@ -888,7 +1051,7 @@ class TestExchanges:
 
         closing = spawn(session.close)
         wait_until(lambda: "session_close" in h.pn.types())
-        h.from_provider(type="session_closed", reason="consumer_closed")
+        h.from_provider(type="session_end", state="closed", reason="consumer_closed")
         closing.result(timeout=2)
 
         assert h.pn.types().count("session_close") == 1
@@ -899,19 +1062,19 @@ class TestExchanges:
         session = h.open_ready()
         exchange, exchange_id = h.send(session)
         exchange.on_progress(lambda _: session.close())
-        monkeypatch.setattr(session_module, "SESSION_CLOSE_TIMEOUT_S", 5.0)
+        monkeypatch.setattr(session_module, "SESSION_CLOSE_SETTLE_S", 5.0)
 
         started = time.monotonic()
         h.from_provider(type="exchange_progress", exchangeId=exchange_id, message="bye")
         assert time.monotonic() - started < 1
 
-        # Back on this thread at once, so session_closed can still be delivered.
+        # Back on this thread at once, so session_end can still be delivered.
         wait_until(lambda: "session_close" in h.pn.types())
-        h.from_provider(type="session_closed", reason="consumer_closed")
+        h.from_provider(type="session_end", state="closed", reason="consumer_closed")
         session.close()
         assert session.state == "closed"
 
-    def test_ends_the_session_locally_when_session_closed_does_not_arrive(self, h: Harness) -> None:
+    def test_ends_the_session_locally_when_the_instances_session_end_does_not_arrive(self, h: Harness) -> None:
         session = h.open_ready()
 
         session.close()
@@ -925,8 +1088,8 @@ class TestExchanges:
         session.on_state_change(states.append)
         exchange = session.send("hello")
 
-        h.from_backend(type="session_failed", error="route_lost")
-        h.from_backend(type="session_failed", error="route_lost")
+        h.from_backend(state="failed", reason="route_lost")
+        h.from_backend(state="failed", reason="route_lost")
 
         assert states == ["failed"]
         outcome = exchange.wait_for_outcome(1)
@@ -941,7 +1104,7 @@ class TestExchanges:
         track = session._receiver.track_exchange
 
         def fail_first(exchange_id: str) -> None:
-            h.from_backend(type="session_failed", error="route_lost")
+            h.from_backend(state="failed", reason="route_lost")
             track(exchange_id)
 
         session._receiver.track_exchange = fail_first
@@ -949,7 +1112,7 @@ class TestExchanges:
         outcome = session.send("hello").wait_for_outcome(1)
 
         assert (outcome.state, outcome.error) == ("failed", "route_lost")
-        assert h.pn.types() == ["session_open"]
+        assert h.pn.types() == []
 
 
     def test_does_not_publish_an_exchange_sent_as_the_session_closes(self, h: Harness) -> None:
@@ -966,29 +1129,110 @@ class TestExchanges:
         outcome = session.send("hello").wait_for_outcome(2)
 
         assert outcome.state == "canceled"
-        assert h.pn.types() == ["session_open", "session_close"]
+        assert h.pn.types() == ["session_close"]
+
+
+    def test_ignores_a_session_end_published_by_anyone_but_the_instance_or_backend(
+        self, h: Harness
+    ) -> None:
+        session = h.open_ready()
+        spoofed = {
+            "type": "session_end", "sessionId": "ses1", "seq": 2, "state": "failed", "reason": "x"
+        }
+        for publisher in ("consumer-uuid", "stranger-uuid"):
+            h.pn.deliver(publisher, spoofed, TT_BASE + 2)
+        assert session.state == "ready"
+
+        h.from_provider(type="session_end", state="closed", reason="provider_closed")
+
+        assert session.state == "closed"
+
+    def test_ignores_a_managed_wire_ending_on_a_provider_served_session(self, h: Harness) -> None:
+        session = h.open_ready()
+
+        h.pn.deliver(
+            "backend-uuid",
+            {"type": "session_failed", "sessionId": "ses1", "seq": 0, "error": "route_lost"},
+        )
+        h.from_provider(type="session_closed", reason="provider_closed")
+        assert session.state == "ready"
+
+        h.from_backend(state="failed", reason="route_lost")
+        assert session.state == "failed"
+
+    def test_continues_after_the_seqs_an_earlier_holder_of_its_creator_id_published(
+        self, h: Harness
+    ) -> None:
+        h.backend.open = lambda: (200, {**OPENED, "idempotent": True, "state": "open"})
+        opening = h.opening(h.client(), idempotency_key="k")
+        pn = h.subscribed()
+        pn.history_impl = history_of(
+            [
+                history_item(1, uuid="provider-uuid", type="session_ready"),
+                history_item(3, uuid="consumer-uuid", type="exchange", exchangeId="e1", requestParts=[]),
+            ]
+        )
+        pn.connect()
+        session = opening.result(timeout=2)
+
+        session.send("next")
+
+        wait_until(lambda: bool(pn.published))
+        assert pn.messages()[0]["seq"] == 4
+
+    def test_waits_for_the_history_read_before_sending_on_a_reopened_session(
+        self, h: Harness
+    ) -> None:
+        h.backend.open = lambda: (200, {**OPENED, "idempotent": True, "state": "open"})
+        opening = h.opening(h.client(), idempotency_key="k")
+        pn = h.subscribed()
+        reading = threading.Event()
+        answer = threading.Event()
+        earlier = history_of(
+            [history_item(3, uuid="consumer-uuid", type="exchange", exchangeId="e1", requestParts=[])]
+        )
+
+        def slow_history(params: Dict[str, Any]) -> List[Any]:
+            reading.set()
+            answer.wait(2)
+            return earlier(params)
+
+        pn.history_impl = slow_history
+        pn.connect()
+        assert reading.wait(2)
+        h.from_provider(type="session_ready")
+        time.sleep(0.05)
+        assert not opening.done()
+
+        answer.set()
+        session = opening.result(timeout=2)
+        session.send("next")
+
+        wait_until(lambda: bool(pn.published))
+        assert pn.messages()[0]["seq"] == 4
 
 
 # -- call --------------------------------------------------------------------------------
 
 
 class TestCall:
-    def test_sends_the_input_with_session_open_returns_the_outcome_and_closes(
+    def test_sends_the_input_as_the_first_exchange_once_ready_returns_the_outcome_and_closes(
         self, h: Harness
     ) -> None:
         calling = spawn(lambda: h.client().call("echo-agent", "hi"))
         pn = h.subscribed()
         pn.connect()
-        wait_until(lambda: bool(pn.published))
-        open_message = pn.messages()[0]
-        inline = open_message["exchange"]
-        assert open_message["type"] == "session_open"
-        assert inline["requestParts"] == [{"partId": "text", "text": "hi"}]
+        wait_until(lambda: bool(pn.history_calls))
+        assert pn.published == []
 
         h.from_provider(type="session_ready")
+        wait_until(lambda: bool(pn.published))
+        inline = pn.messages()[0]
+        assert (inline["type"], inline["seq"]) == ("exchange", 1)
+        assert inline["requestParts"] == [{"partId": "text", "text": "hi"}]
         h.from_provider(type="exchange_outcome", exchangeId=inline["exchangeId"], state="completed")
         wait_until(lambda: "session_close" in pn.types())
-        h.from_provider(type="session_closed", reason="consumer_closed")
+        h.from_provider(type="session_end", state="closed", reason="consumer_closed")
 
         outcome = calling.result(timeout=2)
         assert (outcome.exchange_id, outcome.state, outcome.artifacts) == (
@@ -996,8 +1240,9 @@ class TestCall:
             "completed",
             [],
         )
-        assert pn.types() == ["session_open", "session_close"]
+        assert pn.types() == ["exchange", "session_close"]
         assert pn.stops == 1
+        assert h.backend.session_calls() == []
 
     def test_rejects_input_it_cannot_send_before_opening_anything(self, h: Harness) -> None:
         with pytest.raises(TypeError):
@@ -1016,7 +1261,7 @@ class TestDestroy:
         opening = h.opening(client)
         pn = h.subscribed()
         pn.connect()
-        wait_until(lambda: bool(pn.published))
+        wait_until(lambda: bool(pn.history_calls))
         pn.publish_impl = lambda _: stalled.wait()
 
         client.destroy()
@@ -1026,7 +1271,9 @@ class TestDestroy:
         assert getattr(error_of(opening), "code", None) == "session_canceled"
         stalled.set()
 
-    def test_ends_a_session_still_subscribing_publishing_nothing(self, h: Harness) -> None:
+    def test_closes_a_session_still_subscribing_so_the_instance_frees_its_seat(
+        self, h: Harness
+    ) -> None:
         client = h.client()
         opening = h.opening(client)
         pn = h.subscribed()
@@ -1034,8 +1281,9 @@ class TestDestroy:
         client.destroy()
 
         assert getattr(error_of(opening), "code", None) == "session_canceled"
-        wait_until(lambda: pn.stops == 1 and len(h.backend.beacons("closed")) == 1)
-        assert pn.published == []
+        wait_until(lambda: pn.stops == 1)
+        assert pn.types() == ["session_close"]
+        assert h.backend.session_calls() == []
 
     def test_ends_a_session_whose_open_request_is_still_in_flight(self, h: Harness) -> None:
         answer_open, answer = h.backend.deferred()
@@ -1048,8 +1296,10 @@ class TestDestroy:
         answer((201, OPENED))
 
         assert getattr(error_of(opening), "code", None) == "session_canceled"
-        wait_until(lambda: len(h.backend.beacons("closed")) == 1)
-        assert h.pubnubs == []
+        # Closed on its channel, from a client made for that one publish.
+        wait_until(lambda: len(h.pubnubs) == 1 and h.pn.stops == 1)
+        assert h.pn.types() == ["session_close"]
+        assert h.pn.subscribes == []
         with pytest.raises(SessionError) as raised:
             client.open_session("echo-agent")
         assert raised.value.code == "session_canceled"
@@ -1062,7 +1312,7 @@ class TestDestroy:
         opening = h.opening(client)
         pn = h.subscribed()
         pn.connect()
-        wait_until(lambda: bool(pn.published))
+        wait_until(lambda: bool(pn.history_calls))
         close_may_start = threading.Event()
         close = session_module.Session.close
 
@@ -1077,29 +1327,6 @@ class TestDestroy:
 
         assert getattr(error_of(opening), "code", None) == "session_canceled"
         close_may_start.set()
-
-    def test_publishes_no_session_open_once_destroy_has_asked_to_close(self, h: Harness) -> None:
-        client = h.client()
-        opening = h.opening(client)
-        pn = h.subscribed()
-        [session] = list(client._sessions)
-        terminate = session._receiver.terminate
-        closing = threading.Event()
-        close_may_finish = threading.Event()
-
-        def gated_terminate(*args: Any) -> None:
-            closing.set()
-            close_may_finish.wait(2)
-            terminate(*args)
-
-        session._receiver.terminate = gated_terminate
-        client.destroy()
-        closing.wait(2)
-        pn.connect()
-
-        assert getattr(error_of(opening, timeout=1), "code", None) == "session_canceled"
-        assert pn.published == []
-        close_may_finish.set()
 
     def test_sets_up_nothing_for_a_session_destroyed_before_it_subscribes(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch
@@ -1136,16 +1363,16 @@ class TestTransportFailures:
         h.pn.publish_impl = lambda _: stalled.wait()
         session.send("stalled")
         queued = session.send("queued")
-        wait_until(lambda: len(h.pn.published) == 2)
+        wait_until(lambda: len(h.pn.published) == 1)
 
-        h.from_backend(type="session_failed", error="route_lost")
+        h.from_backend(state="failed", reason="route_lost")
         wait_until(lambda: h.pn.stops == 1)
         stalled.set()
 
         assert queued.wait_for_outcome(1).state == "failed"
         session._publisher.join(1)
         assert not session._publisher.is_alive()
-        assert len(h.pn.published) == 2
+        assert len(h.pn.published) == 1
 
     def test_publishes_nothing_more_once_terminal_though_a_callback_delays_the_release(
         self, h: Harness
@@ -1157,9 +1384,9 @@ class TestTransportFailures:
         h.pn.publish_impl = lambda _: stalled.wait(2)
         session.send("stalled")
         queued = session.send("queued")
-        wait_until(lambda: len(h.pn.published) == 2)
+        wait_until(lambda: len(h.pn.published) == 1)
 
-        spawn(lambda: h.from_backend(type="session_failed", error="route_lost"))
+        spawn(lambda: h.from_backend(state="failed", reason="route_lost"))
         wait_until(lambda: session.state == "failed")
         stalled.set()
         # A window for the worker to reach the queued publish while the release still waits.
@@ -1170,7 +1397,7 @@ class TestTransportFailures:
         session._publisher.join(1)
         assert not session._publisher.is_alive()
 
-        assert len(h.pn.published) == 2
+        assert len(h.pn.published) == 1
 
     def test_publishes_no_queued_exchange_while_a_held_artifact_is_handed_over(
         self, h: Harness, caplog: pytest.LogCaptureFixture
@@ -1189,12 +1416,12 @@ class TestTransportFailures:
         h.pn.publish_impl = lambda _: stalled.wait(2)
         session.send("stalled")
         session.send("queued")
-        wait_until(lambda: len(h.pn.published) == 3)
+        wait_until(lambda: len(h.pn.published) == 2)
         # Held behind the missing seq 2, so it is handed over while the session ends.
         h.provider_seq = 2
         h.from_provider(type="exchange_artifact", exchangeId=exchange_id, artifactRef=INLINE)
 
-        spawn(lambda: h.from_backend(type="session_closed", reason="idle_timeout"))
+        spawn(lambda: h.from_backend(state="closed", reason="idle_timeout"))
         in_callback.wait(2)
         stalled.set()
         # The worker refuses the queued exchange; settling it then waits on the held callback.
@@ -1204,7 +1431,7 @@ class TestTransportFailures:
         session._publisher.join(1)
         assert not session._publisher.is_alive()
 
-        assert [m["message"].get("requestParts") for m in h.pn.published[1:]] == [
+        assert [m["message"].get("requestParts") for m in h.pn.published] == [
             [{"partId": "text", "text": "hi"}],
             [{"partId": "text", "text": "stalled"}],
         ]
@@ -1508,78 +1735,6 @@ class TestRecovery:
         # From session_ready, the last message before the gap, not the progress held behind it.
         assert h.pn.history_calls[0]["end"] == TT_BASE + 1
 
-    def test_settles_from_the_backend_record_after_a_reconnect(self, h: Harness) -> None:
-        session = h.open_ready()
-        exchange, exchange_id = h.send(session)
-        h.backend.snapshot = lambda: (
-            200,
-            {
-                "sessionId": "ses1",
-                "state": "ready",
-                "exchanges": [
-                    {"exchangeId": exchange_id, "state": "completed", "error": None, "artifactRefs": []}
-                ],
-            },
-        )
-
-        h.pn.status("PNReconnectedCategory")
-
-        assert exchange.wait_for_outcome(2).state == "completed"
-        assert h.pn.history_calls
-
-    def test_still_settles_from_the_backend_record_when_history_fails(self, h: Harness) -> None:
-        session = h.open_ready()
-        exchange, exchange_id = h.send(session)
-
-        def unavailable(_: Any) -> List[Any]:
-            raise RuntimeError("history 503")
-
-        h.pn.history_impl = unavailable
-        h.backend.snapshot = lambda: (
-            200,
-            {
-                "sessionId": "ses1",
-                "state": "ready",
-                "exchanges": [
-                    {"exchangeId": exchange_id, "state": "completed", "error": None, "artifactRefs": []}
-                ],
-            },
-        )
-
-        session.recover()
-
-        assert exchange.wait_for_outcome(1).state == "completed"
-
-    def test_holds_a_live_terminal_notice_that_arrives_during_the_snapshot_read(
-        self, h: Harness
-    ) -> None:
-        session = h.open_ready()
-        exchange, exchange_id = h.send(session)
-        answer_snapshot, answer = h.backend.deferred()
-        h.backend.snapshot = answer_snapshot
-
-        recovering = spawn(session.recover)
-        wait_until(lambda: bool(h.backend.calls(SESSION_URL, "GET")))
-        h.from_backend(type="session_closed", reason="idle_timeout")
-        assert session.state == "ready"
-        answer(
-            (
-                200,
-                {
-                    "sessionId": "ses1",
-                    "state": "closed",
-                    "reason": "idle_timeout",
-                    "exchanges": [
-                        {"exchangeId": exchange_id, "state": "completed", "error": None, "artifactRefs": []}
-                    ],
-                },
-            )
-        )
-        recovering.result(timeout=2)
-
-        assert exchange.wait_for_outcome(1).state == "completed"
-        assert session.state == "closed"
-
     def test_replays_history_in_full_before_a_live_terminal_notice_during_recovery(
         self, h: Harness
     ) -> None:
@@ -1597,11 +1752,10 @@ class TestRecovery:
             ]
 
         h.pn.history_impl = history
-        h.backend.snapshot = lambda: (200, {"sessionId": "ses1", "state": "closed", "exchanges": []})
 
         recovering = spawn(session.recover)
         replaying.wait(2)
-        h.from_backend(type="session_closed", reason="idle_timeout")
+        h.from_backend(state="closed", reason="idle_timeout")
         resume.set()
         recovering.result(timeout=2)
 
@@ -1625,15 +1779,14 @@ class TestRecovery:
         self, h: Harness
     ) -> None:
         session = h.open_ready()
-        answer_snapshot, answer = h.backend.deferred()
-        h.backend.snapshot = answer_snapshot
+        resume = threading.Event()
+        h.pn.history_impl = lambda _: resume.wait(2) and []
 
         first = spawn(session.recover)
-        wait_until(lambda: bool(h.backend.calls(SESSION_URL, "GET")))
+        wait_until(lambda: bool(h.pn.history_calls))
         h.from_provider(type="exchange_progress", exchangeId="x", message="live")
-        answer((200, {"sessionId": "ses1", "state": "ready", "exchanges": []}))
+        resume.set()
         first.result(timeout=2)
-        h.backend.snapshot = lambda: (200, {"sessionId": "ses1", "state": "ready", "exchanges": []})
         session.recover()
 
         assert [c["end"] for c in h.pn.history_calls] == [TT_BASE + 1, TT_BASE + 2]
@@ -1683,69 +1836,65 @@ class TestRecovery:
         assert seen == [m.message["message"] for m in progress]
         assert exchange.wait_for_outcome(1).state == "completed"
 
-    def test_stops_after_ten_history_pages(self, h: Harness) -> None:
-        session = h.open_ready()
-        _, exchange_id = h.send(session)
-        h.pn.history_impl = history_of(
-            [
-                history_item(i, type="exchange_progress", exchangeId=exchange_id, message="p")
-                for i in range(2, 1502)
-            ]
-        )
-
-        session.recover()
-
-        assert len(h.pn.history_calls) == 10
-
-    def test_raises_both_errors_when_history_and_the_snapshot_both_fail(self, h: Harness) -> None:
-        session = h.open_ready()
-
-        def unavailable(_: Any) -> List[Any]:
-            raise RuntimeError("history 503")
-
-        h.pn.history_impl = unavailable
-        h.backend.snapshot = lambda: (500, {"error": "boom"})
-
-        with pytest.raises(SessionRecoveryError, match="history 503") as raised:
-            session.recover()
-        assert len(raised.value.errors) == 2
-
-    def test_counts_a_snapshot_of_another_session_as_a_failed_read(self, h: Harness) -> None:
-        session = h.open_ready()
-
-        def unavailable(_: Any) -> List[Any]:
-            raise RuntimeError("history 503")
-
-        h.pn.history_impl = unavailable
-        h.backend.snapshot = lambda: (200, {"sessionId": "ses2", "state": "ready", "exchanges": []})
-
-        with pytest.raises(SessionRecoveryError, match="another session"):
-            session.recover()
-
-    def test_delivers_an_artifact_behind_a_gap_only_history_reveals_before_the_record_settles(
+    def test_pages_back_through_a_long_gap_until_it_reaches_the_last_message_seen(
         self, h: Harness
     ) -> None:
         session = h.open_ready()
         exchange, exchange_id = h.send(session)
-        h.backend.snapshot = lambda: (
-            200,
-            {
-                "sessionId": "ses1",
-                "state": "ready",
-                "exchanges": [
-                    {"exchangeId": exchange_id, "state": "completed", "error": None, "artifactRefs": []}
-                ],
-            },
+        h.pn.history_impl = history_of(
+            [
+                history_item(i, type="exchange_progress", exchangeId=exchange_id, message=f"p{i}")
+                for i in range(2, 1502)
+            ]
         )
-        # Nothing is held live; history holds seq 3 but has lost seq 2.
-        h.pn.history_impl = lambda _: [
-            history_item(3, type="exchange_artifact", exchangeId=exchange_id, artifactRef=INLINE)
-        ]
+        seen: List[str] = []
+        exchange.on_progress(lambda p: seen.append(p.message))
 
         session.recover()
 
-        outcome = exchange.wait_for_outcome(0)
-        assert (outcome.state, outcome.artifacts) == ("completed", [INLINE])
+        assert len(h.pn.history_calls) == 16
+        assert seen == [f"p{i}" for i in range(2, 1502)]
+
+    def test_finishes_a_recovery_whose_pages_each_answer_in_time_but_together_take_longer(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(session_module, "HISTORY_PAGE_TIMEOUT_S", 0.1)
+        session = h.open_ready()
+        exchange, exchange_id = h.send(session)
+        serve = history_of(
+            [
+                *[
+                    history_item(i, type="exchange_progress", exchangeId=exchange_id, message="p")
+                    for i in range(2, 202)
+                ],
+                history_item(202, type="exchange_outcome", exchangeId=exchange_id, state="completed"),
+            ]
+        )
+
+        def slow(params: Dict[str, Any]) -> List[Any]:
+            time.sleep(0.06)
+            return serve(params)
+
+        h.pn.history_impl = slow
+
+        session.recover()
+
+        assert len(h.pn.history_calls) == 3
+        assert exchange.wait_for_outcome(1).state == "completed"
+
+    def test_raises_the_history_error_once_the_recovery_has_ended(self, h: Harness) -> None:
+        session = h.open_ready()
+
+        def unavailable(_: Any) -> List[Any]:
+            raise RuntimeError("history 503")
+
+        h.pn.history_impl = unavailable
+
+        with pytest.raises(SessionRecoveryError, match="history 503") as raised:
+            session.recover()
+        assert len(raised.value.errors) == 1
+        h.pn.history_impl = lambda _: []
+        session.recover()
 
     def test_refuses_a_send_from_an_artifact_callback_while_the_session_is_ending(
         self, h: Harness
@@ -1765,7 +1914,7 @@ class TestRecovery:
         h.provider_seq = 2
         h.from_provider(type="exchange_artifact", exchangeId=exchange_id, artifactRef=INLINE)
 
-        h.from_backend(type="session_closed", reason="idle_timeout")
+        h.from_backend(state="closed", reason="idle_timeout")
 
         assert [getattr(err, "code", None) for err in refusals] == ["session_not_ready"]
         assert h.pn.types().count("exchange") == 1
@@ -1774,7 +1923,7 @@ class TestRecovery:
     def test_refuses_a_send_from_an_artifact_released_as_a_revocation_ends_a_recovery(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(http_module, "SNAPSHOT_TIMEOUT_S", 5.0)
+        monkeypatch.setattr(session_module, "HISTORY_PAGE_TIMEOUT_S", 5.0)
         session = h.open_ready()
         exchange, exchange_id = h.send(session)
         refusals: List[BaseException] = []
@@ -1789,9 +1938,10 @@ class TestRecovery:
         # Held behind the missing seq 2 when recovery begins, so winding it down releases it.
         h.provider_seq = 2
         h.from_provider(type="exchange_artifact", exchangeId=exchange_id, artifactRef=INLINE)
-        h.backend.snapshot = h.backend.hang()
+        resume = threading.Event()
+        h.pn.history_impl = lambda _: resume.wait(5) and []
         recovering = spawn(session.recover)
-        wait_until(lambda: bool(h.backend.calls(SESSION_URL, "GET")))
+        wait_until(lambda: bool(h.pn.history_calls))
         h.backend.tokens.append(lambda: (403, {"code": "SESSION_FORBIDDEN"}))
 
         h.pn.status("PNAccessDeniedCategory")
@@ -1801,20 +1951,21 @@ class TestRecovery:
         assert [getattr(err, "code", None) for err in refusals] == ["session_not_ready"]
         assert h.pn.types().count("exchange") == 1
         assert exchange.wait_for_outcome(0).artifacts == [INLINE]
-        h.backend.release_hangs()
+        resume.set()
         recovering.result(timeout=2)
 
     def test_ends_failed_not_closed_when_close_outlasts_a_recovery_holding_a_session_failed(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Longer than close()'s wait, so the recovery is still open when close() ends locally.
-        monkeypatch.setattr(http_module, "SNAPSHOT_TIMEOUT_S", 5.0)
+        monkeypatch.setattr(session_module, "HISTORY_PAGE_TIMEOUT_S", 5.0)
         session = h.open_ready()
         exchange, _ = h.send(session)
-        h.backend.snapshot = h.backend.hang()
+        resume = threading.Event()
+        h.pn.history_impl = lambda _: resume.wait(5) and []
         recovering = spawn(session.recover)
-        wait_until(lambda: bool(h.backend.calls(SESSION_URL, "GET")))
-        h.from_backend(type="session_failed", error="route_lost")
+        wait_until(lambda: bool(h.pn.history_calls))
+        h.from_backend(state="failed", reason="route_lost")
         assert session.state == "ready"
 
         session.close()
@@ -1822,51 +1973,13 @@ class TestRecovery:
         assert session.state == "failed"
         outcome = exchange.wait_for_outcome(0)
         assert (outcome.state, outcome.error) == ("failed", "route_lost")
-        h.backend.release_hangs()
+        resume.set()
         recovering.result(timeout=2)
 
-    def test_gives_up_on_history_that_stalls_and_settles_from_the_snapshot_alone(
+    def test_stops_paging_history_once_a_page_outlasts_its_deadline(
         self, h: Harness, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(session_module, "HISTORY_TIMEOUT_S", 0.1)
-        session = h.open_ready()
-        exchange, exchange_id = h.send(session)
-        # Left unsettled by the record, so a late replay would reach its progress callback.
-        still_open, still_open_id = h.send(session)
-        late: List[Any] = []
-        still_open.on_progress(late.append)
-        stalled = threading.Event()
-
-        def history(_: Any) -> List[Any]:
-            stalled.wait(2)
-            return [
-                history_item(2, type="exchange_progress", exchangeId=still_open_id, message="late")
-            ]
-
-        h.pn.history_impl = history
-        h.backend.snapshot = lambda: (
-            200,
-            {
-                "sessionId": "ses1",
-                "state": "ready",
-                "exchanges": [
-                    {"exchangeId": exchange_id, "state": "completed", "error": None, "artifactRefs": []}
-                ],
-            },
-        )
-        started = time.monotonic()
-        session.recover()
-
-        assert time.monotonic() - started < 1
-        assert exchange.wait_for_outcome(0).state == "completed"
-        stalled.set()
-        wait_until(lambda: not any(t.name == "blocks-session-history" for t in threading.enumerate()))
-        assert late == []
-
-    def test_stops_paging_history_once_its_deadline_has_passed(
-        self, h: Harness, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(session_module, "HISTORY_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(session_module, "HISTORY_PAGE_TIMEOUT_S", 0.1)
         session = h.open_ready()
         _, exchange_id = h.send(session)
         full_page = [
@@ -1885,26 +1998,11 @@ class TestRecovery:
 
         h.pn.history_impl = history
 
-        session.recover()
+        with pytest.raises(SessionRecoveryError):
+            session.recover()
         # Once recovery has given up, the stalled page answers full, which asks for the next.
         page_may_answer.set()
         wait_until(lambda: not any(t.name == "blocks-session-history" for t in threading.enumerate()))
 
         assert not fetched_after_stall.is_set()
         assert len(h.pn.history_calls) == 1
-
-    def test_times_out_a_snapshot_whose_auth_preparation_stalls_and_applies_a_held_close(
-        self, h: Harness
-    ) -> None:
-        session = h.open_ready()
-        stalled = threading.Event()
-        h.auth.ensure_ready = stalled.wait
-
-        recovering = spawn(session.recover)
-        wait_until(lambda: bool(h.pn.history_calls))
-        h.from_backend(type="session_closed", reason="idle_timeout")
-        assert session.state == "ready"
-        recovering.result(timeout=2)
-
-        assert session.state == "closed"
-        stalled.set()

@@ -1,4 +1,4 @@
-"""Provider side of the session receive pipeline: filter, dedup, gap logging, probe echo."""
+"""Provider side of the session receive pipeline: filter, dedup, gap logging."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ _CLOSABLE = frozenset({wire.STATE_OPEN, wire.STATE_READY})
 
 @dataclass(frozen=True)
 class BackendNotice:
-    """A backend ``session_closed`` / ``session_failed``; ``detail`` is its reason or error."""
+    """A backend ending; ``detail`` is its reason or error."""
 
     state: str
     detail: Optional[str]
@@ -53,7 +53,7 @@ class ProviderReceiver:
     Unlike the consumer, the provider does not hold messages behind a ``seq`` gap: it logs
     the gap and keeps processing. A consumer ``session_close`` moves the session to
     ``closing`` and fires ``on_close_requested``; the runtime cancels the in-flight
-    exchange, publishes ``session_closed``, then calls :meth:`terminate`.
+    exchange, publishes ``session_end``, then calls :meth:`terminate`.
     """
 
     def __init__(
@@ -65,7 +65,6 @@ class ProviderReceiver:
         on_exchange: Callable[[StartedExchange], None] = noop,
         on_cancel: Callable[[str], None] = noop,
         on_close_requested: Callable[[None], None] = noop,
-        on_probe: Callable[[str], None] = noop,
         on_backend_notice: Callable[[BackendNotice], None] = noop,
     ) -> None:
         self._counterparts = counterparts
@@ -73,7 +72,6 @@ class ProviderReceiver:
         self._on_exchange = on_exchange
         self._on_cancel = on_cancel
         self._on_close_requested = on_close_requested
-        self._on_probe = on_probe
         self._on_backend_notice = on_backend_notice
         self._lock = threading.RLock()
         self._state = state
@@ -85,7 +83,7 @@ class ProviderReceiver:
             wire.SESSION_CLOSE: self._on_session_close,
             wire.SESSION_CLOSED: lambda m: self._on_notice(wire.STATE_CLOSED, m.get("reason")),
             wire.SESSION_FAILED: lambda m: self._on_notice(wire.STATE_FAILED, m.get("error")),
-            wire.ROUTE_PROBE: self._on_route_probe,
+            wire.SESSION_END: self._on_session_end,
         }
 
     @property
@@ -149,14 +147,14 @@ class ProviderReceiver:
             self._set_state(wire.STATE_CLOSING)
             invoke(self._on_close_requested, None)
 
+    def _on_session_end(self, message: Message) -> None:
+        ending = wire.session_end_of(message)
+        if ending is not None:
+            self._on_notice(*ending)
+
     def _on_notice(self, state: str, detail: Any) -> None:
         if self._is_terminal():
             return
         self._set_state(state)
         notice = BackendNotice(state, detail if isinstance(detail, str) else None)
         invoke(self._on_backend_notice, notice)
-
-    def _on_route_probe(self, message: Message) -> None:
-        nonce = message.get("nonce")
-        if isinstance(nonce, str):
-            invoke(self._on_probe, nonce)

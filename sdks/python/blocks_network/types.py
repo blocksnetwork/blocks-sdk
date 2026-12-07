@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
-from .connections import ConnectionsClient, create_connections_client
+from .connections import UNAVAILABLE_MESSAGE, ConnectionsClient, create_connections_client
 
 if TYPE_CHECKING:
     from .agent_auth import AgentAuth
@@ -456,10 +456,7 @@ class TaskContext:
     @property
     def connections(self) -> ConnectionsClient:
         if self._agent_auth is None or not self._base_url:
-            raise RuntimeError(
-                "Integration connections require authentication. "
-                "Ensure BLOCKS_API_KEY and base_url are configured."
-            )
+            raise RuntimeError(UNAVAILABLE_MESSAGE)
         return create_connections_client(self._agent_auth, self._base_url, self.task_id)
 
     @property
@@ -537,12 +534,19 @@ class AgentInstanceOptions:
     cdm_url: Optional[str] = None
 
     # Session handlers (experimental: sessions are a preview, refused with SESSIONS_DISABLED
-    # until enabled for your org). Setting on_exchange opens a session route.
+    # until enabled for your org). Setting on_exchange serves sessions the backend offers.
     # on_session_open(ctx) runs once before session_ready; raising fails the session.
     # on_exchange(ctx, exchange) runs once per exchange, one at a time per session.
     # on_session_close(ctx, reason) runs once when a session whose on_session_open returned ends.
     on_session_open: Optional[OnSessionOpen] = None
     on_exchange: Optional[OnExchange] = None
     on_session_close: Optional[OnSessionClose] = None
-    # Sessions this instance serves at once. Defaults to ``concurrency``.
+    # Sessions this instance serves at once. Defaults to the card's runtime.maxSessions, then
+    # ``concurrency``.
     max_sessions: Optional[int] = None
+    # Seconds a session may sit with no exchange running or queued before the instance closes
+    # it (idle_timeout). Default 600; at most the card's runtime.maxSessionIdleSec and 30 days.
+    max_session_idle_sec: Optional[int] = None
+    # Seconds one exchange may run before it fails exchange_timeout and its cancel_event is set.
+    # Default 3600; at most the card's runtime.maxExchangeSec and 30 days.
+    max_exchange_sec: Optional[int] = None

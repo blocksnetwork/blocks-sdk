@@ -27,23 +27,23 @@ from .consumer_token import ConsumerTokenRotation
 from .counterpart import consumer_counterparts
 from .errors import SessionBackpressureError, SessionError, SessionFailedError
 from .futures import spawn
-from .http import BEACON_CLOSED, BEACON_OPENED, OpenedSession, SessionHttp, SessionSnapshot
-from .scheduler import Scheduler
+from .http import OpenedSession, SessionHttp
+from .scheduler import Cancellable, Scheduler
 
 logger = logging.getLogger(__name__)
 
 # In flight plus queued, per session.
 MAX_PENDING_EXCHANGES = 8
-# How long close() waits for the counterpart's session_closed before ending locally.
-SESSION_CLOSE_TIMEOUT_S = 5.0
+# How long close() waits for the instance's session_end before settling locally.
+SESSION_CLOSE_SETTLE_S = 10.0
 SESSION_READY_TIMEOUT_S = 30.0
 # The backend cancels a session still unready after 5 minutes, so a wait must end well before.
 MAX_SESSION_READY_TIMEOUT_S = 120.0
+# The backend closes every session at this age, so no caller limit runs longer.
+SESSION_LIFETIME_S = 30 * 24 * 60 * 60.0
 HISTORY_PAGE = 100
-# A recovery replays at most this many pages; the snapshot then settles what history did not hold.
-HISTORY_MAX_PAGES = 10
-# For all pages together; replay gives up and replays nothing, so the snapshot settles alone.
-HISTORY_TIMEOUT_S = 10.0
+# For each page; past it replay gives up and replays nothing.
+HISTORY_PAGE_TIMEOUT_S = 10.0
 
 NOT_READY = "session_not_ready"
 ACCESS_REVOKED = "session_access_revoked"
@@ -121,6 +121,23 @@ def ready_deadline(timeout: Any = SESSION_READY_TIMEOUT_S) -> ReadyDeadline:
     return ReadyDeadline(timeout, time.monotonic() + timeout)
 
 
+def session_idle_timeout(timeout: Any) -> Optional[float]:
+    """The caller's idle limit in seconds, ``None`` when unset."""
+    if timeout is None:
+        return None
+    if (
+        not isinstance(timeout, (int, float))
+        or isinstance(timeout, bool)
+        or not math.isfinite(timeout)
+        or not 0 < timeout <= SESSION_LIFETIME_S
+    ):
+        raise ValueError(
+            "idle_timeout must be a number of seconds greater than 0 and at most "
+            f"{SESSION_LIFETIME_S:g}"
+        )
+    return float(timeout)
+
+
 def ready_timeout_error(deadline: ReadyDeadline) -> SessionError:
     # The session ends canceled when its ready deadline passes, so the open fails with that code.
     return SessionError("session_canceled", f"session was not ready within {deadline.timeout:g} s")
@@ -139,17 +156,14 @@ def _category(status: Any) -> str:
 
 
 class SessionRecoveryError(RuntimeError):
-    """Recovery read neither history nor the snapshot; ``errors`` holds both causes.
+    """Recovery could not replay the session's history; ``errors`` holds that one cause.
 
     .. warning:: Experimental: sessions are a preview and may change before general availability.
     """
 
-    def __init__(self, history_error: BaseException, snapshot_error: BaseException) -> None:
-        super().__init__(
-            f"session recovery failed: history ({history_error}) and snapshot "
-            f"({snapshot_error}) both unavailable"
-        )
-        self.errors = [history_error, snapshot_error]
+    def __init__(self, history_error: BaseException) -> None:
+        super().__init__(f"session recovery failed: history unavailable ({history_error})")
+        self.errors = [history_error]
 
 
 class Exchange:
@@ -263,9 +277,16 @@ class Session:
     """
 
     def __init__(
-        self, opened: OpenedSession, transport: SessionTransport, lifecycle: SessionLifecycle
+        self,
+        opened: OpenedSession,
+        transport: SessionTransport,
+        lifecycle: SessionLifecycle,
+        idle_timeout: Optional[float] = None,
     ) -> None:
         self._opened = opened
+        self._idle_timeout = idle_timeout
+        self._idle_timer: Optional[Cancellable] = None
+        self._idle_generation = 0
         self._transport = transport
         self._lifecycle = lifecycle
         self._lock = threading.Lock()
@@ -276,7 +297,8 @@ class Session:
         self._publishes: "queue.Queue[Any]" = queue.Queue()
         self._publisher: Optional[threading.Thread] = None
         self._connected = False
-        self._open_published = False
+        # Set once subscribed; a close before it still goes on the channel.
+        self._channel_open = False
         # Set by close() alone; the state is also closing when the counterpart ends the session.
         self._close_requested = False
         self._closing = False
@@ -290,6 +312,7 @@ class Session:
                 session_id=opened.session_id,
                 provider_uuid=opened.provider_transport_uuid,
                 backend_uuid=opened.backend_transport_uuid,
+                new_wire=True,
             ),
             recover=self.recover,
             scheduler=transport.scheduler,
@@ -318,42 +341,34 @@ class Session:
         *,
         ready: ReadyDeadline,
         first_parts: Optional[List[Dict[str, Any]]] = None,
+        idle_timeout: Optional[float] = None,
     ) -> Tuple["Session", Optional[Exchange]]:
-        """Subscribe, publish ``session_open`` (carrying ``first_parts`` inline when given),
-        and return once the provider reports the session ready."""
-        session = cls(opened, transport, lifecycle)
+        """Subscribe, read History once (catching a ``session_ready`` that beat the
+        subscription), wait for ready, then send ``first_parts`` as the first exchange."""
+        session = cls(opened, transport, lifecycle, idle_timeout)
         lifecycle.on_created(session)
         try:
             session._subscribe()
-            # session_open goes out only once the subscription is up, so nothing is missed.
             if not session._wait_for(lambda: session._connected or session._terminal(), ready):
                 raise ready_timeout_error(ready)
             session._raise_if_terminal()
-            exchange = None if first_parts is None else session._track()
-            fields: Dict[str, Any] = {"type": wire.SESSION_OPEN}
-            if exchange is not None:
-                fields["exchange"] = {
-                    "exchangeId": exchange.exchange_id,
-                    "requestParts": first_parts,
-                }
             with session._lock:
-                # A close that read _open_published before this tells only the backend.
-                if session._close_requested:
-                    raise SessionError("session_canceled", "The session was closed while opening")
-                published = session._publish_locked(fields)
-                # From here a close() queues session_close behind session_open.
-                session._open_published = True
-            if not session._wait_for(lambda: published.done() or session._terminal(), ready):
-                raise ready_timeout_error(ready)
-            session._raise_if_terminal()
-            published.result()
-            session._beacon(BEACON_OPENED)
-            if not session._wait_for(lambda: session.state != wire.STATE_OPEN, ready):
+                session._channel_open = True
+            catching_up = spawn(session._catch_up_on_ready, "blocks-session-catch-up")
+            catching_up.add_done_callback(lambda _: session._notify())
+            # The read must finish first: it carries the seqs an earlier holder of this id sent.
+            def ready_and_caught_up() -> bool:
+                return session._terminal() or (
+                    catching_up.done() and session.state != wire.STATE_OPEN
+                )
+
+            if not session._wait_for(ready_and_caught_up, ready):
                 raise ready_timeout_error(ready)
             # session_ready can land while a close (from destroy(), say) publishes session_close.
             if session._close_requested:
                 raise SessionError("session_canceled", "The session was closed while opening")
             session._raise_if_terminal()
+            exchange = None if first_parts is None else session._send_parts(first_parts)
             return session, exchange
         except BaseException:
             # Not waited for: the deadline bounds the open, and close() is bounded on its own.
@@ -374,7 +389,9 @@ class Session:
         Raises :class:`SessionBackpressureError` rather than queue beyond the pending bound,
         and ``SessionError('session_not_ready')`` unless the session is ready and not ending.
         """
-        parts = to_request_parts(value)
+        return self._send_parts(to_request_parts(value))
+
+    def _send_parts(self, parts: List[Dict[str, Any]]) -> Exchange:
         with self._lock:
             # Ending covers a terminal still handing held artifacts over, whose callbacks see ready.
             ending = self._close_requested or self._receiver.is_ending
@@ -411,10 +428,10 @@ class Session:
     def recover(self) -> None:
         """Catch up after a gap or a reconnect.
 
-        Replays the session channel's history through the usual filtering and dedup, then
-        applies the backend's record of the session. Runs on its own when a ``seq`` gap
-        persists and after the subscription reconnects. Recoveries run one after another.
-        Raises :class:`SessionRecoveryError` only when history and the record both fail.
+        Replays the session channel's history through the usual filtering and dedup. Runs on
+        its own when a ``seq`` gap persists and after the subscription reconnects. Recoveries
+        run one after another. Raises :class:`SessionRecoveryError` when history fails; the
+        recovery still ends first.
         """
         with self._recovering:
             self._recover_once()
@@ -482,20 +499,23 @@ class Session:
 
     def _run_close(self) -> None:
         with self._lock:
-            open_published = self._open_published
+            channel_open = self._channel_open
         try:
             receiver = self._receiver
-            if not receiver.is_terminal and not open_published:
-                # The provider never heard of this session; only the backend needs telling.
+            if not receiver.is_terminal and not channel_open:
+                # The instance holds the offer, so it needs the close before this client listens.
+                self._transport.pubnub.set_token(self._opened.pam_token)
+                with self._lock:
+                    sent = self._publish_locked({"type": wire.SESSION_CLOSE})
+                self._succeeds_within(sent, SESSION_CLOSE_SETTLE_S)
                 receiver.terminate(wire.STATE_CANCELED)
-                self._beacon(BEACON_CLOSED)
             elif not receiver.is_terminal:
                 if self.state != wire.STATE_OPEN:
                     receiver.begin_closing()
                 with self._lock:
                     sent = self._publish_locked({"type": wire.SESSION_CLOSE})
                 # Bounded: it queues behind any publish still in flight, which may never finish.
-                published = self._succeeds_within(sent, SESSION_CLOSE_TIMEOUT_S)
+                published = self._succeeds_within(sent, SESSION_CLOSE_SETTLE_S)
                 # Re-read: session_ready may have arrived while session_close was in flight.
                 if self.state == wire.STATE_OPEN:
                     receiver.terminate(wire.STATE_CANCELED)
@@ -503,9 +523,8 @@ class Session:
                     receiver.begin_closing()
                     if published:
                         with self._changed:
-                            self._changed.wait_for(self._terminal, timeout=SESSION_CLOSE_TIMEOUT_S)
+                            self._changed.wait_for(self._terminal, timeout=SESSION_CLOSE_SETTLE_S)
                     receiver.terminate(wire.STATE_CLOSED)
-                self._beacon(BEACON_CLOSED)
         finally:
             self._release()
             self._closed.set()
@@ -529,8 +548,6 @@ class Session:
         with self._lock:
             replay_from = self._last_timetoken
         history_error: Optional[BaseException] = None
-        snapshot_error: Optional[BaseException] = None
-        snapshot: Optional[SessionSnapshot] = None
         self._receiver.begin_recovery()
         try:
             try:
@@ -538,54 +555,44 @@ class Session:
             except Exception as err:
                 history_error = err
             self._receiver.history_replayed()
-            try:
-                snapshot = self._transport.http.get_session(self._opened.session_id)
-            except Exception as err:
-                snapshot_error = err
         finally:
             if not self._released:
-                self._receiver.finish_recovery(snapshot)
-        if history_error is not None and snapshot_error is not None:
-            raise SessionRecoveryError(history_error, snapshot_error)
+                self._receiver.finish_recovery()
         if history_error is not None:
-            logger.warning(
-                "session history replay failed; recovered from the snapshot alone: %s",
-                history_error,
-            )
-        if snapshot_error is not None:
-            logger.warning(
-                "session snapshot read failed; recovered from history alone: %s", snapshot_error
-            )
+            raise SessionRecoveryError(history_error) from history_error
 
     def _replay_history(self, replay_from: Optional[int]) -> None:
-        expired = threading.Event()
-        fetching = spawn(
-            lambda: self._fetch_history(replay_from, expired), "blocks-session-history"
-        )
-        try:
-            fetched = fetching.result(timeout=HISTORY_TIMEOUT_S)
-        except FutureTimeout:
-            expired.set()
-            raise TimeoutError(
-                f"session history did not answer within {HISTORY_TIMEOUT_S:g} s"
-            ) from None
-        for timetoken, publisher, message in fetched:
+        for timetoken, publisher, message in self._fetch_history(replay_from):
             if self._released or self._terminal():
                 return
             if publisher is not None:
                 self._receive(publisher, message, timetoken, replayed=True)
 
-    def _fetch_history(
-        self, replay_from: Optional[int], expired: threading.Event
-    ) -> List[Tuple[int, Optional[str], Any]]:
-        """Page back from now to the last timetoken seen, oldest first; ``end`` is inclusive and
-        dedup drops the repeat. Stops paging once ``expired`` is set."""
-        channel = self._opened.session_channel
+    def _fetch_history(self, replay_from: Optional[int]) -> List[Tuple[int, Optional[str], Any]]:
+        """Page back from now to the last timetoken seen, every page, oldest first; ``end`` is
+        inclusive and dedup drops the repeat. Raises if any page fails or outlasts its
+        deadline, so a partial replay is never applied."""
         fetched: List[Tuple[int, Optional[str], Any]] = []
         start: Optional[int] = None
-        for _ in range(HISTORY_MAX_PAGES):
-            if expired.is_set():
+        while not (self._released or self._terminal()):
+            page = self._fetch_page(replay_from, start)
+            fetched.extend(page)
+            if len(page) < HISTORY_PAGE:
                 break
+            oldest = min(timetoken for timetoken, _, _ in page)
+            # A page that does not move the cursor back would repeat forever.
+            if start is not None and oldest >= start:
+                break
+            start = oldest
+        fetched.sort(key=lambda entry: entry[0])
+        return fetched
+
+    def _fetch_page(
+        self, end: Optional[int], start: Optional[int]
+    ) -> List[Tuple[int, Optional[str], Any]]:
+        channel = self._opened.session_channel
+
+        def fetch() -> List[Tuple[int, Optional[str], Any]]:
             builder = (
                 self._transport.pubnub.fetch_messages()
                 .channels([channel])
@@ -593,31 +600,55 @@ class Session:
                 # Counterpart filtering needs each entry's publisher.
                 .include_uuid(True)
             )
-            if replay_from is not None:
-                builder = builder.end(replay_from)
+            if end is not None:
+                builder = builder.end(end)
             if start is not None:
                 builder = builder.start(start)
             result = getattr(builder.sync(), "result", None)
             items = (getattr(result, "channels", None) or {}).get(channel) or []
-            page = [
+            return [
                 (int(item.timetoken), getattr(item, "uuid", None), item.message) for item in items
             ]
-            fetched.extend(page)
-            if len(page) < HISTORY_PAGE:
-                break
-            start = min(timetoken for timetoken, _, _ in page)
-        fetched.sort(key=lambda entry: entry[0])
-        return fetched
+
+        try:
+            return spawn(fetch, "blocks-session-history").result(timeout=HISTORY_PAGE_TIMEOUT_S)
+        except FutureTimeout:
+            raise TimeoutError(
+                f"session history page did not answer within {HISTORY_PAGE_TIMEOUT_S:g} s"
+            ) from None
 
     def _receive(
         self, publisher: str, message: Any, timetoken: Any, replayed: bool = False
     ) -> None:
+        # A reopened session continues after the seqs an earlier holder of its creator id sent.
+        if publisher == self._opened.consumer_transport_uuid:
+            self._continue_seq_after(message)
         # A dropped message (the consumer's own echo, a stranger, a duplicate) is no evidence
         # that everything before it arrived, and one held behind a gap must not move the replay
         # point past the message it waits for.
         accepted = self._receiver.deliver(publisher, message, replayed)
         if accepted and not self._receiver.has_gap:
             self._note_timetoken(timetoken)
+
+    def _continue_seq_after(self, message: Any) -> None:
+        seq = message.get("seq") if isinstance(message, dict) else None
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq <= wire.MAX_SEQ:
+            with self._lock:
+                self._seq = max(self._seq, seq)
+
+    def _catch_up_on_ready(self) -> None:
+        try:
+            self.recover()
+        except Exception as err:
+            if self._opened.idempotent:
+                logger.warning(
+                    "reopen without History; new sends may reuse seq and be dropped "
+                    "(session %s): %s",
+                    self.session_id,
+                    err,
+                )
+            else:
+                logger.warning("session history read at open failed: %s", err)
 
     def _note_timetoken(self, timetoken: Any) -> None:
         try:
@@ -662,6 +693,7 @@ class Session:
             self._receiver.delivery_lock,
         )
         self._pending[exchange.exchange_id] = exchange
+        self._stop_idle_locked()
         return exchange
 
     def _on_exchange_published(self, exchange: Exchange, done: "Future[None]") -> None:
@@ -677,6 +709,43 @@ class Session:
             exchange = self._pending.pop(outcome.exchange_id, None)
         if exchange is not None:
             exchange._settle(outcome)
+            self._arm_idle()
+
+    def _arm_idle(self) -> None:
+        with self._lock:
+            if (
+                self._idle_timeout is None
+                or self._released
+                or self.state != wire.STATE_READY
+                or self._pending
+            ):
+                return
+            self._stop_idle_locked()
+            self._idle_generation += 1
+            generation = self._idle_generation
+            self._idle_timer = self._transport.scheduler.call_later(
+                self._idle_timeout, lambda: self._idle_out(generation)
+            )
+
+    def _stop_idle_locked(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _idle_out(self, generation: int) -> None:
+        with self._lock:
+            # Stopped or re-armed while this callback waited for the lock: an exchange ran.
+            if self._idle_timer is None or generation != self._idle_generation:
+                return
+            self._idle_timer = None
+            if self.state != wire.STATE_READY or self._pending:
+                return
+        logger.info(
+            "session %s idle past the caller limit (%g s); closing it",
+            self.session_id,
+            self._idle_timeout,
+        )
+        self._close_in_background()
 
     def _on_progress(self, progress: ExchangeProgress) -> None:
         exchange = self._pending.get(progress.exchange_id)
@@ -690,6 +759,11 @@ class Session:
 
     def _state_changed(self, state: str) -> None:
         self._notify()
+        if state == wire.STATE_READY:
+            self._arm_idle()
+        else:
+            with self._lock:
+                self._stop_idle_locked()
         with self._lock:
             callbacks = list(self._state_cbs)
         for callback in callbacks:
@@ -823,20 +897,12 @@ class Session:
                 future.set_result(None)
             self._notify()
 
-    def _beacon(self, beacon: str) -> None:
-        def send() -> None:
-            try:
-                self._transport.http.send_beacon(self.session_id, beacon)
-            except Exception as err:
-                logger.debug("session beacon %s failed: %s", beacon, err)
-
-        spawn(send, "blocks-session-beacon")
-
     def _release(self) -> None:
         with self._lock:
             if self._released:
                 return
             self._released = True
+            self._stop_idle_locked()
         self._token.stop()
         self._publishes.put(_STOP)
         pubnub = self._transport.pubnub

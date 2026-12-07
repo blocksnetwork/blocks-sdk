@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createConnectionsClient, ConnectionRequiredError, ConnectionAccessError } from '../src/runtime/connections.js';
+import {
+  createConnectionsClient,
+  ConnectionRequiredError,
+  ConnectionAccessError,
+} from '../src/runtime/connections.js';
 import { AgentAuth } from '../src/runtime/agent-auth.js';
 
 describe('connections', () => {
@@ -80,6 +84,26 @@ describe('connections', () => {
         taskId: 'task-123',
         integration: 'github',
       });
+    });
+
+    it("posts a session's sessionId in place of a taskId", async () => {
+      const agentAuth = await createInitializedAgentAuth();
+      const client = createConnectionsClient({
+        agentAuth,
+        baseUrl: 'http://localhost:3001',
+        sessionId: 'sess-123',
+      });
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ accessToken: 't', tokenType: 'Bearer', expiresAt: '', scopes: [], extra: {} }),
+      });
+
+      await client.getToken('google');
+
+      const [, init] = fetchSpy.mock.calls.find((call) => call[0].includes('/connections/token'));
+      expect(JSON.parse(init.body)).toEqual({ sessionId: 'sess-123', integration: 'google' });
     });
 
     it('returns the parsed ConnectionToken', async () => {

@@ -242,8 +242,6 @@ class TestEnvelopeChecks:
             (PROVIDER, {**_progress(1), "sessionId": "s-other"}),
             (PROVIDER, {k: v for k, v in _progress(1).items() if k != "sessionId"}),
             (BACKEND, _message("session_failed", 1, error="route_lost")),
-            (PROVIDER, {"type": "route_probe", "nonce": "n-1"}),
-            (PROVIDER, _message("route_probe", 1, nonce="n-1")),
             (PROVIDER, {**_progress(1), "type": ["exchange_progress"]}),
         ],
         ids=[
@@ -251,8 +249,6 @@ class TestEnvelopeChecks:
             "other-session",
             "no-session-id",
             "backend-notice-nonzero-seq",
-            "route-probe",
-            "route-probe-with-session-envelope",
             "unhashable-type",
         ],
     )

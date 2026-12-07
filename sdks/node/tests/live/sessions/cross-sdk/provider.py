@@ -33,7 +33,7 @@ def main() -> None:
     try:
         sys.stdin.read()
     finally:
-        runtime["stop"]()
+        runtime["stop_and_wait"]()
 
 
 if __name__ == "__main__":

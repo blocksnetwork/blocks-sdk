@@ -277,78 +277,6 @@ describe('recovery cutoffs', () => {
   }
   const inline = { kind: 'inline', mimeType: 'text/plain', data: 'aGk=' };
   const artifact = (seq: number) => ({ ...progress(seq), type: 'exchange_artifact', artifactRef: inline });
-  const record = (state: string) => ({
-    sessionId: 's-1',
-    state,
-    reason: null,
-    error: null,
-    exchanges: [{ exchangeId: 'ex-1', state: 'completed', error: null, artifactRefs: [] }],
-  });
-
-  it('settles from the record only once an artifact held behind a live gap is released', () => {
-    const { receiver, outcomes } = settling();
-    receiver.beginRecovery();
-    receiver.receive(PROVIDER, artifact(2));
-    receiver.historyReplayed();
-    receiver.finishRecovery(record('ready'));
-    expect(outcomes).toEqual([]);
-
-    receiver.receive(PROVIDER, progress(1));
-
-    expect(outcomes).toEqual([expect.objectContaining({ state: 'completed', artifacts: [inline] })]);
-    receiver.terminate('closed');
-  });
-
-  it('settles from the record once an ignored outcome held behind a live gap is released', () => {
-    const { receiver, outcomes } = settling();
-    receiver.beginRecovery();
-    receiver.receive(PROVIDER, { ...progress(2), type: 'exchange_outcome', state: 'done' });
-    receiver.historyReplayed();
-    receiver.finishRecovery(record('ready'));
-
-    receiver.receive(PROVIDER, progress(1));
-
-    expect(outcomes).toEqual([expect.objectContaining({ state: 'completed' })]);
-    receiver.terminate('closed');
-  });
-
-  it('settles from the record once any held message of its exchange is released', () => {
-    const { receiver, outcomes } = settling();
-    receiver.beginRecovery();
-    receiver.receive(PROVIDER, { ...progress(2), type: 'stream_started' });
-    receiver.historyReplayed();
-    receiver.finishRecovery(record('ready'));
-
-    receiver.receive(PROVIDER, progress(1));
-
-    expect(outcomes).toEqual([expect.objectContaining({ state: 'completed' })]);
-    receiver.terminate('closed');
-  });
-
-  it('skips a live gap when the record ends the session, keeping the artifact held behind it', () => {
-    const { receiver, outcomes } = settling();
-    receiver.beginRecovery();
-    receiver.receive(PROVIDER, artifact(2));
-    receiver.historyReplayed();
-
-    receiver.finishRecovery(record('closed'));
-
-    expect(outcomes).toEqual([expect.objectContaining({ state: 'completed', artifacts: [inline] })]);
-    expect(receiver.state).toBe('closed');
-  });
-
-  it('settles a waiting exchange from the record, not canceled, when the session ends locally', () => {
-    const { receiver, outcomes } = settling();
-    receiver.beginRecovery();
-    receiver.receive(PROVIDER, artifact(2));
-    receiver.historyReplayed();
-    receiver.finishRecovery(record('ready'));
-
-    receiver.terminate('closed');
-
-    expect(outcomes).toEqual([expect.objectContaining({ state: 'completed', artifacts: [inline] })]);
-  });
-
   it('refuses to open a second recovery while one is open', () => {
     const { receiver } = consumer();
     receiver.beginRecovery();
@@ -425,35 +353,6 @@ describe('recovery cutoffs', () => {
     expect(endingSeen).toEqual([true]);
   });
 
-  it('applies a local end requested during recovery though a later recovery step throws', () => {
-    const outcomes: { exchangeId: string; state: string }[] = [];
-    const receiver: ConsumerSessionReceiver = new ConsumerSessionReceiver({
-      parties: { sessionId: 's-1', counterpartUuid: PROVIDER, backendUuid: BACKEND },
-      state: 'ready',
-      recover: async () => {},
-      events: {
-        onOutcome: ({ exchangeId, state }) => {
-          outcomes.push({ exchangeId, state });
-          receiver.terminate('closed');
-        },
-      },
-    });
-    receiver.trackExchange('ex-1');
-    receiver.trackExchange('ex-2');
-    receiver.beginRecovery();
-    // Parsing rejects refs that are not a list; here one stands in for any fault.
-    const faulty = { exchangeId: 'ex-2', state: 'completed', error: null, artifactRefs: null };
-    const snapshot = { ...record('ready'), exchanges: [...record('ready').exchanges, faulty] };
-
-    expect(() => receiver.finishRecovery(snapshot as never)).toThrow(TypeError);
-
-    expect(receiver.state).toBe('closed');
-    expect(outcomes).toEqual([
-      { exchangeId: 'ex-1', state: 'completed' },
-      { exchangeId: 'ex-2', state: 'canceled' },
-    ]);
-  });
-
   it('drops an outcome held behind a gap when the session ends', () => {
     const { receiver, outcomes } = settling();
     receiver.receive(PROVIDER, { ...progress(2), type: 'exchange_outcome', state: 'completed' });
@@ -486,11 +385,6 @@ describe('session envelope validation', () => {
     ['a backend notice with no seq', BACKEND, { seq: undefined }],
     ['a backend notice for another session', BACKEND, { sessionId: 's-2' }],
     ['a provider message for another session', PROVIDER, { seq: 1, sessionId: 's-2' }],
-    [
-      'a route probe with a valid session envelope',
-      PROVIDER,
-      { type: 'route_probe', seq: 1, nonce: 'n-1' },
-    ],
   ])('%s is dropped without a state change', (_name, publisher, overrides) => {
     const states: string[] = [];
     const receiver = new ConsumerSessionReceiver({
@@ -754,5 +648,119 @@ describe('throwing callbacks', () => {
 
     expect(settled).toEqual(['ex-1', 'ex-2']);
     expect(states).toEqual(['failed']);
+  });
+});
+
+describe('a native session stream on the new wire', () => {
+  function receiving() {
+    const events: unknown[] = [];
+    const receiver = new ConsumerSessionReceiver({
+      parties: { sessionId: 's-1', counterpartUuid: PROVIDER, backendUuid: BACKEND, newWire: true },
+      state: 'ready',
+      recover: async () => {},
+      events: {
+        onNativeStreamStarted: (started) => events.push(['started', started]),
+        onStreamEnded: (exchangeId, streamId) => events.push(['ended', exchangeId, streamId]),
+        onStreamFailed: (exchangeId, streamId, reason) =>
+          events.push(['failed', exchangeId, streamId, reason]),
+      },
+    });
+    receiver.trackExchange('ex-1');
+    return { receiver, events };
+  }
+
+  const started = {
+    type: 'stream_started',
+    protocolVersion: '2026-05-01',
+    sessionId: 's-1',
+    seq: 0,
+    ts: 0,
+    exchangeId: 'ex-1',
+    streamId: 'quotes-abc',
+    kind: 'native',
+    direction: 'outbound',
+    format: 'events',
+    affinity: 'shared',
+    declaredStream: 'quotes',
+  };
+  const fromInstance = (type: string, seq: number, extra = {}) => ({
+    type,
+    protocolVersion: '2026-05-01',
+    sessionId: 's-1',
+    seq,
+    ts: 0,
+    exchangeId: 'ex-1',
+    streamId: 'quotes-abc',
+    ...extra,
+  });
+
+  it('starts only when the backend announces it, never the instance', () => {
+    const { receiver, events } = receiving();
+    receiver.receive(PROVIDER, { ...started, seq: 1 });
+    expect(events).toEqual([]);
+
+    receiver.receive(BACKEND, started);
+    expect(events).toEqual([
+      [
+        'started',
+        { exchangeId: 'ex-1', streamId: 'quotes-abc', format: 'events', affinity: 'shared', declaredStream: 'quotes' },
+      ],
+    ]);
+  });
+
+  it('ends from the instance after its exchange settled, as a stream outlives its exchange', () => {
+    const { receiver, events } = receiving();
+    receiver.receive(BACKEND, started);
+    receiver.receive(PROVIDER, fromInstance('exchange_outcome', 1, { state: 'completed' }));
+    receiver.receive(PROVIDER, fromInstance('stream_ended', 2));
+    expect(events.at(-1)).toEqual(['ended', 'ex-1', 'quotes-abc']);
+  });
+
+  it('starts the same shared stream again for a later exchange, and ends each on its own', () => {
+    const { receiver, events } = receiving();
+    receiver.trackExchange('ex-2');
+    receiver.receive(BACKEND, started);
+    receiver.receive(PROVIDER, fromInstance('stream_ended', 1));
+    receiver.receive(BACKEND, { ...started, exchangeId: 'ex-2' });
+    receiver.receive(PROVIDER, fromInstance('stream_ended', 2, { exchangeId: 'ex-2' }));
+
+    expect(events.map((e) => [e[0], e[0] === 'started' ? (e[1] as { exchangeId: string }).exchangeId : e[1]])).toEqual([
+      ['started', 'ex-1'],
+      ['ended', 'ex-1'],
+      ['started', 'ex-2'],
+      ['ended', 'ex-2'],
+    ]);
+  });
+
+  it('discovers a stream announced after its exchange settled, and never replays an ended one', () => {
+    const { receiver, events } = receiving();
+    receiver.receive(PROVIDER, fromInstance('exchange_outcome', 1, { state: 'completed' }));
+    receiver.receive(BACKEND, started);
+    receiver.receive(PROVIDER, fromInstance('stream_ended', 2));
+    receiver.receive(BACKEND, started);
+
+    expect(events.map((e) => e[0])).toEqual(['started', 'ended']);
+  });
+
+  it('keeps tracking a long-lived stream however many short ones start and end beside it', () => {
+    const { receiver, events } = receiving();
+    receiver.receive(BACKEND, started);
+    let seq = 0;
+    for (let i = 0; i < 1_100; i++) {
+      receiver.receive(BACKEND, { ...started, streamId: `short-${i}` });
+      receiver.receive(PROVIDER, fromInstance('stream_ended', ++seq, { streamId: `short-${i}` }));
+    }
+    receiver.receive(PROVIDER, fromInstance('stream_ended', ++seq));
+
+    expect(events.at(-1)).toEqual(['ended', 'ex-1', 'quotes-abc']);
+  });
+
+  it('fails with the instance’s reason, and ignores an ending for a stream it never saw start', () => {
+    const { receiver, events } = receiving();
+    receiver.receive(PROVIDER, fromInstance('stream_failed', 1, { streamId: 'other', reason: 'producer_lost' }));
+    expect(events).toEqual([]);
+    receiver.receive(BACKEND, started);
+    receiver.receive(PROVIDER, fromInstance('stream_failed', 2, { reason: 'producer_lost' }));
+    expect(events.at(-1)).toEqual(['failed', 'ex-1', 'quotes-abc', 'producer_lost']);
   });
 });

@@ -234,7 +234,6 @@ class _GapLog(logging.Handler):
 class _ProviderHarness:
     def __init__(self, given: Dict[str, Any], parties: Dict[str, str], session_id: str) -> None:
         self._exchanges_started: List[str] = []
-        self._probe_echoes: List[str] = []
         self._receiver = ProviderReceiver(
             counterparts=provider_counterparts(
                 session_id=session_id,
@@ -245,7 +244,6 @@ class _ProviderHarness:
             # Nothing is ever in flight here, so the close completes at once.
             on_close_requested=lambda _: self._receiver.terminate("closed"),
             on_exchange=lambda e: self._exchanges_started.append(e.exchange_id),
-            on_probe=self._probe_echoes.append,
         )
         self._gap_log = _GapLog()
 
@@ -264,7 +262,6 @@ class _ProviderHarness:
         return {
             "state": self._receiver.state,
             "exchangesStarted": self._exchanges_started,
-            "probeEchoes": self._probe_echoes,
             "gapDetected": self._gap_log.detected,
         }
 

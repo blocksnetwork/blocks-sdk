@@ -192,7 +192,25 @@ export class StreamBundle {
       ts: Date.now(),
       protocolVersion: CURRENT_PROTOCOL_VERSION,
     };
+    // The marker is not data: losing it leaves the consumer's terminal fallback, not a gap.
+    const failures = this._publishFailures;
     await this.publishMessage(message).catch(() => {});
+    this._publishFailures = failures;
+  }
+
+  private _publishFailures = 0;
+
+  /** Messages dropped after their publish retries ran out. */
+  get publishFailures(): number {
+    return this._publishFailures;
+  }
+
+  /** Publishes everything written so far, leaving the stream open. */
+  async drain(): Promise<void> {
+    this.clearTimer();
+    // Tracked, so an end() that runs meanwhile waits for this flush before tearing down.
+    this.trackFlush(this.format === 'events' ? this.flushEvents() : this.flush());
+    await Promise.all([...this.inflightFlushes]);
   }
 
   /**
@@ -382,10 +400,12 @@ export class StreamBundle {
 
   private trackFlush(p: Promise<void>): void {
     this.inflightFlushes.push(p);
-    p.then(() => {
+    const settle = () => {
       const idx = this.inflightFlushes.indexOf(p);
       if (idx >= 0) this.inflightFlushes.splice(idx, 1);
-    });
+    };
+    // Settles on rejection too: whoever awaits the flush gets its error, never the process.
+    p.then(settle, settle);
   }
 
   private async publishMessage(message: Record<string, unknown>): Promise<void> {
@@ -423,6 +443,7 @@ export class StreamBundle {
         }
       }
     }
+    this._publishFailures++;
     log('error', `failed to publish stream message after ${MAX_ATTEMPTS} attempts`, {
       event: 'stream_bundle_publish_failed_after_retries',
       maxAttempts: MAX_ATTEMPTS,

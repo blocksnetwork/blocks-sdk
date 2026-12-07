@@ -1,5 +1,6 @@
 // Environment variables are listed in fixtures/sessions/README.md, "Running".
 import { performance } from 'node:perf_hooks';
+import PubNub from 'pubnub';
 import { removeAgent } from '../../../src/runtime/agent-registry.js';
 import { getBaseUrl, hasBackendEnv, publishAgent } from '../../helpers/live-test-config.js';
 import { makeTestCard } from '../../helpers/test-card.js';
@@ -9,7 +10,9 @@ import type {
   ExchangeContext,
   HandlerResult,
   Session,
+  SessionContext,
   SessionSdk,
+  SessionState,
 } from './session-sdk.js';
 
 export const liveGuard =
@@ -17,13 +20,13 @@ export const liveGuard =
 export const sessionsFlagOn = process.env.SESSIONS_FLAG_ON === '1';
 
 export const TURN_TIMEOUT_MS = 30_000;
-const ROUTE_READY_TIMEOUT_MS = 30_000;
-const ROUTE_RETRY_MS = 500;
+const OFFER_TIMEOUT_MS = 30_000;
+const OFFER_RETRY_MS = 500;
 // Presence activeTasks lags the terminal publish, so concurrency 1 queues back-to-back tasks.
 const PROVIDER_CONCURRENCY = 4;
 const PAID_PRICE_PER_TASK = '0.01';
 
-export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export function apiKey(): string {
   const key = process.env.BLOCKS_API_KEY;
@@ -76,8 +79,13 @@ export interface TestProvider {
   sessionsClosed: Array<{ sessionId: string; reason: string }>;
   exchanges: SeenExchange[];
   tasks: Array<{ taskId: string; text: string }>;
+  /** Each open session's provider-side context, by session id. */
+  contexts: Map<string, SessionContext>;
+  instanceId: string;
   /** Stops the instance and keeps the agent published. */
   halt(): void;
+  /** Stops gracefully (draining) and resolves once the instance has left. */
+  drain(): Promise<void>;
   /** Stops the instance and deletes the agent. */
   stop(): Promise<void>;
 }
@@ -85,10 +93,13 @@ export interface TestProvider {
 export interface TestProviderOptions {
   agentName: string;
   billingMode?: 'free' | 'paid';
-  // Also the route's maxSessions, which defaults to the instance's concurrency.
+  // Also the instance's maxSessions unless `maxSessions` is set.
   concurrency?: number;
+  maxSessions?: number;
   beforeReply?: (text: string) => Promise<void>;
   onTask?: (text: string) => void;
+  maxSessionIdleSec?: number;
+  maxExchangeSec?: number;
 }
 
 async function publishTestAgent(agentName: string, billingMode: 'free' | 'paid' = 'free') {
@@ -135,7 +146,10 @@ export async function startTestProvider(
     sessionsClosed: [],
     exchanges: [],
     tasks: [],
+    contexts: new Map(),
+    instanceId: '',
     halt: () => {},
+    drain: async () => {},
     stop: async () => {},
   };
   const firstText = (parts: Array<{ text?: string }> | undefined) => parts?.[0]?.text ?? '';
@@ -146,6 +160,9 @@ export async function startTestProvider(
     card,
     baseUrl: getBaseUrl(),
     concurrency: opts.concurrency ?? PROVIDER_CONCURRENCY,
+    maxSessions: opts.maxSessions,
+    maxSessionIdleSec: opts.maxSessionIdleSec,
+    maxExchangeSec: opts.maxExchangeSec,
     handler: async (task) => {
       const text = firstText(task.requestParts);
       provider.tasks.push({ taskId: task.taskId, text });
@@ -154,6 +171,7 @@ export async function startTestProvider(
     },
     onSessionOpen: (ctx) => {
       provider.sessionsOpened.push(ctx.sessionId);
+      provider.contexts.set(ctx.sessionId, ctx);
     },
     onExchange: async (ctx, exchange) => {
       const text = firstText(exchange.requestParts);
@@ -171,7 +189,9 @@ export async function startTestProvider(
     },
   });
 
+  provider.instanceId = instance.instanceId;
   provider.halt = () => instance.stop();
+  provider.drain = () => instance.stopAndWait();
   provider.stop = async () => {
     instance.stop();
     await removeAgents([agentName]);
@@ -182,29 +202,29 @@ export async function startTestProvider(
 export const errorCode = (err: unknown): string | undefined =>
   (err as { code?: string } | undefined)?.code;
 
-// The route opens after the instance starts, so an open can briefly meet SESSION_NO_ROUTE.
-export async function openSessionWhenRouted(
+// An instance is offered only once its Presence State lands, so an open can briefly meet SESSION_NO_ROUTE.
+export async function openSessionWhenOffered(
   client: BlocksClient,
   agentName: string,
 ): Promise<Session> {
-  const deadline = performance.now() + ROUTE_READY_TIMEOUT_MS;
+  const deadline = performance.now() + OFFER_TIMEOUT_MS;
   for (;;) {
     try {
       return await client.openSession(agentName);
     } catch (err) {
       if (errorCode(err) !== 'SESSION_NO_ROUTE' || performance.now() > deadline) throw err;
     }
-    await sleep(ROUTE_RETRY_MS);
+    await sleep(OFFER_RETRY_MS);
   }
 }
 
 // Scenarios that count backend calls start recording after this probe.
-export async function waitForRoute(client: BlocksClient, agentName: string): Promise<void> {
-  const probe = await openSessionWhenRouted(client, agentName);
+export async function waitForOffer(client: BlocksClient, agentName: string): Promise<void> {
+  const probe = await openSessionWhenOffered(client, agentName);
   await probe.close();
 }
 
-export async function withRoutedAgent<T>(
+export async function withOfferedAgent<T>(
   sdk: SessionSdk,
   opts: TestProviderOptions,
   run: (env: { provider: TestProvider; client: BlocksClient }) => Promise<T>,
@@ -213,7 +233,7 @@ export async function withRoutedAgent<T>(
   let client: BlocksClient | undefined;
   try {
     client = await createConsumer(sdk);
-    await waitForRoute(client, provider.agentName);
+    await waitForOffer(client, provider.agentName);
     return await run({ provider, client });
   } finally {
     client?.destroy();
@@ -231,10 +251,6 @@ export interface BackendCall {
   at: number;
 }
 
-const SESSION_PATH = /^\/api\/v1\/(sessions|provider\/(routes|checkpoints|sessions))(\/|$)/;
-
-export const isSessionEndpoint = (call: BackendCall) => SESSION_PATH.test(call.path);
-
 // Every SDK HTTP client uses global fetch, so wrapping it sees all backend calls.
 export function recordBackendCalls(): { calls: BackendCall[]; restore: () => void } {
   const origin = new URL(getBaseUrl()).origin;
@@ -242,10 +258,12 @@ export function recordBackendCalls(): { calls: BackendCall[]; restore: () => voi
   const calls: BackendCall[] = [];
 
   globalThis.fetch = async (input, init) => {
-    const request = new Request(input, init);
+    const href = input instanceof Request ? input.url : String(input);
     const response = await realFetch(input, init);
-    const url = new URL(request.url);
+    const url = new URL(href);
+    // Only backend calls are wrapped in a Request: PubNub's own requests must pass through as given.
     if (url.origin === origin) {
+      const request = new Request(input, init);
       const text = await response
         .clone()
         .text()
@@ -276,21 +294,53 @@ export function recordBackendCalls(): { calls: BackendCall[]; restore: () => voi
   };
 }
 
+/** Resolves with the session's terminal state. */
+export function untilEnded(session: Session): Promise<SessionState> {
+  return new Promise((resolve) => {
+    session.onStateChange((state) => {
+      if (state === 'closed' || state === 'failed' || state === 'canceled') resolve(state);
+    });
+  });
+}
+
 export const uniqueAgentName = (prefix: string) =>
   `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-const ROUTE_ATTEMPT_TIMEOUT_MS = 30_000;
+export interface OpenAnswer {
+  sessionId: string;
+  sessionChannel: string;
+  pamToken: string;
+  consumerTransportUuid: string;
+  providerTransportUuid: string;
+}
 
-// Resolves with the provider's route request once it has been answered. No vitest here: the
-// forked provider child imports this module outside the test runner.
-export async function routeRequest(calls: BackendCall[]): Promise<BackendCall> {
-  const find = () =>
-    calls.find((c) => c.method === 'POST' && c.path === '/api/v1/provider/routes');
-  const deadline = performance.now() + ROUTE_ATTEMPT_TIMEOUT_MS;
-  for (;;) {
-    const call = find();
-    if (call) return call;
-    if (performance.now() > deadline) throw new Error('no route request was answered in time');
-    await sleep(ROUTE_RETRY_MS);
-  }
+export function openAnswers(calls: BackendCall[]): OpenAnswer[] {
+  return calls
+    .filter((c) => c.method === 'POST' && c.path === '/api/v1/sessions' && c.status < 300)
+    .map((c) => c.body as OpenAnswer);
+}
+
+/**
+ * Records every token set on a PubNub client in this process, with that client's user id. An
+ * instance receives its token for a session only in `session_new`, so this is how a test sees it.
+ */
+export function recordPubNubTokens(): {
+  tokens: Array<{ userId: string; token: string }>;
+  restore: () => void;
+} {
+  const proto = PubNub.prototype as unknown as {
+    setToken(this: PubNub, token: string): void;
+  };
+  const realSetToken = proto.setToken;
+  const tokens: Array<{ userId: string; token: string }> = [];
+  proto.setToken = function setToken(this: PubNub, token: string) {
+    if (token) tokens.push({ userId: this.getUserId(), token });
+    return realSetToken.call(this, token);
+  };
+  return {
+    tokens,
+    restore: () => {
+      proto.setToken = realSetToken;
+    },
+  };
 }

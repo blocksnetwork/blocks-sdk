@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { TaskClient } from '../../../src/runtime/task-client.js';
 import { getBaseUrl, getTestTimeout } from '../../helpers/live-test-config.js';
 import {
@@ -10,8 +10,8 @@ import {
   TURN_TIMEOUT_MS,
   taskReply,
   uniqueAgentName,
-  withRoutedAgent,
-  openSessionWhenRouted,
+  withOfferedAgent,
+  openSessionWhenOffered,
 } from './session-harness.js';
 import { loadSessionSdk } from './session-sdk.js';
 
@@ -30,12 +30,14 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session and task coexistence (liv
       let exchangeInFlight = false;
       let taskRanDuringExchange = false;
 
-      await withRoutedAgent(
+      await withOfferedAgent(
         sdk,
         {
           agentName: uniqueAgentName('sess_coexist'),
-          // One slot: if the open session counted against concurrency, the task could not run.
+          // One task slot: if the open session counted against concurrency, the task could not run.
           concurrency: 1,
+          // The offer probe's closed session may still hold its seat when this test opens its own.
+          maxSessions: 2,
           beforeReply: async (text) => {
             if (text !== EXCHANGE_INPUT) return;
             exchangeInFlight = true;
@@ -49,10 +51,9 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session and task coexistence (liv
           },
         },
         async ({ provider, client }) => {
-          // The harness's probe session holds the one seat until the provider's next checkpoint.
-          const session = await openSessionWhenRouted(client, provider.agentName);
+          const session = await openSessionWhenOffered(client, provider.agentName);
           const exchange = session.send(EXCHANGE_INPUT);
-          await expect.poll(() => exchangeInFlight, { timeout: TURN_TIMEOUT_MS }).toBe(true);
+          await vi.waitFor(() => expect(exchangeInFlight).toBe(true), { timeout: TURN_TIMEOUT_MS });
 
           const taskClient = await TaskClient.create({
             billingMode: 'free',

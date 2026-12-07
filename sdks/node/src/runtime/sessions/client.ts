@@ -7,6 +7,7 @@ import { createPubNubClient } from '../pubnub-client.js';
 import {
   ClientSession,
   readyDeadline,
+  sessionIdleMs,
   readyTimeoutError,
   SESSION_CLOSE_TIMEOUT_MS,
   toRequestParts,
@@ -18,7 +19,10 @@ import {
 import { SESSION_ALREADY_OPEN, SessionAgentBusyError, SessionError } from './session-errors.js';
 import { succeedsWithin } from './deadlines.js';
 import { sendManagedClosedBeacon } from './managed-retry.js';
-import { type OpenedSession, SessionHttp } from './session-http.js';
+import { type OpenedSession, SessionHttp, type SessionParent } from './session-http.js';
+import type { ExchangeSessions } from './provider-types.js';
+import { fetchSessionHistory } from './session-history.js';
+import { buildTranscript, type SessionTranscript } from './transcript.js';
 
 const logger = createLogger('BlocksClient');
 const CREATE = 'BlocksClient.create()';
@@ -54,6 +58,11 @@ export interface OpenSessionOptions {
   idempotencyKey?: string;
   /** How long to wait for the agent to report the session ready. Default 30 s, at most 2 minutes. */
   readyTimeoutMs?: number;
+  /**
+   * Closes the session once it has sat this long with no exchange unsettled. The agent's own idle
+   * limit still applies, so a longer value ends at the agent's. Unset by default; at most 30 days.
+   */
+  idleTimeoutMs?: number;
 }
 
 /** @experimental Part of the sessions preview; see {@link Session}. */
@@ -92,7 +101,7 @@ const OPEN_BUSY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000];
 export class BlocksClient {
   private readonly sessions = new Set<ClientSession>();
   private destroyed = false;
-  /** Open requests still in flight, aborted by destroy(). */
+  /** Open requests and transcript reads still in flight, aborted by destroy(). */
   private readonly pendingOpens = new Set<AbortController>();
   /**
    * Keys whose session this client opened and has not released. A key names one open, and until
@@ -139,6 +148,65 @@ export class BlocksClient {
     return new BlocksClient({ subscribeKey, publishKey, http, ownedAuth });
   }
 
+  /**
+   * The agent's own client for sessions its exchanges open, on the agent's consumer credential.
+   *
+   * @internal
+   */
+  static forAgent(options: {
+    subscribeKey: string;
+    publishKey: string;
+    baseUrl: string;
+    authProvider: AuthProvider;
+  }): BlocksClient {
+    const { subscribeKey, publishKey, baseUrl, authProvider } = options;
+    return new BlocksClient({
+      subscribeKey,
+      publishKey,
+      http: new SessionHttp({ baseUrl, authProvider }),
+    });
+  }
+
+  /**
+   * The session's exchanges as its channel's History holds them, live or ended, for its creator,
+   * the agent's provider side or an admin. Messages from any other publisher,
+   * or of a type their sender may not send, are dropped. It subscribes to nothing: a live session
+   * is read up to now.
+   *
+   * @experimental Part of the sessions preview; see {@link Session}.
+   */
+  async readTranscript(sessionId: string): Promise<SessionTranscript> {
+    if (this.destroyed) throw destroyedError();
+    const reading = new AbortController();
+    this.pendingOpens.add(reading);
+    try {
+      const grant = await this.config.http.readToken(sessionId, reading.signal);
+      if (reading.signal.aborted) throw destroyedError();
+      const pubnub = createPubNubClient({
+        subscribeKey: this.config.subscribeKey,
+        publishKey: this.config.publishKey,
+        userId: grant.readerTransportUuid,
+      });
+      try {
+        pubnub.setToken(grant.pamToken);
+        const history = await fetchSessionHistory(
+          pubnub,
+          grant.sessionChannel,
+          undefined,
+          () => reading.signal.aborted,
+        );
+        if (reading.signal.aborted) throw destroyedError();
+        return buildTranscript(grant, history);
+      } finally {
+        pubnub.destroy();
+      }
+    } catch (err) {
+      throw reading.signal.aborted ? destroyedError() : err;
+    } finally {
+      this.pendingOpens.delete(reading);
+    }
+  }
+
   /** Resolves once the session is ready, or rejects with the refusal or terminal error. */
   async openSession(agentName: string, options: OpenSessionOptions = {}): Promise<Session> {
     const { session } = await this.open(agentName, options);
@@ -172,10 +240,36 @@ export class BlocksClient {
     this.config.ownedAuth?.destroy();
   }
 
-  private async open(agentName: string, options: OpenSessionOptions, firstInput?: SessionInput) {
+  /**
+   * The sessions one provider exchange opens: each open names the exchange's session as its
+   * parent, so the backend admits it as the same user's.
+   *
+   * @internal
+   */
+  sessionsFor(parent: SessionParent): ExchangeSessions {
+    return {
+      openSession: async (agentName, options = {}) =>
+        (await this.open(agentName, options, undefined, parent)).session,
+      call: async (agentName, input, options = {}) => {
+        const { session, exchange } = await this.open(agentName, options, input, parent);
+        try {
+          return await exchange!.waitForOutcome(options.timeoutMs);
+        } finally {
+          await session.close();
+        }
+      },
+    };
+  }
+
+  private async open(
+    agentName: string,
+    options: OpenSessionOptions,
+    firstInput?: SessionInput,
+    parent?: SessionParent,
+  ) {
     if (this.destroyed) throw destroyedError();
     const key = options.idempotencyKey;
-    if (key === undefined) return this.openOnce(agentName, options, firstInput);
+    if (key === undefined) return this.openOnce(agentName, options, firstInput, undefined, parent);
     if (this.keysHeld.has(key)) {
       throw new SessionError(
         SESSION_ALREADY_OPEN,
@@ -195,7 +289,7 @@ export class BlocksClient {
         onAbandoned: (settled) => {
           abandoned = settled;
         },
-      });
+      }, parent);
     } catch (err) {
       // A session created before the failure is still tearing down, and its release frees the
       // key; an abandoned request may yet open one, so the key waits for it to settle.
@@ -209,12 +303,14 @@ export class BlocksClient {
     options: OpenSessionOptions,
     firstInput?: SessionInput,
     held?: KeyHold,
+    parent?: SessionParent,
   ) {
     const firstParts = firstInput === undefined ? undefined : toRequestParts(firstInput);
     if (this.destroyed) throw destroyedError();
     const { http, subscribeKey, publishKey } = this.config;
     const ready = readyDeadline(options.readyTimeoutMs);
-    const opened = await this.requestOpenWhileBusy(agentName, options.idempotencyKey, ready, held);
+    const idleMs = sessionIdleMs(options.idleTimeoutMs);
+    const opened = await this.requestOpenWhileBusy(agentName, options.idempotencyKey, ready, held, parent);
     if (isReplay(opened) && opened.state !== 'open') {
       if (this.destroyed) throw destroyedError();
       // Another client holds this session past its open, under the same transport identity and
@@ -238,8 +334,13 @@ export class BlocksClient {
     });
     return ClientSession.open(
       opened,
-      { pubnub, http },
-      { firstParts, ready },
+      { pubnub, http, keys: { subscribeKey, publishKey } },
+      {
+        firstParts,
+        ready,
+        idleMs,
+        ...(parent ? { parent: { sessionId: parent.sessionId, exchangeId: parent.exchangeId } } : {}),
+      },
       {
         onCreated: (session) => {
           this.sessions.add(session);
@@ -295,10 +396,11 @@ export class BlocksClient {
     idempotencyKey: string | undefined,
     ready: ReadyDeadline,
     held?: KeyHold,
+    parent?: SessionParent,
   ) {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.requestOpen(agentName, idempotencyKey, ready, held);
+        return await this.requestOpen(agentName, idempotencyKey, ready, held, parent);
       } catch (err) {
         const delayMs = OPEN_BUSY_DELAYS_MS[attempt];
         if (!(err instanceof SessionAgentBusyError) || delayMs === undefined) throw err;
@@ -320,12 +422,13 @@ export class BlocksClient {
     idempotencyKey: string | undefined,
     ready: ReadyDeadline,
     held?: KeyHold,
+    parent?: SessionParent,
   ) {
     const request = new AbortController();
     const timer = setTimeout(() => request.abort(), Math.max(0, ready.at - Date.now()));
     this.pendingOpens.add(request);
     const { http } = this.config;
-    const opening = http.openSession(agentName, idempotencyKey, request.signal);
+    const opening = http.openSession(agentName, idempotencyKey, request.signal, parent);
     // The signal reaches fetch only; auth preflight or a token refresh before it can still hang.
     const abandoned = new Promise<never>((_, reject) =>
       request.signal.addEventListener('abort', () => reject(request.signal.reason)),

@@ -8,7 +8,7 @@ import {
   sessionsFlagOn,
   TURN_TIMEOUT_MS,
   uniqueAgentName,
-  withRoutedAgent,
+  withOfferedAgent,
 } from './session-harness.js';
 import { loadSessionSdk } from './session-sdk.js';
 
@@ -19,7 +19,7 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session multi-exchange (live)', (
     'three sends settle three correlated outcomes in order over one session open',
     async () => {
       const sdk = await loadSessionSdk();
-      await withRoutedAgent(
+      await withOfferedAgent(
         sdk,
         { agentName: uniqueAgentName('sess_multi') },
         async ({ provider, client }) => {

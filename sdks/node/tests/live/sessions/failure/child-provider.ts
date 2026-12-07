@@ -7,18 +7,18 @@ export const TICK_COUNT = 8;
 // Wider than the once-per-second reportStatus throttle, so no tick is coalesced.
 export const TICK_INTERVAL_MS = 1_200;
 
-export type ProviderMode = 'hang' | 'ticker' | 'zombie';
+export type ProviderMode = 'hang' | 'ticker' | 'echo';
 
-export type ChildMessage = { type: 'ready' } | { type: 'dark' };
+export type ChildMessage = { type: 'ready'; instanceId: string } | { type: 'restored' };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const NODE_SDK_DIR = resolve(HERE, '..', '..', '..', '..');
 const CHILD_READY_MS = 30_000;
 
-export function waitForChildMessage(
+export function waitForChildMessage<T extends ChildMessage['type']>(
   child: ChildProcess,
-  type: ChildMessage['type'],
-): Promise<void> {
+  type: T,
+): Promise<Extract<ChildMessage, { type: T }>> {
   return new Promise((resolvePromise, reject) => {
     const timer = setTimeout(() => reject(new Error(`child sent no ${type}`)), CHILD_READY_MS);
     const onExit = (code: number | null) =>
@@ -28,23 +28,39 @@ export function waitForChildMessage(
       if (msg.type !== type) return;
       clearTimeout(timer);
       child.off('exit', onExit);
-      resolvePromise();
+      resolvePromise(msg as Extract<ChildMessage, { type: T }>);
     });
   });
 }
 
-export async function spawnProvider(agentName: string, mode: ProviderMode): Promise<ChildProcess> {
+export interface ProviderChild {
+  process: ChildProcess;
+  instanceId: string;
+  /** Cuts every connection the child holds, and refuses new ones, for `ms`. */
+  blip(ms: number): Promise<void>;
+}
+
+export async function spawnProvider(agentName: string, mode: ProviderMode): Promise<ProviderChild> {
   const child = fork(resolve(HERE, 'provider-child.ts'), [agentName, mode], {
     cwd: NODE_SDK_DIR,
     execArgv: ['--import', 'tsx'],
     stdio: 'inherit',
   });
-  await waitForChildMessage(child, 'ready');
-  return child;
+  const { instanceId } = await waitForChildMessage(child, 'ready');
+  return {
+    process: child,
+    instanceId,
+    blip: (ms) => {
+      const restored = waitForChildMessage(child, 'restored');
+      child.send({ type: 'blip', ms });
+      return restored.then(() => undefined);
+    },
+  };
 }
 
-export function killChild(child: ChildProcess | undefined): void {
-  if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+export function killChild(child: ProviderChild | undefined): void {
+  const proc = child?.process;
+  if (proc && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
 }
 
 export function recordStates(session: Session): SessionState[] {

@@ -8,65 +8,33 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional
 
-from blocks_network._session.provider_api import RouteGrant, RouteToken, SessionManifest
 from blocks_network.protocol_version import CURRENT_PROTOCOL_VERSION
 
-ROUTE_ID = "route1"
-ROUTE_CHANNEL = f"sess.{ROUTE_ID}.*"
-PROVIDER_UUID = "uuid-provider"
-CONSUMER_UUID = "uuid-consumer"
-BACKEND_UUID = "uuid-backend"
+CREATOR_ID = "con-creator"
+BACKEND_ID = "blocks-backend"
 INSTANCE_ID = "AG-echo_agent-1"
 
 
-def session_channel(session_id: str, route_id: str = ROUTE_ID) -> str:
-    return f"sess.{route_id}.{session_id}"
+def session_channel(session_id: str) -> str:
+    return f"sess.{session_id}"
 
 
-def route_grant_body(route_id: str = ROUTE_ID, ttl_minutes: float = 720) -> Dict[str, Any]:
+def session_new(session_id: str, **fields: Any) -> Dict[str, Any]:
+    """The backend's offer of a session on the instance channel."""
     return {
-        "routeId": route_id,
-        "routeChannel": f"sess.{route_id}.*",
-        "pamToken": f"token-{route_id}",
-        "ttlMinutes": ttl_minutes,
-        "providerTransportUuid": PROVIDER_UUID,
-        "backendTransportUuid": BACKEND_UUID,
-    }
-
-
-def route_grant(route_id: str = ROUTE_ID, ttl_minutes: float = 720) -> RouteGrant:
-    return RouteGrant(
-        route_id=route_id,
-        route_channel=f"sess.{route_id}.*",
-        pam_token=f"token-{route_id}",
-        ttl_minutes=ttl_minutes,
-        provider_transport_uuid=PROVIDER_UUID,
-        backend_transport_uuid=BACKEND_UUID,
-    )
-
-
-def manifest_body(session_id: str, route_id: str = ROUTE_ID) -> Dict[str, Any]:
-    return {
+        "type": "session_new",
         "sessionId": session_id,
-        "routeId": route_id,
-        "consumerTransportUuid": CONSUMER_UUID,
+        "channel": session_channel(session_id),
+        "pamToken": f"token-{session_id}",
+        "ttlMinutes": 43_200,
+        "creatorId": CREATOR_ID,
+        "backendId": BACKEND_ID,
         "agentName": "echo_agent",
         "orgId": "org-1",
         "ownerId": "user-1",
         "callerClaims": {"sub": "user-1"},
+        **fields,
     }
-
-
-def manifest(session_id: str, route_id: str = ROUTE_ID) -> SessionManifest:
-    return SessionManifest(
-        session_id=session_id,
-        route_id=route_id,
-        consumer_transport_uuid=CONSUMER_UUID,
-        agent_name="echo_agent",
-        org_id="org-1",
-        owner_id="user-1",
-        caller_claims={"sub": "user-1"},
-    )
 
 
 def from_consumer(session_id: str, seq: int, message_type: str, **fields: Any) -> Dict[str, Any]:
@@ -226,27 +194,43 @@ class Published:
     meta: Dict[str, Any]
 
 
-class FakeRouteClient:
-    def __init__(self, user_id: str, auto_connect: bool = True) -> None:
+class PublishLog:
+    """Every session client's publishes, in the order they landed, across sessions."""
+
+    def __init__(self) -> None:
+        self.published: List[Published] = []
+        self.publish_attempts: List[Dict[str, Any]] = []
+        # Called before a publish lands; raise to fail it, block to hold it.
+        self.before_publish: Callable[[Dict[str, Any]], None] = lambda _message: None
+
+    def of_type(self, message_type: str) -> List[Dict[str, Any]]:
+        return [p.message for p in list(self.published) if p.message["type"] == message_type]
+
+    def ends(self, state: str) -> List[Dict[str, Any]]:
+        return [m for m in self.of_type("session_end") if m["state"] == state]
+
+    def outcomes(self) -> List[tuple]:
+        return [
+            (m["exchangeId"], m["state"], m.get("error")) for m in self.of_type("exchange_outcome")
+        ]
+
+
+class FakeSessionClient:
+    def __init__(self, user_id: str, log: PublishLog, auto_connect: bool = True) -> None:
         self.user_id = user_id
+        self.log = log
         self.auto_connect = auto_connect
         self.tokens: List[str] = []
-        # Every subscribe call, and the channels currently subscribed.
         self.subscribed: List[str] = []
         self.active: set = set()
         self.closed = False
         self.closes = 0
-        self.published: List[Published] = []
+        # What fetch_history answers, oldest first; raise to fail it.
+        self.history: List[Any] = []
+        self.history_error: Optional[BaseException] = None
+        self.history_reads = 0
         self.subscribe_error: Optional[BaseException] = None
         self.token_error: Optional[BaseException] = None
-        # "listen", "subscribe" and "close", in call order.
-        self.lifecycle: List[str] = []
-        self.before_listen: Callable[[], None] = lambda: None
-        self.after_listen: Callable[[], None] = lambda: None
-        self.before_subscribe: Callable[[], None] = lambda: None
-        self.publish_attempts: List[Dict[str, Any]] = []
-        # Called before a publish lands; raise to fail it, block to hold it.
-        self.before_publish: Callable[[Dict[str, Any]], None] = lambda _message: None
         self._on_message: Any = None
         self._on_status: Any = None
 
@@ -256,102 +240,42 @@ class FakeRouteClient:
         self.tokens.append(token)
 
     def listen(self, on_message: Any, on_status: Any) -> None:
-        self.before_listen()
-        self.lifecycle.append("listen")
         self._on_message, self._on_status = on_message, on_status
-        self.after_listen()
 
     def subscribe(self, channel: str) -> None:
-        """Only the first subscribe connects by itself; a test connects a later one."""
-        self.before_subscribe()
         if self.subscribe_error is not None:
             raise self.subscribe_error
-        self.lifecycle.append("subscribe")
         self.subscribed.append(channel)
         self.active.add(channel)
-        if self.auto_connect and len(self.subscribed) == 1:
+        if self.auto_connect:
             self.connect()
-
-    @property
-    def resubscribes(self) -> int:
-        return max(len(self.subscribed) - 1, 0)
 
     def connect(self) -> None:
         self.status("connected")
 
     def status(self, category: str) -> None:
         if category == "access_denied":
-            # As pubnub-python does on a 403: every subscription is dropped.
             self.active.clear()
         self._on_status(category)
 
+    def fetch_history(self, channel: str, count: int) -> List[Any]:
+        self.history_reads += 1
+        if self.history_error is not None:
+            raise self.history_error
+        return list(self.history)[-count:]
+
     def publish(self, channel: str, message: Dict[str, Any], meta: Dict[str, Any]) -> None:
-        self.publish_attempts.append(message)
-        self.before_publish(message)
-        self.published.append(Published(channel, message, meta))
+        self.log.publish_attempts.append(message)
+        self.log.before_publish(message)
+        self.log.published.append(Published(channel, message, meta))
 
     def download_artifact(self, ref: Any) -> bytes:
         raise NotImplementedError
 
     def close(self, channel: str) -> None:
-        self.lifecycle.append("close")
         self.closes += 1
         self.closed = True
         self.active.clear()
 
     def deliver(self, channel: str, publisher: str, message: Any) -> None:
         self._on_message(channel, publisher, message)
-
-    def of_type(self, message_type: str) -> List[Dict[str, Any]]:
-        return [p.message for p in list(self.published) if p.message["type"] == message_type]
-
-    def outcomes(self) -> List[tuple]:
-        return [
-            (m["exchangeId"], m["state"], m.get("error")) for m in self.of_type("exchange_outcome")
-        ]
-
-
-@dataclass
-class FakeApi:
-    """Answers from per-method queues of results (an exception is raised), else a default."""
-
-    registered: List[tuple] = field(default_factory=list)
-    refreshed: List[str] = field(default_factory=list)
-    looked_up: List[str] = field(default_factory=list)
-    checkpoints: List[Dict[str, Any]] = field(default_factory=list)
-    register_answers: Deque[Any] = field(default_factory=deque)
-    refresh_answers: Deque[Any] = field(default_factory=deque)
-    refresh_default: Any = None
-    lookup_answers: Deque[Any] = field(default_factory=deque)
-    checkpoint_answers: Deque[Any] = field(default_factory=deque)
-
-    @staticmethod
-    def _answer(answers: Deque[Any], default: Any) -> Any:
-        answer = answers.popleft() if answers else default
-        if callable(answer):
-            answer = answer()
-        if isinstance(answer, BaseException):
-            raise answer
-        return answer
-
-    def register_route(self, instance_id: str, max_sessions: int) -> RouteGrant:
-        self.registered.append((instance_id, max_sessions))
-        return self._answer(self.register_answers, route_grant())
-
-    def refresh_route_token(self, route_id: str) -> RouteToken:
-        self.refreshed.append(route_id)
-        return self._answer(self.refresh_answers, self.refresh_default)
-
-    def get_session(self, session_id: str) -> SessionManifest:
-        self.looked_up.append(session_id)
-        return self._answer(self.lookup_answers, manifest(session_id))
-
-    def post_checkpoint(self, batch: Dict[str, Any]) -> None:
-        self.checkpoints.append(batch)
-        self._answer(self.checkpoint_answers, None)
-
-    def events(self) -> List[Dict[str, Any]]:
-        return [event for batch in list(self.checkpoints) for event in batch["events"]]
-
-    def probe_echoes(self) -> List[str]:
-        return [nonce for batch in list(self.checkpoints) for nonce in batch["probeEchoes"]]
