@@ -346,3 +346,163 @@ class TestProviderClose:
         provider.receiver.deliver(BACKEND, _message("session_failed", 0, error="route_lost"))
         provider.receiver.terminate("closed")
         assert provider.receiver.state == "failed"
+
+
+class TestNativeSessionStream:
+    """Streams an agent opens from an exchange, as the new wire announces and ends them."""
+
+    STARTED = {
+        **_message("stream_started", 0),
+        "exchangeId": "ex-1",
+        "streamId": "quotes-abc",
+        "kind": "native",
+        "direction": "outbound",
+        "format": "events",
+        "affinity": "shared",
+        "declaredStream": "quotes",
+    }
+
+    def _receiving(self) -> "tuple[ConsumerReceiver, List[Any]]":
+        events: List[Any] = []
+        receiver = ConsumerReceiver(
+            counterparts=consumer_counterparts(
+                session_id=SESSION, provider_uuid=PROVIDER, backend_uuid=BACKEND, new_wire=True
+            ),
+            scheduler=ManualScheduler(),
+            recover=lambda: None,
+            state="ready",
+            on_native_stream_started=lambda started: events.append(("started", started)),
+            on_stream_ended=lambda key: events.append(("ended", *key)),
+            on_stream_failed=lambda failure: events.append(("failed", *failure)),
+        )
+        receiver.track_exchange("ex-1")
+        return receiver, events
+
+    def _from_instance(self, message_type: str, seq: int, **fields: Any) -> Dict[str, Any]:
+        return _message(message_type, seq, **{"exchangeId": "ex-1", "streamId": "quotes-abc", **fields})
+
+    def test_starts_only_when_the_backend_announces_it_never_the_instance(self) -> None:
+        receiver, events = self._receiving()
+        receiver.deliver(PROVIDER, {**self.STARTED, "seq": 1})
+        assert events == []
+
+        receiver.deliver(BACKEND, self.STARTED)
+        [(kind, started)] = events
+        assert kind == "started"
+        assert (
+            started.exchange_id,
+            started.stream_id,
+            started.format,
+            started.affinity,
+            started.declared_stream,
+            started.metadata,
+        ) == ("ex-1", "quotes-abc", "events", "shared", "quotes", None)
+
+    def test_ignores_a_stream_announced_for_an_exchange_this_session_never_sent(self) -> None:
+        receiver, events = self._receiving()
+        receiver.deliver(BACKEND, {**self.STARTED, "exchangeId": "ex-other"})
+        assert events == []
+
+    def test_ignores_a_stream_of_another_kind_format_or_affinity(self) -> None:
+        receiver, events = self._receiving()
+        for override in ({"kind": "foreign_subscribe"}, {"format": "video"}, {"affinity": "x"}):
+            receiver.deliver(BACKEND, {**self.STARTED, **override})
+        assert events == []
+
+    def test_ends_from_the_instance_after_its_exchange_settled_as_a_stream_outlives_it(self) -> None:
+        receiver, events = self._receiving()
+        receiver.deliver(BACKEND, self.STARTED)
+        receiver.deliver(PROVIDER, self._from_instance("exchange_outcome", 1, state="completed"))
+        receiver.deliver(PROVIDER, self._from_instance("stream_ended", 2))
+        assert events[-1] == ("ended", "ex-1", "quotes-abc")
+
+    def test_starts_the_same_shared_stream_again_for_a_later_exchange_and_ends_each_alone(
+        self,
+    ) -> None:
+        receiver, events = self._receiving()
+        receiver.track_exchange("ex-2")
+        receiver.deliver(BACKEND, self.STARTED)
+        receiver.deliver(PROVIDER, self._from_instance("stream_ended", 1))
+        receiver.deliver(BACKEND, {**self.STARTED, "exchangeId": "ex-2"})
+        receiver.deliver(PROVIDER, {**self._from_instance("stream_ended", 2), "exchangeId": "ex-2"})
+
+        assert [(e[0], e[1].exchange_id if e[0] == "started" else e[1]) for e in events] == [
+            ("started", "ex-1"),
+            ("ended", "ex-1"),
+            ("started", "ex-2"),
+            ("ended", "ex-2"),
+        ]
+
+    def test_discovers_a_stream_announced_after_its_exchange_settled_never_replaying_an_ended_one(
+        self,
+    ) -> None:
+        receiver, events = self._receiving()
+        receiver.deliver(PROVIDER, self._from_instance("exchange_outcome", 1, state="completed"))
+        receiver.deliver(BACKEND, self.STARTED)
+        receiver.deliver(PROVIDER, self._from_instance("stream_ended", 2))
+        receiver.deliver(BACKEND, self.STARTED)
+
+        assert [e[0] for e in events] == ["started", "ended"]
+
+    def test_keeps_tracking_a_long_lived_stream_however_many_short_ones_come_and_go(self) -> None:
+        receiver, events = self._receiving()
+        receiver.deliver(BACKEND, self.STARTED)
+        seq = 0
+        for i in range(1_100):
+            receiver.deliver(BACKEND, {**self.STARTED, "streamId": f"short-{i}"})
+            seq += 1
+            receiver.deliver(PROVIDER, self._from_instance("stream_ended", seq, streamId=f"short-{i}"))
+        receiver.deliver(PROVIDER, self._from_instance("stream_ended", seq + 1))
+
+        assert events[-1] == ("ended", "ex-1", "quotes-abc")
+
+    def test_fails_with_the_reason_given_and_ignores_an_ending_for_a_stream_never_started(
+        self,
+    ) -> None:
+        receiver, events = self._receiving()
+        receiver.deliver(
+            PROVIDER, self._from_instance("stream_failed", 1, streamId="other", reason="producer_lost")
+        )
+        assert events == []
+        receiver.deliver(BACKEND, self.STARTED)
+        receiver.deliver(PROVIDER, self._from_instance("stream_failed", 2, reason="producer_lost"))
+        assert events[-1] == ("failed", "ex-1", "quotes-abc", "producer_lost")
+
+    def test_fails_a_stream_on_the_backends_stream_failed(self) -> None:
+        receiver, events = self._receiving()
+        receiver.deliver(BACKEND, self.STARTED)
+        receiver.deliver(BACKEND, {**self._from_instance("stream_failed", 0), "reason": "revoked"})
+        assert events[-1] == ("failed", "ex-1", "quotes-abc", "revoked")
+
+    @pytest.mark.parametrize(
+        "ending, expected",
+        [
+            ({"type": "stream_ended"}, ("ended", "ex-1", "quotes-abc")),
+            (
+                {"type": "stream_failed", "reason": "producer_lost"},
+                ("failed", "ex-1", "quotes-abc", "producer_lost"),
+            ),
+        ],
+    )
+    def test_applies_an_ending_that_arrived_before_its_announcement_once_recovery_replays_it(
+        self, ending: Dict[str, Any], expected: tuple
+    ) -> None:
+        receiver, events = self._receiving()
+        stop = {**self._from_instance(ending["type"], 1), **ending}
+        receiver.deliver(PROVIDER, stop)
+        assert events == []
+
+        receiver.deliver(BACKEND, self.STARTED, replayed=True)
+        receiver.deliver(PROVIDER, stop, replayed=True)
+
+        assert [e[0] for e in events] == ["started", expected[0]]
+        assert events[-1] == expected
+
+    def test_keeps_reading_a_stream_whose_id_an_earlier_setup_refusal_named(self) -> None:
+        receiver, events = self._receiving()
+        refusal = {**self._from_instance("stream_failed", 0), "reason": "unknown_declared_stream"}
+        receiver.deliver(BACKEND, refusal)
+
+        receiver.deliver(BACKEND, self.STARTED)
+
+        assert [e[0] for e in events] == ["started"]

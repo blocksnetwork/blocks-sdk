@@ -882,3 +882,118 @@ def test_gives_each_session_handler_its_own_openers_token_with_the_agent_credent
         }
         for session_id in ("s1", "s2")
     ]
+
+
+
+def test_opens_a_session_from_an_exchange_on_the_agents_credential_naming_its_parent(
+    backend, monkeypatch
+) -> None:
+    from blocks_network import SessionError
+    from blocks_network._session import http as session_http
+
+    backend["real_sessions"] = True
+    opens: List[Dict[str, Any]] = []
+
+    def open_session(_self, agent_name, idempotency_key=None, parent=None):
+        opens.append({"agent": agent_name, "parent": parent.wire() if parent else None})
+        raise SessionError("SESSION_NO_ROUTE", "no route")
+
+    monkeypatch.setattr(session_http.SessionHttp, "open_session", open_session)
+    refused: List[str] = []
+
+    def on_exchange(_ctx, exchange):
+        try:
+            exchange.sessions.call("other_agent", "hi")
+        except SessionError as err:
+            refused.append(err.code)
+        return {}
+
+    control = FakePubNub("control")
+    _start(backend, control, on_exchange=on_exchange)
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    control.deliver(INSTANCE_CHANNEL, "blocks-backend", SESSION_NEW)
+    wait_for(lambda: backend["created"] and backend["created"][0].of_type("session_ready"))
+
+    backend["created"][0].deliver(
+        "sess.s1", "con-1", _from_creator(1, "exchange", exchangeId="e1", requestParts=[])
+    )
+
+    wait_for(lambda: backend["created"][0].of_type("exchange_outcome"))
+    assert refused == ["SESSION_NO_ROUTE"]
+    assert opens == [
+        {
+            "agent": "other_agent",
+            "parent": {"sessionId": "s1", "exchangeId": "e1", "instanceId": "AG-echo_agent-1"},
+        }
+    ]
+
+
+def test_closes_a_session_an_exchange_opened_and_left_open_when_the_instance_stops(
+    backend, monkeypatch
+) -> None:
+    from blocks_network._session import client as session_client_module
+    from blocks_network._session import http as session_http
+    from blocks_network._session import session as session_module
+    from blocks_network._session.http import OpenedSession
+
+    backend["real_sessions"] = True
+    monkeypatch.setattr(session_module, "SESSION_CLOSE_SETTLE_S", 0.2)
+    opened = OpenedSession(
+        session_id="child",
+        session_channel="sess.child",
+        pam_token="child-token",
+        ttl_minutes=60,
+        consumer_transport_uuid="con-child",
+        provider_transport_uuid="prov-child",
+        backend_transport_uuid="blocks-backend",
+    )
+    monkeypatch.setattr(
+        session_http.SessionHttp, "open_session", lambda *_a, **_k: opened
+    )
+    children: List[FakePubNub] = []
+
+    class ChildPubNub(FakePubNub):
+        def subscribe(self) -> _Chain:
+            # As PubNub does: the connected status comes later, from its own thread.
+            def done(args):
+                self.subscribed.append(args["channels"])
+                threading.Thread(target=self.status, args=("PNConnectedCategory",)).start()
+
+            return _Chain(done)
+
+        def unsubscribe_all(self) -> None:
+            pass
+
+    def child_pubnub(**kwargs: Any) -> FakePubNub:
+        child = ChildPubNub(kwargs["user_id"])
+        # The provider's session_ready, read from History at open.
+        child.history = [
+            (1, "prov-child", {"type": "session_ready", "sessionId": "child", "seq": 1, "ts": 1})
+        ]
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(session_client_module, "create_pubnub_client", child_pubnub)
+    held: List[Any] = []
+
+    def on_exchange(_ctx, exchange):
+        held.append(exchange.sessions.open_session("other_agent"))
+        return {}
+
+    control = FakePubNub("control")
+    handle = _start(backend, control, on_exchange=on_exchange)
+    wait_for(lambda: _has(control.last_state(), status="offered"))
+    control.deliver(INSTANCE_CHANNEL, "blocks-backend", SESSION_NEW)
+    wait_for(lambda: backend["created"] and backend["created"][0].of_type("session_ready"))
+    backend["created"][0].deliver(
+        "sess.s1", "con-1", _from_creator(1, "exchange", exchangeId="e1", requestParts=[])
+    )
+    wait_for(lambda: backend["created"][0].of_type("exchange_outcome"))
+    [child] = children
+    assert held[0].state == "ready" and child.of_type("session_close") == []
+
+    handle.stop()
+
+    wait_for(lambda: ("stop", None) in child.presence_calls, timeout=5)
+    assert len(child.of_type("session_close")) == 1
+    assert child.listeners == []

@@ -61,6 +61,20 @@ const clients = await signInAndGetClients({
 await clients.translator.sendMessage({ /* ... */ });
 ```
 
+### Sessions (experimental)
+
+`signInAndGetSessionClient(s)` take the same options and run the same sign-in,
+but return the session client, `BlocksClient`, instead of a `TaskClient`.
+Sessions are a preview: the backend refuses them with `SESSIONS_DISABLED`
+until they are enabled for your org.
+
+```ts
+import { signInAndGetSessionClient } from '@blocks-network/embed-auth';
+
+const client = await signInAndGetSessionClient({ agent: 'translator' });
+const session = await client.openSession('translator');
+```
+
 ### Backend and CDM resolution
 
 `signInAndGetClient(s)` resolve the Blocks backend in this order:

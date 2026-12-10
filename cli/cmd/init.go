@@ -73,7 +73,8 @@ web app both search the registry for the agents to call.
       blocks init my_caller --mode consumer --agent <name> --yes
 
   --mode provider (default; alias connect-agent): build an agent. Produces
-    handler.{ts,py}, trigger.{ts,py}, and agent-card.json. Start it with
+    handler.{ts,py} (task and session handlers), trigger.{ts,py} (calls a task),
+    session.{ts,py} (opens a session) and agent-card.json. Start it with
     'blocks run' and register it with 'blocks register' or 'blocks publish'.
 
   --mode webapp --agent <name> [--agent <name2> ...]: scaffold a static page

@@ -872,7 +872,7 @@ describe('session provider runtime', () => {
       client.publish.mock.calls.filter(([p]) => p.message.type === 'exchange_artifact').length;
 
     it.each(['policy_rejected', 'policy_unavailable'])(
-      'ends the exchange failed · policy_rejected though the handler returns normally (%s)',
+      'ends the exchange failed · with the refusal error though the handler returns normally (%s)',
       async (error) => {
         const { client, open } = await startRuntime({
           onExchange: async (_ctx, exchange) => {
@@ -883,7 +883,7 @@ describe('session provider runtime', () => {
         refusing(client(), error);
         open({ exchangeId: 'ex1', requestParts: [] });
         await vi.waitFor(() => expect(outcomes(client())).toHaveLength(1));
-        expect(outcomes(client())).toEqual([['ex1', 'failed', 'policy_rejected']]);
+        expect(outcomes(client())).toEqual([['ex1', 'failed', error]]);
       },
     );
 
@@ -1944,6 +1944,34 @@ describe('replay after a reconnect', () => {
     expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'max_lifetime');
   });
 
+  it('reads a read queued behind another back to where it was asked for', async () => {
+    fakeTimers();
+    const onSessionClose = vi.fn();
+    const { client } = await readySession({ onExchange: () => ({}), onSessionClose });
+    publishCreator(client(), storedExchange(1, 'ex1'), true);
+    await vi.advanceTimersByTimeAsync(0);
+    const releaseFirst = holdNextRead(client());
+    const releaseSecond = holdNextRead(client());
+
+    reconnect(client());
+    await vi.advanceTimersByTimeAsync(0);
+    reconnect(client());
+    publishCreator(client(), { ...storedExchange(2, 'ex2'), timetoken: '1003' }, true);
+    releaseFirst();
+    await vi.advanceTimersByTimeAsync(0);
+    // Absent from the first read's page, below the live message the second read waited behind.
+    client().history[CHANNEL].splice(1, 0, {
+      uuid: BACKEND_UUID,
+      message: backendEnd('closed', 'max_lifetime'),
+      timetoken: '1002',
+    });
+    releaseSecond();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(readEnds(client()).slice(-2)).toEqual(['1001', '1001']);
+    expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'max_lifetime');
+  });
+
   it('settles an exchange canceled in the same read without running its handler', async () => {
     fakeTimers();
     const onExchange = vi.fn(() => ({}));
@@ -2144,7 +2172,7 @@ describe('replay after a reconnect', () => {
     expect(onSessionClose).toHaveBeenCalledWith(expect.anything(), 'consumer_closed');
   });
 
-  it('runs reads one at a time, each from the cursor the previous one left', async () => {
+  it('runs reads one at a time, each from the cursor as it was asked for', async () => {
     fakeTimers();
     const { client } = await readySession({ onExchange: () => ({}) });
     const callsBefore = client().fetchMessages.mock.calls.length;
@@ -2159,7 +2187,7 @@ describe('replay after a reconnect', () => {
     release();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(readEnds(client()).slice(callsBefore)).toEqual([undefined, '1001', '1001']);
+    expect(readEnds(client()).slice(callsBefore)).toEqual([undefined, undefined, undefined]);
   });
 
   it('keeps the idle clock from expiring while a held message waits on History', async () => {

@@ -29,11 +29,11 @@ SDK concept and uses current APIs.
 | [echo](./echo/)                             | Request/response          | Simplest handler: parse input, return text         |
 | [adder](./adder/)                           | Request/response          | Structured JSON input validation and output        |
 | [echo-stream](./echo-stream/)               | Request streaming         | Stream output chunk-by-chunk, then return artifact |
-| [orchestrator](./orchestrator/)             | Orchestration             | Fan out sub-tasks to other agents, collect results |
+| [orchestrator](./orchestrator/)             | Orchestration             | Fan out calls to other agents (tasks or child sessions), collect results |
 | [stock-sim](./stock-sim/)                   | Pipe streaming (provider) | Long-running stream of events                      |
 | [stock-sim-consumer](./stock-sim-consumer/) | Pipe streaming (consumer) | Submit pipe task, consume stream in real time      |
 | [advanced-stream](./advanced-stream/)       | Advanced streams          | Multi-stream, schema-validated events, and shared-affinity broadcast on one task |
-| [lifecycle](./lifecycle/)                   | Task lifecycle            | Built-in cancel + provider-composed pause/resume + consumer-composed retry |
+| [lifecycle](./lifecycle/)                   | Lifecycle                 | Cancel and retry (tasks and sessions); pause/resume on tasks |
 | [chat-agent](./chat-agent/)                 | Multi-turn chat           | Conversation that remembers context across turns   |
 | [inbound-stream](./inbound-stream/)         | Inbound streaming         | Consumer streams bytes and events to the agent     |
 | [file-echo](./file-echo/)                   | File input and output     | Receive a file input, return a file artifact       |
@@ -44,6 +44,44 @@ SDK concept and uses current APIs.
 | [connections-chain](./connections-chain/) | Integration connections | Call the Salesforce agent as the user who sent the task |
 | [session-echo](./session-echo/)             | Sessions (experimental)   | Open one session, send many exchanges over it      |
 
+## Session versions (experimental)
+
+`echo`, `adder`, `chat-agent`, `claude-code`, `file-echo`, `lifecycle` and `orchestrator` also serve sessions. Each keeps
+its task handler and adds `onSessionOpen`, `onExchange` and `onSessionClose`
+in the same `handler.ts`, plus an `agent.ts` and a `session-consumer.ts`:
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks (`blocks run` serves tasks only)
+npm run consumer:session   # in another terminal
+```
+
+`file-echo` has no `consumer:session` script: its consumer is `../file-consumer`
+(`npx tsx index.ts`).
+
+`lifecycle` covers cancel and retry in a session; pause and resume have no
+session equivalent. `orchestrator` calls other agents with
+`exchange.sessions.call()`.
+
+The consumer examples `request-consumer`, `connect-consumer`, `auth-consumer`
+and `file-consumer` are session consumers: they use `BlocksClient`, and
+`connect-consumer` reads a session's transcript with `readTranscript()`. They
+need the agent they call running with `npm run start:sessions`
+(`session_echo`, started with `npm start` in `session-echo/`, for the first three).
+
+Sessions are a preview, refused with `SESSIONS_DISABLED` until enabled for your
+organization.
+
+### Streams under sessions
+
+`echo-stream`, `advanced-stream`, `stock-sim` and `stock-sim-consumer` serve
+sessions the same way, with `npm run start:sessions` and
+`npm run consumer:session`. In a session the agent opens a stream with
+`exchange.createStream()` and the consumer reads it with
+`exchange.onStream()`; `stream-consumer/session.ts` is a generic reader.
+`bidi-chat` and `inbound-stream` stay task-only: a session stream is
+agent-to-consumer only, and the service refuses a stream the consumer writes to.
+
 ## Advanced Examples
 
 These demonstrate more complex integrations. They use the same SDK
@@ -51,7 +89,7 @@ surface but wrap external tools or services.
 
 | Example                       | Description                                        |
 | ----------------------------- | -------------------------------------------------- |
-| [claude-code](./claude-code/) | Wraps the Claude Code CLI with real-time streaming |
+| [claude-code](./claude-code/) | Wraps the Claude Code CLI, read-only by default, with a session per conversation |
 
 ## Quick Start
 

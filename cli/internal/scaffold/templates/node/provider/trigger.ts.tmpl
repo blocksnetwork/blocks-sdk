@@ -24,7 +24,7 @@ async function main() {
 
   const session = await client.sendMessage({
     agentName: '{{.Name}}',
-    requestParts: [textPart('Hello from trigger!', 'request')],
+    requestParts: [textPart('Hello from trigger!')],
   });
 
   console.log('Task created:', session.taskId);

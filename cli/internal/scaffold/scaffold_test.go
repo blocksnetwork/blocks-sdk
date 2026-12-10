@@ -38,7 +38,7 @@ func TestProjectPythonDefault(t *testing.T) {
 	}
 
 	expectedFiles := []string{
-		"agent-card.json", "handler.py", "trigger.py", "pyproject.toml",
+		"agent-card.json", "handler.py", "trigger.py", "session.py", "pyproject.toml",
 		".env", ".gitignore", "Dockerfile",
 	}
 	for _, f := range expectedFiles {
@@ -64,7 +64,7 @@ func TestProjectNodeDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	expected := []string{"agent-card.json", "handler.ts", "trigger.ts", "package.json"}
+	expected := []string{"agent-card.json", "handler.ts", "trigger.ts", "session.ts", "package.json"}
 	for _, f := range expected {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("expected file %q to exist", f)
@@ -175,8 +175,8 @@ func TestProjectAgentCardContent(t *testing.T) {
 	if !ok {
 		t.Fatal("io.inputs[0] wrong type")
 	}
-	if input0["id"] != "request" {
-		t.Errorf("io.inputs[0].id = %v, want %q", input0["id"], "request")
+	if input0["id"] != "text" {
+		t.Errorf("io.inputs[0].id = %v, want %q", input0["id"], "text")
 	}
 	if input0["contentType"] != "application/json" {
 		t.Errorf("io.inputs[0].contentType = %v, want %q", input0["contentType"], "application/json")

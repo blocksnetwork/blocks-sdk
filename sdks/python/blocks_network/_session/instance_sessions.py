@@ -5,14 +5,17 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from . import wire
 from ..connections import UnavailableConnectionsClient
 from .exchange_input import DeclaredInput
-from .provider_session import ProviderSession, SessionOffer, spawn_daemon
-from .provider_transport import SessionClient
+from .provider_session import ProviderSession, SessionOffer, SessionsForExchange, spawn_daemon
+from .provider_streams import ProviderStreams
+from .provider_types import SessionDelegation
+from .provider_transport import SessionClient, fetch_session_history
 from .provider_types import SessionHandlers
 from .scheduler import Cancellable, Scheduler
 from .session_limits import SessionLimits
@@ -22,7 +25,8 @@ logger = logging.getLogger(__name__)
 SESSION_NEW = "session_new"
 INSTANCE_ENDED = "instance_ended"
 
-HISTORY_CATCH_UP = 25
+# The waits before each retry of a failed History read; after the last one fails, it gives up.
+HISTORY_RETRY_S: Tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)
 # A session whose channel cannot be subscribed in this long fails rather than holding its seat.
 SESSION_CONNECT_TIMEOUT_S = 10.0
 _ENDED_SESSION_LIMIT = 1_024
@@ -59,7 +63,40 @@ def parse_session_offer(value: Any) -> Optional[SessionOffer]:
         ttl_minutes=ttl,
         org_id=org_id,
         caller_claims=claims if isinstance(claims, dict) else {},
+        delegation=parse_delegation(value.get("delegation")),
     )
+
+
+_DELEGATION_STRINGS = (
+    ("parentSessionId", "parent_session_id"),
+    ("parentExchangeId", "parent_exchange_id"),
+    ("rootSessionId", "root_session_id"),
+    ("subjectUserId", "subject_user_id"),
+)
+
+
+def parse_delegation(value: Any) -> Optional[SessionDelegation]:
+    """An offer whose ``delegation`` is malformed is served as a session with none."""
+    if not isinstance(value, dict):
+        return None
+    depth = value.get("depth")
+    if not all(_is_text(value.get(key)) for key, _ in _DELEGATION_STRINGS):
+        return None
+    if not isinstance(depth, int) or isinstance(depth, bool) or depth < 1:
+        return None
+    return SessionDelegation(
+        **{field: value[key] for key, field in _DELEGATION_STRINGS}, depth=depth
+    )
+
+
+@dataclass
+class _HistoryRead:
+    on_first_attempt: Optional[Callable[[], None]]
+    # Fixed when the read is asked for: a live message applied while it waits behind another
+    # read, or between its retries, must not move it past what it missed.
+    end: Optional[int]
+    open_at_start: Dict[str, int] = field(default_factory=dict)
+    attempt: int = 0
 
 
 class _SessionWorker:
@@ -75,7 +112,10 @@ class _SessionWorker:
         clock: Callable[[], float],
         inputs: Sequence[DeclaredInput],
         connections: Any,
+        sessions_for: Optional[SessionsForExchange],
+        upload: Optional[Tuple[str, Any]],
         on_ended: Callable[[], None],
+        streams: Optional[ProviderStreams] = None,
     ) -> None:
         self._offer = offer
         self._scheduler = scheduler
@@ -83,6 +123,8 @@ class _SessionWorker:
         self._started = False
         self._released = False
         self._connect_timer: Optional[Cancellable] = None
+        self._reads: Deque[_HistoryRead] = deque()
+        self._reading = False
         self.ended = threading.Event()
         self._client = create_client()
         self._client.set_token(offer.pam_token)
@@ -102,6 +144,10 @@ class _SessionWorker:
             clock=clock,
             inputs=inputs,
             connections=connections,
+            sessions_for=sessions_for,
+            upload=upload,
+            streams=streams,
+            read_history=self._read_history,
         )
 
     def start(self) -> None:
@@ -130,14 +176,26 @@ class _SessionWorker:
         )
         self.session.fail_open("provider_error")
 
-    def _on_message(self, channel: Optional[str], publisher: Optional[str], message: Any) -> None:
+    def _on_message(
+        self,
+        channel: Optional[str],
+        publisher: Optional[str],
+        message: Any,
+        timetoken: Optional[int] = None,
+    ) -> None:
         if channel == self._offer.channel and isinstance(publisher, str):
-            self.session.receive(publisher, message)
+            self.session.receive(publisher, message, timetoken)
 
     def _on_status(self, category: str) -> None:
         # A refused token: nothing more can be published or heard on this session.
         if category == "access_denied":
             self.session.end_locally("session_access_revoked", wire.STATE_FAILED)
+            return
+        if category == "reconnected":
+            with self._lock:
+                started = self._started
+            if started:
+                self._read_history()
             return
         if category != "connected":
             return
@@ -151,18 +209,68 @@ class _SessionWorker:
         spawn_daemon(self._catch_up_then_start)
 
     def _catch_up_then_start(self) -> None:
-        """Read History first: a close sent before this subscription ends the session unopened."""
+        """A close sent before this subscription is in History and ends the session unopened.
+        The open waits for the first attempt only; a failed one retries meanwhile."""
+        self._read_history(self.session.start)
+
+    def _read_history(self, on_first_attempt: Optional[Callable[[], None]] = None) -> None:
+        """Reads run one at a time, each back to the session's cursor as it stood when the read
+        was asked for."""
+        read = _HistoryRead(on_first_attempt, self.session.history_cursor)
+        with self._lock:
+            self._reads.append(read)
+            if self._reading:
+                return
+            self._reading = True
+        spawn_daemon(self._run_reads)
+
+    def _run_reads(self, resumed: Optional[_HistoryRead] = None) -> None:
+        read = resumed
+        while True:
+            if read is None:
+                with self._lock:
+                    if not self._reads:
+                        self._reading = False
+                        return
+                    read = self._reads.popleft()
+                read.open_at_start = self.session.begin_history_read()
+            entries = self._attempt(read)
+            if entries is None:
+                return
+            self.session.end_history_read(read.open_at_start, entries)
+            self._first_attempt_done(read)
+            read = None
+
+    def _attempt(self, read: _HistoryRead) -> Optional[List[Any]]:
+        """What the read returned, or empty once it gives up; None when a retry is scheduled,
+        which resumes the reads. A failed attempt changes nothing."""
+        if self._released:
+            return []
         try:
-            history = self._client.fetch_history(self._offer.channel, HISTORY_CATCH_UP)
-        except Exception as err:
-            logger.warning(
-                "session history read at open failed (session %s): %s", self._offer.session_id, err
+            return fetch_session_history(
+                self._client, self._offer.channel, read.end, lambda: self._released
             )
-            history = []
-        for _, publisher, message in history:
-            if isinstance(publisher, str):
-                self.session.receive(publisher, message)
-        self.session.start()
+        except Exception as err:
+            wait = HISTORY_RETRY_S[read.attempt] if read.attempt < len(HISTORY_RETRY_S) else None
+            read.attempt += 1
+            logger.warning(
+                "session history read failed (session %s, attempt %d); %s: %s",
+                self._offer.session_id,
+                read.attempt,
+                "giving up" if wait is None else "retrying",
+                err,
+            )
+            if wait is None:
+                return []
+            self._first_attempt_done(read)
+            self._scheduler.call_later(wait, lambda: spawn_daemon(lambda: self._run_reads(read)))
+            return None
+
+    @staticmethod
+    def _first_attempt_done(read: _HistoryRead) -> None:
+        callback, read.on_first_attempt = read.on_first_attempt, None
+        if callback is not None:
+            callback()
 
     def _release(self) -> None:
         with self._lock:
@@ -192,7 +300,10 @@ class InstanceSessions:
         clock: Callable[[], float] = time.monotonic,
         inputs: Sequence[DeclaredInput] = (),
         connections_for: Callable[[str], Any] = lambda _session_id: UnavailableConnectionsClient(),
+        sessions_for: Optional[SessionsForExchange] = None,
+        upload: Optional[Tuple[str, Any]] = None,
         on_instance_ended: Callable[[], None] = lambda: None,
+        streams: Optional[ProviderStreams] = None,
     ) -> None:
         self._max_sessions = (
             max_sessions
@@ -207,6 +318,9 @@ class InstanceSessions:
         self._clock = clock
         self._inputs = inputs
         self._connections_for = connections_for
+        self._sessions_for = sessions_for
+        self._upload = upload
+        self._streams = streams
         self._on_instance_ended = on_instance_ended
         self._lock = threading.Lock()
         self._workers: Dict[str, _SessionWorker] = {}
@@ -252,7 +366,10 @@ class InstanceSessions:
                 self._clock,
                 self._inputs,
                 self._connections_for(offer.session_id),
+                self._sessions_for,
+                self._upload,
                 lambda: self._mark_ended(offer.session_id),
+                self._streams,
             )
             self._workers[offer.session_id] = worker
             # Counted with this session in; a draining instance refuses every offer.

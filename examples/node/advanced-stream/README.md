@@ -83,3 +83,18 @@ and always show exactly the ticks the current task produced.
   conformant to the card schema).
 - Add another declared stream to `agent-card.json` and a matching branch
   in the consumer.
+
+## Sessions (experimental)
+
+The handler file also exports `onExchange`. One exchange opens the three card-declared streams (`events`, `raw`, `broadcast`) by name with `exchange.createStream({ declaredStream })` and ends them after `ticks` ticks. The consumer reads each by its name and format.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks (`blocks run` serves tasks only)
+npm run consumer:session   # in another terminal
+# or: npx tsx session-consumer.ts 3   # number of ticks
+```
+
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.
+
+Shared means shared by the exchanges of one session; each session gets its own stream.

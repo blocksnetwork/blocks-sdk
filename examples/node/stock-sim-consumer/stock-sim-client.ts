@@ -1,6 +1,9 @@
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import type { TaskClient } from '@blocks-network/sdk';
+import type { ExchangeSessions, SessionStreamReader, TaskClient } from '@blocks-network/sdk';
+
+const SESSION_PROVIDER = 'stock_sim';
+const DRAIN_TIMEOUT_MS = 10_000;
 
 const DEFAULT_SYMBOLS = 'AAPL,MSFT,NVDA';
 const DEFAULT_DURATION_MINUTES = 1;
@@ -167,6 +170,86 @@ export async function runStockSimTask(options: {
     quotesReceived,
     lastQuotes,
   };
+}
+
+export interface StockSessionResult {
+  symbols: string[];
+  seconds: number;
+  quotesReceived: number;
+  lastQuotes: Record<string, StockQuote>;
+}
+
+/**
+ * Session version: opens a session with the stock_sim agent, asks for one
+ * quote run and reads its `prices` stream. `exchangeSessions` is
+ * `exchange.sessions` when called from a handler, or a `BlocksClient`.
+ */
+export async function runStockSimSession(options: {
+  exchangeSessions: Pick<ExchangeSessions, 'openSession'>;
+  symbols: string[];
+  seconds: number;
+  /** Cancels the child exchange and ends the child session. */
+  signal?: AbortSignal;
+  log?: (line: string) => void;
+}): Promise<StockSessionResult> {
+  const { exchangeSessions, symbols, seconds, signal, log } = options;
+  const session = await exchangeSessions.openSession(SESSION_PROVIDER);
+  const lastQuotes: Record<string, StockQuote> = {};
+  let quotesReceived = 0;
+  try {
+    const exchange = session.send([
+      { partId: 'symbols', text: JSON.stringify({ symbols: symbols.join(','), seconds }) },
+    ]);
+    const cancelChild = () => void exchange.cancel().catch(() => undefined);
+    if (signal?.aborted) cancelChild();
+    signal?.addEventListener('abort', cancelChild, { once: true });
+
+    // The child ends the stream when its run ends. Wait for the reader to
+    // drain what is still in flight, and stop it if the end never arrives.
+    let reader: SessionStreamReader | undefined;
+    let reading: Promise<void> | undefined;
+    exchange.onStream((stream) => {
+      reader = stream;
+      reading = (async () => {
+        for await (const ev of stream.events<unknown>()) {
+          for (const quote of normalizeQuotes(ev)) {
+            lastQuotes[quote.symbol] = quote;
+            quotesReceived += 1;
+            log?.(`${quote.symbol} $${quote.price.toFixed(2)} (${formatChange(quote.change)})`);
+          }
+        }
+      })();
+      reading.catch(() => {}); // the failure is raised where `reading` is awaited
+    });
+
+    let outcome;
+    try {
+      outcome = await exchange.waitForOutcome((seconds + 30) * 1000);
+    } finally {
+      signal?.removeEventListener('abort', cancelChild);
+    }
+    if (reading) {
+      await settleWithin(reading, DRAIN_TIMEOUT_MS);
+      await reader?.stop();
+      await reading;
+    }
+    if (outcome.state !== 'completed') {
+      throw new Error(`stock_sim exchange ${outcome.state}: ${outcome.error ?? 'no error given'}`);
+    }
+  } finally {
+    await session.close();
+  }
+  return { symbols, seconds, quotesReceived, lastQuotes };
+}
+
+/** Resolves when `reading` settles or after `ms`, and clears the timer either way. */
+async function settleWithin(reading: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([reading, new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function normalizeSymbols(raw: string): string[] {

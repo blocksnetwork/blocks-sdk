@@ -6,7 +6,10 @@
   "scripts": {
     "start": "blocks run",
     "build": "tsc",
-    "check": "tsc --noEmit && blocks check"
+    "check": "tsc --noEmit && blocks check",
+    "start:sessions": "tsx agent.ts",
+    "test": "node --import tsx --test policy-checks.ts",
+    "consumer:session": "tsx session-consumer.ts"
   },
   "dependencies": {
     "@blocks-network/sdk": "*",
@@ -15,6 +18,7 @@
   },
   "devDependencies": {
     "typescript": "^5.4.5",
-    "@types/which": "^3.0.0"
+    "@types/which": "^3.0.0",
+    "tsx": "^4.21.0"
   }
 }

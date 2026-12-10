@@ -10,7 +10,9 @@
  * This module is the only place that wires those primitives together for
  * page consumers.
  */
-import { TaskClient } from '@blocks-network/sdk';
+// Namespace import: an SDK without the sessions preview lacks BlocksClient, and a named import would break task-only sign-in.
+import * as sdk from '@blocks-network/sdk';
+import type { TaskClient } from '@blocks-network/sdk';
 
 import { resolveBackendBaseUrl, resolveCdmUrl } from './config.js';
 import { MAX_AGENTS } from './constants.js';
@@ -49,7 +51,7 @@ function getStorage(): StorageBackend {
 }
 
 /** TaskClient factory test seam — unit tests stub SDK creation. */
-type TaskClientFactory = typeof TaskClient.create;
+type TaskClientFactory = typeof sdk.TaskClient.create;
 let taskClientFactoryOverride: TaskClientFactory | null = null;
 export function __setTaskClientFactoryForTesting(
   f: TaskClientFactory | null,
@@ -58,8 +60,44 @@ export function __setTaskClientFactoryForTesting(
 }
 
 function getTaskClientFactory(): TaskClientFactory {
-  return taskClientFactoryOverride ?? TaskClient.create.bind(TaskClient);
+  return taskClientFactoryOverride ?? sdk.TaskClient.create.bind(sdk.TaskClient);
 }
+
+type BlocksClientFactory = typeof sdk.BlocksClient.create;
+/** The SDK's `BlocksClient`, or `never` on an SDK older than the sessions preview, whose declarations lack it. */
+export type SessionClient = typeof sdk extends {
+  BlocksClient: { prototype: infer C };
+}
+  ? C
+  : never;
+
+let blocksClientFactoryOverride: BlocksClientFactory | null = null;
+export function __setBlocksClientFactoryForTesting(
+  f: BlocksClientFactory | null,
+): void {
+  blocksClientFactoryOverride = f;
+}
+
+function getBlocksClientFactory(): BlocksClientFactory {
+  if (blocksClientFactoryOverride) return blocksClientFactoryOverride;
+  const Client = 'BlocksClient' in sdk ? sdk.BlocksClient : undefined;
+  if (!Client) {
+    throw new BlocksAuthError(
+      'INVALID_INPUT',
+      'signInAndGetSessionClient(s) need an @blocks-network/sdk that exports BlocksClient',
+    );
+  }
+  return Client.create.bind(Client);
+}
+
+interface ClientCreateOptions {
+  billingMode: 'free' | 'paid';
+  tokenProvider: EmbeddedAuthSessionManager['tokenProvider'];
+  onAuthError?: (error: Error) => void;
+  cdmUrl: string;
+}
+
+type ClientFactory<C> = (options: ClientCreateOptions) => Promise<C>;
 
 function resolvePageOrigin(): string {
   if (typeof window === 'undefined' || !window.location?.origin) {
@@ -110,6 +148,47 @@ function validateAgents(opts: SignInMultiOptions): string[] {
 export async function signInAndGetClient(
   opts: SignInSingleOptions,
 ): Promise<TaskClient> {
+  return signInOne(opts, getTaskClientFactory(), SURFACES.task);
+}
+
+/** As `signInAndGetClient`, returning the session client. @experimental Sessions are a preview. */
+export async function signInAndGetSessionClient(
+  opts: SignInSingleOptions,
+): Promise<SessionClient> {
+  return signInOne(opts, getBlocksClientFactory(), SURFACES.session);
+}
+
+export async function signInAndGetClients(
+  opts: SignInMultiOptions,
+): Promise<Record<string, TaskClient>> {
+  return signInMany(opts, getTaskClientFactory(), SURFACES.task);
+}
+
+/** As `signInAndGetClients`, returning the session clients. @experimental Sessions are a preview. */
+export async function signInAndGetSessionClients(
+  opts: SignInMultiOptions,
+): Promise<Record<string, SessionClient>> {
+  return signInMany(opts, getBlocksClientFactory(), SURFACES.session);
+}
+
+interface Surface {
+  single: string;
+  multi: string;
+}
+
+const SURFACES = {
+  task: { single: 'signInAndGetClient', multi: 'signInAndGetClients' },
+  session: {
+    single: 'signInAndGetSessionClient',
+    multi: 'signInAndGetSessionClients',
+  },
+} satisfies Record<string, Surface>;
+
+async function signInOne<C>(
+  opts: SignInSingleOptions,
+  factory: ClientFactory<C>,
+  surface: Surface,
+): Promise<C> {
   if (typeof opts !== 'object' || opts === null) {
     throw new BlocksAuthError('INVALID_INPUT', 'opts must be an object');
   }
@@ -121,25 +200,27 @@ export async function signInAndGetClient(
   if ((opts as unknown as SignInMultiOptions).agents !== undefined) {
     throw new BlocksAuthError(
       'INVALID_INPUT',
-      'pass `agents` to signInAndGetClients, not signInAndGetClient',
+      `pass \`agents\` to ${surface.multi}, not ${surface.single}`,
     );
   }
   const { agent, ...rest } = opts;
-  const map = await signInAndGetClients({ agents: [agent], ...rest });
+  const map = await signInMany({ agents: [agent], ...rest }, factory, surface);
   const client = map[agent];
   if (!client) {
     // Should never happen — popup envelope validation would have thrown.
     throw new BlocksAuthError(
       'AGENT_SET_MISMATCH',
-      `signInAndGetClient: requested agent ${agent} missing from envelope`,
+      `${surface.single}: requested agent ${agent} missing from envelope`,
     );
   }
   return client;
 }
 
-export async function signInAndGetClients(
+async function signInMany<C>(
   opts: SignInMultiOptions,
-): Promise<Record<string, TaskClient>> {
+  factory: ClientFactory<C>,
+  surface: Surface,
+): Promise<Record<string, C>> {
   if (typeof opts !== 'object' || opts === null) {
     throw new BlocksAuthError('INVALID_INPUT', 'opts must be an object');
   }
@@ -147,7 +228,7 @@ export async function signInAndGetClients(
   if ((opts as unknown as SignInSingleOptions).agent !== undefined) {
     throw new BlocksAuthError(
       'INVALID_INPUT',
-      'pass `agent` to signInAndGetClient, not signInAndGetClients',
+      `pass \`agent\` to ${surface.single}, not ${surface.multi}`,
     );
   }
   const requestedAgents = validateAgents(opts);
@@ -229,7 +310,7 @@ export async function signInAndGetClients(
         // what the original sign-in saw) and falls back to the live resolution
         // for sessions persisted before this field was added.
         const resumeCdmUrl = existing.cdmUrl ?? cdmUrl;
-        return await buildClientMap(liveAgents, manager, {
+        return await buildClientMap(liveAgents, manager, factory, {
           ...opts,
           cdmUrl: resumeCdmUrl,
         });
@@ -284,23 +365,24 @@ export async function signInAndGetClients(
   });
   managerRegistry.register(partitionKey, manager);
 
-  return buildClientMap(envelope.agents, manager, { ...opts, cdmUrl });
+  return buildClientMap(envelope.agents, manager, factory, { ...opts, cdmUrl });
 }
 
 /**
- * Build the public `Record<string, TaskClient>` map. Dedupes the underlying
- * TaskClient by `billingMode`: one
+ * Build the public `Record<string, client>` map. Dedupes the underlying
+ * client by `billingMode`: one
  * underlying client per distinct billingMode the page uses, with the public
  * map aliasing by name. All clients share the single `manager.tokenProvider`
  * so multi-agent pages run one refresh loop.
  */
-async function buildClientMap(
+async function buildClientMap<C>(
   agents: BlocksAuthSuccessEnvelope['agents'],
   manager: EmbeddedAuthSessionManager,
+  factory: ClientFactory<C>,
   opts: {
     onAuthError?: SignInMultiOptions['onAuthError'];
     /**
-     * Plumbs to `TaskClient.create({ cdmUrl })` — the explicit-option
+     * Plumbs to the client's `create({ cdmUrl })` — the explicit-option
      * path the `explicit option → CDM → default` resolver
      * preserves. Set by the page caller, the `blocks dev` shim, or
      * derived from `backendBaseUrl` (the production-deploy fallback) so the SDK
@@ -310,10 +392,9 @@ async function buildClientMap(
      */
     cdmUrl: string;
   },
-): Promise<Record<string, TaskClient>> {
-  const factory = getTaskClientFactory();
-  const byBillingMode = new Map<'free' | 'paid', TaskClient>();
-  const result: Record<string, TaskClient> = {};
+): Promise<Record<string, C>> {
+  const byBillingMode = new Map<'free' | 'paid', C>();
+  const result: Record<string, C> = {};
   for (const agent of agents) {
     let client = byBillingMode.get(agent.billingMode);
     if (!client) {

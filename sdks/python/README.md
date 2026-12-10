@@ -19,6 +19,16 @@ pip install -e ".[dev]"
 
 **Requirements:** Python 3.10+, `pubnub>=10.6.0,<11`. CI tests against Python 3.10, 3.11, 3.12, 3.13, and 3.14 (every security-supported release per [python.org devguide](https://devguide.python.org/versions/)).
 
+### Post-quantum TLS
+
+The SDK's connections to PubNub and to the Blocks backend use the hybrid post-quantum key exchange X25519MLKEM768 when the server offers it. Python can offer it only when it links OpenSSL 3.5 or later. Older builds, such as the system Python on Ubuntu 24.04 or Debian 12 (OpenSSL 3.0), still connect with classical key exchange, and the SDK logs one warning per process naming the library. Check yours with:
+
+```bash
+python -c "import ssl; print(ssl.OPENSSL_VERSION)"
+```
+
+Homebrew Python and the official `python` Docker images link OpenSSL 3.5 or later.
+
 **Subscribe strategy:** The Python SDK uses PubNub's synchronous `NativeSubscriptionManager`. PubNub Event Engine is not available in the synchronous Python client -- the synchronous `PubNub` class does not expose `enable_event_engine` on `PNConfiguration`. The async client (`PubNubAsyncio`) does support Event Engine internally, but the Blocks Python SDK is built around a synchronous, thread-based runtime (blocking handlers, `threading.Event` cancellation, `ThreadPoolExecutor` concurrency, `queue.Queue` streams). Adopting Event Engine would require a runtime-model migration, not a config change.
 
 ## Quick Start

@@ -1,8 +1,7 @@
 # File Consumer (Node)
 
-Submit a task with a file attachment, receive artifact events, and
-download the output. Demonstrates the consumer-side file exchange
-flow.
+Send a file in a session, wait for the outcome and download the output
+(experimental). Demonstrates the consumer-side file exchange flow.
 
 **Category:** Consumer -- file exchange
 
@@ -10,7 +9,7 @@ flow.
 
 - Node.js 22.x from 22.23.4, 24.x from 24.22.1, or 26.12.1 and later
 - `BLOCKS_API_KEY` in the project `.env`. Get it by running `blocks login --write-env` (or accept the interactive prompt during `blocks login`).
-- The [file-echo](../file-echo/) agent running on the same keyset (`file_echo_node`), or another agent with a file input named `input_file`
+- The [file-echo](../file-echo/) agent running on the same keyset (`file_echo_node`, started with `npm run start:sessions`), or another agent with a file input named `input_file`
 
 ## Run
 
@@ -31,9 +30,7 @@ npx tsx index.ts
 
 ## SDK concepts demonstrated
 
-- `TaskClient.create()` with `apiKey`
-- `sendMessage()` with file data in `requestParts` (SDK handles
-  inline vs. pre-signed URL upload automatically based on size)
-- `session.onArtifact()` for artifact event callbacks
-- `session.listArtifacts()` to enumerate all artifacts
-- `session.downloadArtifact(ref)` to download inline and file artifacts
+- `BlocksClient.create()` with `apiKey`
+- `session.send()` with file data in the parts (the SDK sends a small file inline and a larger one as a file on the session)
+- `exchange.waitForOutcome()` and `outcome.artifacts`
+- `decodeInlineArtifact()` and `session.downloadArtifact()` for inline and file artifacts

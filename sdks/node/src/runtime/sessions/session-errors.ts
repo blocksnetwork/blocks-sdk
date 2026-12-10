@@ -131,6 +131,7 @@ const HTTP_ERRORS = new Map<string, (message?: string) => SessionError>([
   ['SESSION_NOT_FOUND', (m) => new SessionNotFoundError(m)],
   ['SESSION_ALREADY_OPEN', (m) => new SessionError(SESSION_ALREADY_OPEN, m)],
   ['SESSION_E2E_UNSUPPORTED', (m) => new SessionError('SESSION_E2E_UNSUPPORTED', m)],
+  ['SESSION_POLICY_UNAVAILABLE', (m) => new SessionError('SESSION_POLICY_UNAVAILABLE', m)],
   ...Object.values(MANAGED_ERROR_CODES).map(
     (code): [string, (message?: string) => SessionError] => [
       code,

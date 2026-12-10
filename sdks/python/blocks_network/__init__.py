@@ -55,6 +55,7 @@ Public API exports:
     create_connections_client - Factory for ConnectionsClient.
     SessionContext          - Session passed to session handlers (experimental).
     ExchangeContext         - Exchange passed to on_exchange (experimental).
+    SessionStream           - Outbound stream from ExchangeContext.create_stream (experimental).
 
 Sessions (experimental preview, refused with SESSIONS_DISABLED until enabled for your org):
     BlocksClient            - Consumer client: open_session() and call().
@@ -62,6 +63,8 @@ Sessions (experimental preview, refused with SESSIONS_DISABLED until enabled for
     Exchange                - One exchange inside a session (returned by Session.send).
     ExchangeOutcome         - The one outcome an exchange ends in.
     ExchangeProgress        - A progress update on an exchange.
+    SessionStreamReader     - A stream the agent opened, from Exchange.on_stream.
+    SessionStreamError      - A session stream failed; ``code`` is the reason.
     SessionError            - Base of every session error; ``code`` is the error code.
     SessionsDisabledError   - Sessions are not enabled for this deployment or org.
     SessionPaidAgentError   - Sessions serve free agents only.
@@ -128,8 +131,15 @@ from .task_client import (
 )
 from .task_session import CallbackErrorContext, TaskEvent, TaskEventEntry, TaskSession
 from .types import ArtifactRef, ExpireTaskMessage, RequestPart, StartTaskMessage, TaskContext
-from ._session.provider_types import ExchangeContext, SessionContext
+from ._session.provider_types import (
+    ExchangeContext,
+    ExchangeSessions,
+    SessionContext,
+    SessionDelegation,
+)
 from ._session.client import BlocksClient
+from ._session.native_streams import SessionStreamReader
+from ._session.provider_streams import SessionStream
 from ._session.consumer_receiver import ExchangeOutcome, ExchangeProgress
 from ._session.errors import (
     SessionAgentBusyError,
@@ -140,6 +150,7 @@ from ._session.errors import (
     SessionNotFoundError,
     SessionPaidAgentError,
     SessionsDisabledError,
+    SessionStreamError,
 )
 from ._session.session import Exchange, Session, SessionRecoveryError
 
@@ -150,7 +161,10 @@ __all__ = [
     "StartTaskMessage",
     "TaskContext",
     "SessionContext",
+    "SessionDelegation",
+    "ExchangeSessions",
     "ExchangeContext",
+    "SessionStream",
     "build_artifact_ref",
     "decode_inline_artifact",
     "download_artifact",
@@ -231,4 +245,6 @@ __all__ = [
     "SessionBackpressureError",
     "SessionFailedError",
     "SessionRecoveryError",
+    "SessionStreamReader",
+    "SessionStreamError",
 ]

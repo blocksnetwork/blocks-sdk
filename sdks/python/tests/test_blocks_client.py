@@ -38,6 +38,7 @@ from blocks_network._session.futures import spawn
 from blocks_network.cdm_config import CdmApiConfig, CdmConfig, CdmKeyset
 
 from tests.manual_scheduler import ManualScheduler
+from tests.policy_refusal import policy_refusal
 
 API = "https://api.test"
 OPENED = {
@@ -52,6 +53,16 @@ OPENED = {
 OPEN_URL = f"{API}/api/v1/sessions"
 SESSION_URL = f"{API}/api/v1/sessions/ses1"
 TOKEN_URL = f"{SESSION_URL}/token"
+REQUEST_UPLOAD_URL = f"{API}/api/v1/files/request-upload"
+CONFIRM_UPLOAD_URL = f"{API}/api/v1/files/confirm-upload"
+STORAGE_URL = "https://storage.test/upload"
+FILE_REF = {
+    "kind": "file",
+    "mimeType": "application/octet-stream",
+    "channel": "sess.ses1",
+    "fileId": "file-1",
+    "fileName": "big.bin",
+}
 TT_BASE = 17000000000000000
 INLINE = {"kind": "inline", "mimeType": "text/plain", "data": "aGk="}
 
@@ -118,6 +129,14 @@ class Backend:
         self.requests: List[Dict[str, Any]] = []
         self.open: Callable[[], Answer] = lambda: (201, OPENED)
         self.tokens: List[Callable[[], Answer]] = []
+        self.request_upload: Callable[[], Answer] = lambda: (
+            200,
+            {"uploadId": "up-1", "uploadUrl": STORAGE_URL, "formFields": []},
+        )
+        self.confirm_upload: Callable[[], Answer] = lambda: (
+            200,
+            {"uploadId": "up-1", "artifactRef": FILE_REF},
+        )
         self._hangs: List[threading.Event] = []
 
     def hang(self) -> Callable[[], Answer]:
@@ -142,7 +161,10 @@ class Backend:
 
     def urlopen(self, request: urllib.request.Request, **_: Any) -> _Response:
         url, method = request.full_url, request.get_method()
-        body = json.loads(request.data) if request.data else None
+        try:
+            body = json.loads(request.data) if request.data else None
+        except ValueError:
+            body = None  # the storage POST is multipart
         self.requests.append(
             {
                 "url": url,
@@ -154,6 +176,10 @@ class Backend:
         headers: Dict[str, str] = {}
         if url == OPEN_URL:
             status, payload = self.open()
+        elif url == REQUEST_UPLOAD_URL:
+            status, payload = self.request_upload()
+        elif url == CONFIRM_UPLOAD_URL:
+            status, payload = self.confirm_upload()
         elif url == TOKEN_URL:
             status, payload, *rest = (
                 self.tokens.pop(0)() if self.tokens else (200, {"pamToken": "fresh", "ttlMinutes": 60})
@@ -171,7 +197,8 @@ class Backend:
 
     def session_calls(self) -> List[Dict[str, Any]]:
         """Every call but the open: the new wire's caller asks the backend for tokens only."""
-        return [r for r in self.requests if r["url"] != OPEN_URL]
+        uploads = (REQUEST_UPLOAD_URL, CONFIRM_UPLOAD_URL, STORAGE_URL)
+        return [r for r in self.requests if r["url"] != OPEN_URL and r["url"] not in uploads]
 
 
 # -- fake PubNub -------------------------------------------------------------------------
@@ -479,6 +506,7 @@ class TestOpenSession:
             (503, "SESSION_NO_ROUTE", SessionNoRouteError),
             (422, "SESSION_E2E_UNSUPPORTED", SessionError),
             (422, "SESSION_MANAGED_UNSUPPORTED", SessionError),
+            (503, "SESSION_POLICY_UNAVAILABLE", SessionError),
         ],
     )
     def test_raises_a_refusal_as_its_typed_session_error(
@@ -1211,6 +1239,26 @@ class TestExchanges:
         wait_until(lambda: bool(pn.published))
         assert pn.messages()[0]["seq"] == 4
 
+    def test_names_the_parent_exchange_on_the_open_and_on_every_exchange(self, h: Harness) -> None:
+        from blocks_network._session.http import SessionParent
+
+        parent = SessionParent("root-s", "root-ex", "AG-a-1")
+        opening = spawn(lambda: h.client().sessions_for(parent).open_session("echo-agent"))
+        pn = h.subscribed()
+        pn.connect()
+        wait_until(lambda: bool(pn.history_calls))
+        h.from_provider(type="session_ready")
+        session = opening.result(timeout=2)
+        session.send("hello")
+        wait_until(lambda: bool(pn.published))
+
+        [request] = h.backend.calls(OPEN_URL)
+        assert request["body"] == {
+            "agentName": "echo-agent",
+            "parent": {"sessionId": "root-s", "exchangeId": "root-ex", "instanceId": "AG-a-1"},
+        }
+        assert pn.messages()[0]["parent"] == {"sessionId": "root-s", "exchangeId": "root-ex"}
+
 
 # -- call --------------------------------------------------------------------------------
 
@@ -1246,9 +1294,116 @@ class TestCall:
 
     def test_rejects_input_it_cannot_send_before_opening_anything(self, h: Harness) -> None:
         with pytest.raises(TypeError):
-            h.client().call("echo-agent", [{"partId": "doc", "file": b"\x01", "fileName": "a.bin"}])
+            h.client().call("echo-agent", 42)  # type: ignore[arg-type]
         assert h.backend.requests == []
         assert h.pubnubs == []
+
+
+# -- files -------------------------------------------------------------------------------
+
+
+BIG = b"\x01" * (16 * 1024 + 1)
+
+
+class TestFiles:
+    @pytest.mark.parametrize("typed", [False, True])
+    def test_sends_a_small_file_part_inline_with_its_bytes_and_metadata(
+        self, h: Harness, typed: bool
+    ) -> None:
+        from blocks_network.task_client import SendMessageRequestPart
+
+        session = h.open_ready()
+        fields = {"part_id": "doc", "file": b"hi\x00", "file_name": "a.txt", "content_type": "text/plain"}
+        part_in: Any = (
+            SendMessageRequestPart(**fields)
+            if typed
+            else {"partId": "doc", "file": b"hi\x00", "fileName": "a.txt", "contentType": "text/plain"}
+        )
+
+        session.send([part_in])
+
+        wait_until(lambda: bool(h.pn.published))
+        [part] = h.pn.messages()[0]["requestParts"]
+        assert set(part) == {"partId", "contentType", "artifactRef"}
+        ref = part["artifactRef"]
+        assert (ref["kind"], ref["mimeType"], ref["fileName"]) == ("inline", "text/plain", "a.txt")
+        assert session.download_artifact(ref) == b"hi\x00"
+        assert h.backend.calls(REQUEST_UPLOAD_URL) == []
+
+    def test_sends_and_reads_back_an_empty_file(self, h: Harness) -> None:
+        session = h.open_ready()
+
+        session.send([{"partId": "doc", "file": b"", "fileName": "empty.txt"}])
+
+        wait_until(lambda: bool(h.pn.published))
+        [part] = h.pn.messages()[0]["requestParts"]
+        assert session.download_artifact(part["artifactRef"]) == b""
+
+    def test_uploads_a_large_file_part_into_the_session_and_sends_its_reference_in_order(
+        self, h: Harness
+    ) -> None:
+        session = h.open_ready()
+        answer_confirm, confirm = h.backend.deferred()
+        h.backend.confirm_upload = answer_confirm
+
+        big = session.send([{"partId": "doc", "file": BIG, "fileName": "big.bin"}])
+        later = session.send("after")
+        wait_until(lambda: bool(h.backend.calls(CONFIRM_UPLOAD_URL)))
+        assert h.pn.published == []
+
+        confirm((200, {"uploadId": "up-1", "artifactRef": FILE_REF}))
+
+        wait_until(lambda: len(h.pn.published) == 2)
+        first, second = h.pn.messages()
+        assert (first["exchangeId"], second["exchangeId"]) == (big.exchange_id, later.exchange_id)
+        assert first["requestParts"] == [{"partId": "doc", "artifactRef": FILE_REF}]
+        [request] = h.backend.calls(REQUEST_UPLOAD_URL)
+        assert request["body"] == {
+            "role": "session-input",
+            "fileName": "big.bin",
+            "fileSize": len(BIG),
+            "mimeType": "application/octet-stream",
+            "sessionId": "ses1",
+            "exchangeId": big.exchange_id,
+        }
+
+    def test_fails_an_exchange_whose_upload_is_refused_with_publish_failed(self, h: Harness) -> None:
+        session = h.open_ready()
+        h.backend.request_upload = lambda: (404, {"code": "SESSION_NOT_FOUND"})
+
+        exchange = session.send([{"partId": "doc", "file": BIG, "fileName": "big.bin"}])
+        later = session.send("after")
+
+        outcome = exchange.wait_for_outcome(2)
+        assert (outcome.state, outcome.error) == ("failed", "publish_failed")
+        wait_until(lambda: len(h.pn.published) == 1)
+        last = session.send("last")
+        wait_until(lambda: len(h.pn.published) == 2)
+        time.sleep(0.05)
+        assert [m["exchangeId"] for m in h.pn.messages()] == [later.exchange_id, last.exchange_id]
+
+    def test_cancels_an_exchange_still_uploading_without_sending_it(self, h: Harness) -> None:
+        session = h.open_ready()
+        answer_confirm, confirm = h.backend.deferred()
+        h.backend.confirm_upload = answer_confirm
+        exchange = session.send([{"partId": "doc", "file": BIG, "fileName": "big.bin"}])
+        later = session.send("after")
+        wait_until(lambda: bool(h.backend.calls(CONFIRM_UPLOAD_URL)))
+
+        exchange.cancel()
+        confirm((200, {"uploadId": "up-1", "artifactRef": FILE_REF}))
+
+        assert exchange.wait_for_outcome(2).state == "canceled"
+        wait_until(lambda: len(h.pn.published) == 1)
+        last = session.send("last")
+        wait_until(lambda: len(h.pn.published) == 2)
+        time.sleep(0.05)
+        assert [m["exchangeId"] for m in h.pn.messages()] == [later.exchange_id, last.exchange_id]
+
+    def test_downloads_an_inline_artifact(self, h: Harness) -> None:
+        session = h.open_ready()
+
+        assert session.download_artifact(INLINE) == b"hi"
 
 
 # -- destroy -----------------------------------------------------------------------------
@@ -1446,6 +1601,20 @@ class TestTransportFailures:
         outcome = session.send("hello").wait_for_outcome(1)
 
         assert (outcome.state, outcome.error) == ("failed", "publish_failed")
+        assert session.state == "ready"
+
+    @pytest.mark.parametrize("code", ["policy_rejected", "policy_unavailable"])
+    def test_settles_an_exchange_the_policy_gate_refuses_failed_with_its_code(
+        self, h: Harness, code: str
+    ) -> None:
+        session = h.open_ready()
+        def refuse(_: Any) -> None:
+            raise policy_refusal(code)
+
+        h.pn.publish_impl = refuse
+        outcome = session.send("hello").wait_for_outcome(1)
+
+        assert (outcome.state, outcome.error) == ("failed", code)
         assert session.state == "ready"
 
 

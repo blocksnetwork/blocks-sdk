@@ -16,14 +16,19 @@ _CONSUMER_TO_PROVIDER = frozenset(
 )
 
 # The new wire's rules; those above are the managed wire's, which the shared fixtures hold.
-_NEW_WIRE_BACKEND = frozenset({wire.SESSION_END})
+_NEW_WIRE_BACKEND_TO_PROVIDER = frozenset({wire.SESSION_END})
+# The backend announces a stream when it issues its credential.
+_NEW_WIRE_BACKEND_TO_CONSUMER = frozenset(
+    {wire.SESSION_END, wire.STREAM_STARTED, wire.STREAM_FAILED}
+)
 _NEW_WIRE_PROVIDER_TO_CONSUMER = frozenset(
     {
         wire.SESSION_READY,
         wire.EXCHANGE_PROGRESS,
         wire.EXCHANGE_ARTIFACT,
         wire.EXCHANGE_OUTCOME,
-        wire.STREAM_STARTED,
+        wire.STREAM_ENDED,
+        wire.STREAM_FAILED,
         wire.SESSION_END,
     }
 )
@@ -58,7 +63,7 @@ def consumer_counterparts(
         backend_uuid=backend_uuid,
         accepted={
             provider_uuid: _NEW_WIRE_PROVIDER_TO_CONSUMER if new_wire else None,
-            backend_uuid: _NEW_WIRE_BACKEND if new_wire else _BACKEND_TO_CONSUMER,
+            backend_uuid: _NEW_WIRE_BACKEND_TO_CONSUMER if new_wire else _BACKEND_TO_CONSUMER,
         },
     )
 
@@ -71,7 +76,7 @@ def provider_counterparts(
         backend_uuid=backend_uuid,
         accepted={
             consumer_uuid: _NEW_WIRE_CONSUMER_TO_PROVIDER if new_wire else _CONSUMER_TO_PROVIDER,
-            backend_uuid: _NEW_WIRE_BACKEND if new_wire else _BACKEND_TO_PROVIDER,
+            backend_uuid: _NEW_WIRE_BACKEND_TO_PROVIDER if new_wire else _BACKEND_TO_PROVIDER,
         },
     )
 

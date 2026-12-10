@@ -92,3 +92,16 @@ npx tsx chat-agent-consumer.ts "I'm Sam" "what's my name?" "how many turns have 
   history).
 - Replace the in-memory `Map` with a Redis/DB lookup to make the agent
   horizontally scalable.
+
+## Sessions (experimental)
+
+`handler.ts` also exports `onSessionOpen`, `onExchange` and `onSessionClose`.
+The session is the conversation: no `conversationId` is threaded through messages, and state is keyed by `ctx.sessionId`.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks
+npm run consumer:session   # in another terminal
+```
+
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.

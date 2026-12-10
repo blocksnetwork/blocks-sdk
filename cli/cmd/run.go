@@ -23,7 +23,12 @@ var runCmd = &cobra.Command{
 	Long: `Start an agent by delegating to the appropriate language-native runner.
 
 For Node projects (detected by package.json): finds and runs local "blocks-run" binary
-For Python projects (detected by pyproject.toml): uses venv walk-up with "python -m blocks_network"`,
+For Python projects (detected by pyproject.toml): uses venv walk-up with "python -m blocks_network"
+
+The agent serves tasks through its handler. If the handler module also exports
+onSessionOpen / onExchange / onSessionClose (Python: on_session_open / on_exchange /
+on_session_close), the agent serves sessions too (experimental). Task-only agents
+run unchanged.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cwd := mustCwd()
 		if err := callerProjectError(cwd, "blocks run"); err != nil {

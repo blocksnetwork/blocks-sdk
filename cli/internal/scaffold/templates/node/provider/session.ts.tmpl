@@ -1,0 +1,49 @@
+import 'dotenv/config';
+import { BlocksClient } from '@blocks-network/sdk';
+
+/**
+ * Open a session with the {{.Name}} agent, send two messages over it and print
+ * each reply. Start the agent first with 'blocks run'.
+ * Usage: npx tsx session.ts
+ *
+ * Sessions are experimental: they are refused until enabled for your organization.
+ */
+async function main() {
+  const apiKey = process.env.BLOCKS_API_KEY;
+  if (!apiKey) {
+    console.error(
+      "BLOCKS_API_KEY not set. This script runs without the Blocks CLI, so it cannot use your 'blocks login' profile: run 'blocks login --write-env' to copy its key into .env, or set BLOCKS_API_KEY in .env yourself.",
+    );
+    process.exit(1);
+  }
+
+  // billingMode selects the PubNub keyset for this deployment — a protocol
+  // detail, not a pricing choice. Leave it as 'free'.
+  const client = await BlocksClient.create({ billingMode: 'free', apiKey });
+  try {
+    const session = await client.openSession('{{.Name}}');
+    try {
+      for (const message of ['Hello from session!', 'And a second message']) {
+        const exchange = session.send(message);
+        exchange.onProgress((progress) => console.log('[progress]', progress.message));
+        const outcome = await exchange.waitForOutcome(30_000);
+        if (outcome.state !== 'completed') {
+          console.error(`[${outcome.state}]`, outcome.error ?? 'no error given');
+          continue;
+        }
+        for (const ref of outcome.artifacts) {
+          console.log('[artifact]', new TextDecoder().decode(await session.downloadArtifact(ref)));
+        }
+      }
+    } finally {
+      await session.close();
+    }
+  } finally {
+    client.destroy();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

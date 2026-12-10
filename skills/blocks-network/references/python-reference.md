@@ -79,6 +79,8 @@ The `ctx` parameter provides handler APIs:
 
 As in Node, the runtime strips the `StartTask` PAM tokens (`writeToken`, `controlToken`) before your handler sees the task. An instance that renews its own control token gets no `controlToken` in `StartTask`; see `connect_agent` below.
 
+Post-quantum TLS needs Python linked against OpenSSL 3.5 or later. With an older OpenSSL, the SDK still connects with classical key exchange and logs one warning at startup. `python -c "import ssl; print(ssl.OPENSSL_VERSION)"` shows which library Python uses. The Node SDK's supported Node versions all bundle OpenSSL 3.5 or later.
+
 ---
 
 ## Starting an Instance

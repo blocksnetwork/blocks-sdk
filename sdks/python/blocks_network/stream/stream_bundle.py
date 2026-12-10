@@ -127,6 +127,9 @@ class StreamBundle:
         self._closed: bool = False
         self._flush_timer: Optional[threading.Timer] = None
         self._lock = threading.Lock()
+        # Multipart parts publish on pool threads, outside ``_lock``.
+        self._failures_lock = threading.Lock()
+        self._publish_failures = 0
 
         # Bounded-concurrency pool for multipart publishes. Workers
         # only call ``self._pubnub.publish()...sync()`` -- they do
@@ -155,6 +158,23 @@ class StreamBundle:
     @property
     def consumer_count(self) -> int:
         return self._occupancy if self._gated else 0
+
+    @property
+    def publish_failures(self) -> int:
+        """Messages dropped after their publish retries ran out."""
+        with self._failures_lock:
+            return self._publish_failures
+
+    def drain(self) -> None:
+        """Publish everything written so far, leaving the stream open."""
+        with self._lock:
+            if self._closed:
+                return
+            self._cancel_timer_locked()
+            if self._format == "events":
+                self._flush_events_locked()
+            else:
+                self._flush_locked()
 
     # -- Public API ----------------------------------------------------------
 
@@ -189,10 +209,14 @@ class StreamBundle:
                 "ts": _now_ms(),
             }
             self._seq += 1
+        # The marker is not data: losing it leaves the consumer's terminal fallback, not a gap.
+        failures = self.publish_failures
         try:
             self._publish(message)
         except Exception:
             pass  # Best-effort; swallow errors
+        with self._failures_lock:
+            self._publish_failures = failures
 
     def end(self) -> None:
         """Flush remaining data, clean up presence, invoke on_end callback."""
@@ -440,6 +464,8 @@ class StreamBundle:
                 last_err = e
                 if attempt < _PUBLISH_MAX_ATTEMPTS:
                     time.sleep(_PUBLISH_BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
+        with self._failures_lock:
+            self._publish_failures += 1
         logger.error(
             "[StreamBundle] Failed to publish stream message after %d attempts: %s",
             _PUBLISH_MAX_ATTEMPTS,

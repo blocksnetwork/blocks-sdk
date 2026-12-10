@@ -16,6 +16,7 @@ import { pathToFileURL } from 'node:url';
 import { startAgentInstance } from '../runtime/agent-instance.js';
 import type { AgentCard } from '../runtime/agent-registry.js';
 import type { HandlerFn, AgentInstanceHandle } from '../runtime/agent-instance.js';
+import type { SessionProviderOptions } from '../runtime/sessions/provider-types.js';
 
 // ---------------------------------------------------------------------------
 // Agent-card loading
@@ -87,8 +88,53 @@ export async function loadHandler(
   handlerExport: string | undefined,
   parentUrl: string,
 ): Promise<HandlerFn> {
-  const handlerPath = resolve(handlerRelativePath);
+  const { handler } = await loadHandlerModule(handlerRelativePath, handlerExport, parentUrl);
+  return handler;
+}
 
+/**
+ * Session handlers a handler module may export by name: `onSessionOpen`,
+ * `onExchange` and `onSessionClose`. A module without `onExchange` serves tasks only.
+ *
+ * @experimental
+ */
+export type SessionHandlers = Pick<
+  SessionProviderOptions,
+  'onSessionOpen' | 'onExchange' | 'onSessionClose'
+>;
+
+const SESSION_HANDLER_NAMES = ['onSessionOpen', 'onExchange', 'onSessionClose'] as const;
+
+/**
+ * Pick the session handlers a loaded module exports. An export that is present but
+ * not a function is an error, so a typo does not silently leave the agent task-only.
+ */
+export function pickSessionHandlers(mod: Record<string, unknown>): SessionHandlers {
+  const picked: SessionHandlers = {};
+  for (const name of SESSION_HANDLER_NAMES) {
+    const value = mod[name];
+    if (value === undefined) continue;
+    if (typeof value !== 'function') {
+      throw new Error(`Handler export "${name}" must be a function, got ${typeof value}.`);
+    }
+    (picked as Record<string, unknown>)[name] = value;
+  }
+  if ((picked.onSessionOpen || picked.onSessionClose) && !picked.onExchange) {
+    throw new Error(
+      'Handler module exports onSessionOpen or onSessionClose without onExchange. ' +
+      'A session agent needs onExchange.',
+    );
+  }
+  return picked;
+}
+
+/** Load the handler module once, returning the task handler and any session handlers. */
+export async function loadHandlerModule(
+  handlerRelativePath: string,
+  handlerExport: string | undefined,
+  parentUrl: string,
+): Promise<{ handler: HandlerFn; sessionHandlers: SessionHandlers }> {
+  const handlerPath = resolve(handlerRelativePath);
   const handlerUrl = pathToFileURL(handlerPath).href;
 
   let mod: Record<string, unknown>;
@@ -110,18 +156,11 @@ export async function loadHandler(
     mod = mod.default as Record<string, unknown>;
   }
 
-  // Determine export name to look up
   const exportName = handlerExport ?? 'default';
-
-  // Try the specified export first
   let fn = mod[exportName];
-
-  // Fall back to `handler` if the specified export was not found
   if (typeof fn !== 'function' && exportName !== 'handler') {
     fn = mod.handler;
   }
-
-  // Fall back to `default` if still not found (handles named export case)
   if (typeof fn !== 'function' && exportName !== 'default') {
     fn = mod.default;
   }
@@ -133,7 +172,7 @@ export async function loadHandler(
     );
   }
 
-  return fn as HandlerFn;
+  return { handler: fn as HandlerFn, sessionHandlers: pickSessionHandlers(mod) };
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +196,7 @@ export async function run(cwd?: string): Promise<AgentInstanceHandle> {
   const runtime = card.runtime;
 
   const handlerPath = resolve(dir, runtime.handler ?? './handler.ts');
-  const handler = await loadHandler(
+  const { handler, sessionHandlers } = await loadHandlerModule(
     handlerPath,
     runtime.handlerExport,
     pathToFileURL(resolve(dir, '__blocks_run_entrypoint__')).href,
@@ -167,6 +206,7 @@ export async function run(cwd?: string): Promise<AgentInstanceHandle> {
 
   const instance = await startAgentInstance({
     handler,
+    ...sessionHandlers,
     agentName: card.identity.agentName,
     description: card.identity.description,
     concurrency: runtime.concurrency ?? 1,

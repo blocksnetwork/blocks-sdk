@@ -5,7 +5,9 @@
   "private": true,
   "scripts": {
     "start": "blocks run",
-    "check": "blocks check"
+    "check": "blocks check",
+    "start:sessions": "tsx agent.ts",
+    "consumer:session": "tsx session-consumer.ts"
   },
   "dependencies": {
     "@blocks-network/sdk": "*",
@@ -13,6 +15,7 @@
     "pubnub": "^8.0.0"
   },
   "devDependencies": {
-    "typescript": "^5.4.5"
+    "typescript": "^5.4.5",
+    "tsx": "^4.21.0"
   }
 }

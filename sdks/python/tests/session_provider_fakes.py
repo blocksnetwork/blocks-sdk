@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional
 
+from blocks_network._session.provider_transport import HISTORY_PAGE
 from blocks_network.protocol_version import CURRENT_PROTOCOL_VERSION
 
 CREATOR_ID = "con-creator"
@@ -225,10 +226,16 @@ class FakeSessionClient:
         self.active: set = set()
         self.closed = False
         self.closes = 0
-        # What fetch_history answers, oldest first; raise to fail it.
+        # The channel's History, (timetoken, publisher, message) oldest first.
         self.history: List[Any] = []
+        # Fails every History page while set.
         self.history_error: Optional[BaseException] = None
-        self.history_reads = 0
+        # Fail the next this many History pages.
+        self.history_failures = 0
+        # Each holds one History page until opened; the page then reads History as it is by then.
+        self.history_gates: Deque[Gate] = deque()
+        # The ``end`` of every History page asked for.
+        self.history_ends: List[Optional[int]] = []
         self.subscribe_error: Optional[BaseException] = None
         self.token_error: Optional[BaseException] = None
         self._on_message: Any = None
@@ -258,11 +265,29 @@ class FakeSessionClient:
             self.active.clear()
         self._on_status(category)
 
-    def fetch_history(self, channel: str, count: int) -> List[Any]:
-        self.history_reads += 1
+    def hold_next_read(self) -> Gate:
+        gate = Gate()
+        self.history_gates.append(gate)
+        return gate
+
+    def fetch_history_page(
+        self, channel: str, end: Optional[int], start: Optional[int]
+    ) -> List[Any]:
+        """As PubNub pages it: the newest ``HISTORY_PAGE`` within ``[end, start)``."""
+        self.history_ends.append(end)
+        if self.history_gates:
+            self.history_gates.popleft().wait()
+        if self.history_failures > 0:
+            self.history_failures -= 1
+            raise RuntimeError("History unavailable")
         if self.history_error is not None:
             raise self.history_error
-        return list(self.history)[-count:]
+        entries = [
+            entry
+            for entry in list(self.history)
+            if (end is None or entry[0] >= end) and (start is None or entry[0] < start)
+        ]
+        return entries[-HISTORY_PAGE:]
 
     def publish(self, channel: str, message: Dict[str, Any], meta: Dict[str, Any]) -> None:
         self.log.publish_attempts.append(message)
@@ -277,5 +302,7 @@ class FakeSessionClient:
         self.closed = True
         self.active.clear()
 
-    def deliver(self, channel: str, publisher: str, message: Any) -> None:
-        self._on_message(channel, publisher, message)
+    def deliver(
+        self, channel: str, publisher: str, message: Any, timetoken: Optional[int] = None
+    ) -> None:
+        self._on_message(channel, publisher, message, timetoken)

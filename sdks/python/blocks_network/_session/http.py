@@ -7,7 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 from .._rate_limit import BlocksHttpError, is_rate_limited, retry_after_from
 from ..auth_provider import preflight_auth_or_raise
@@ -18,6 +18,9 @@ from ..write_affinity import capture_affinity, inject_affinity
 from . import wire
 from .errors import SessionError, session_error_from_response
 from .token_schedule import is_refusal_status
+
+if TYPE_CHECKING:
+    from .native_streams import NativeStreamCredentials
 
 REQUEST_TIMEOUT_S = 30.0
 
@@ -52,6 +55,22 @@ class OpenedSession:
     # Set when the backend answered a repeated idempotency key with the session it already opened.
     idempotent: bool = False
     state: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SessionParent:
+    """The provider exchange a session is opened from, and the instance serving it."""
+
+    session_id: str
+    exchange_id: str
+    instance_id: str
+
+    def wire(self) -> Dict[str, str]:
+        return {
+            "sessionId": self.session_id,
+            "exchangeId": self.exchange_id,
+            "instanceId": self.instance_id,
+        }
 
 
 @dataclass(frozen=True)
@@ -109,6 +128,20 @@ def parse_session_token(body: Any) -> SessionToken:
     if not _is_number(ttl_minutes) or not ttl_minutes > 0 or ttl_minutes == float("inf"):
         raise ValueError("session token ttlMinutes must be a positive number")
     return SessionToken(pam_token, ttl_minutes)
+
+
+def parse_native_stream_credentials(body: Any) -> "NativeStreamCredentials":
+    from .native_streams import NativeStreamCredentials
+
+    value = body if isinstance(body, dict) else {}
+    ttl_minutes = value.get("ttlMinutes")
+    if (
+        not all(isinstance(value.get(k), str) and value.get(k) for k in ("streamId", "channel", "token"))
+        or not _is_number(ttl_minutes)
+        or not ttl_minutes > 0
+    ):
+        raise ValueError("stream credentials are invalid")
+    return NativeStreamCredentials(value["streamId"], value["channel"], value["token"], ttl_minutes)
 
 
 def _parse_refusal(text: str) -> Dict[str, Any]:
@@ -212,6 +245,11 @@ class SessionHttp:
         self._auth_provider = auth_provider
         self._headers = headers
 
+    @property
+    def upload_auth(self) -> Tuple[str, Any]:
+        """(base_url, auth_provider) for a file part over the inline limit."""
+        return self._base_url, self._auth_provider
+
     def _request(self, path: str, body: Any = None, method: str = "POST") -> Any:
         return session_request(
             self._base_url,
@@ -222,11 +260,25 @@ class SessionHttp:
             method=method,
         )
 
-    def open_session(self, agent_name: str, idempotency_key: Optional[str] = None) -> OpenedSession:
+    def open_session(
+        self,
+        agent_name: str,
+        idempotency_key: Optional[str] = None,
+        parent: Optional[SessionParent] = None,
+    ) -> OpenedSession:
         body: Dict[str, Any] = {"agentName": agent_name}
         if idempotency_key is not None:
             body["idempotencyKey"] = idempotency_key
+        if parent is not None:
+            body["parent"] = parent.wire()
         return parse_opened_session(self._request("/api/v1/sessions", body))
 
     def refresh_token(self, session_id: str) -> SessionToken:
         return parse_session_token(self._request(_session_path(session_id, "/token"), {}))
+
+    def fetch_native_stream_token(
+        self, session_id: str, stream_id: str
+    ) -> "NativeStreamCredentials":
+        """This consumer's read token for a stream the agent opened in the session."""
+        path = _session_path(session_id, f"/streams/{urllib.parse.quote(stream_id, safe='')}/token")
+        return parse_native_stream_credentials(self._request(path, {}))

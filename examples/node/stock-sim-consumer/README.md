@@ -75,3 +75,15 @@ prints streamed quotes in real time.
 - Change `stock-sim-client.ts` to modify prompt defaults or quote
   display formatting.
 - Target a different provider by changing the `PROVIDERS` map.
+
+## Sessions (experimental)
+
+The handler file also exports `onExchange`. Each exchange opens a session with the `stock_sim` agent on behalf of the caller (`exchange.sessions.openSession()`), reads one quote run from its stream and returns the summary. Start both agents. In the consumer, `npx tsx session-consumer.ts AAPL,MSFT 5` sets symbols and seconds.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks (`blocks run` serves tasks only)
+npm run consumer:session   # in another terminal
+```
+
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.

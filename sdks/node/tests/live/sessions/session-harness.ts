@@ -18,6 +18,8 @@ import type {
 export const liveGuard =
   process.env.PUBNUB_LIVE_TEST !== '1' || !hasBackendEnv() || !process.env.BLOCKS_API_KEY;
 export const sessionsFlagOn = process.env.SESSIONS_FLAG_ON === '1';
+// Set where the target's DELEGATION_ENABLED is on; a child opened with it off is a plain session.
+export const delegationFlagOn = process.env.DELEGATION_FLAG_ON === '1';
 
 export const TURN_TIMEOUT_MS = 30_000;
 const OFFER_TIMEOUT_MS = 30_000;
@@ -100,6 +102,8 @@ export interface TestProviderOptions {
   onTask?: (text: string) => void;
   maxSessionIdleSec?: number;
   maxExchangeSec?: number;
+  /** Runs inside onSessionOpen: a throw fails the session, a pending promise holds it unready. */
+  beforeOpen?: (ctx: SessionContext) => void | Promise<void>;
 }
 
 async function publishTestAgent(agentName: string, billingMode: 'free' | 'paid' = 'free') {
@@ -169,7 +173,8 @@ export async function startTestProvider(
       opts.onTask?.(text);
       return textArtifact(taskReply(text));
     },
-    onSessionOpen: (ctx) => {
+    onSessionOpen: async (ctx) => {
+      await opts.beforeOpen?.(ctx);
       provider.sessionsOpened.push(ctx.sessionId);
       provider.contexts.set(ctx.sessionId, ctx);
     },

@@ -36,16 +36,16 @@ def _body(exc: BaseException) -> Any:
         return None
 
 
-def is_policy_refusal(exc: BaseException) -> bool:
-    """True for a publish the policy gate refused: 403 with the gate's marker in the abort body."""
+def policy_refusal_error(exc: BaseException) -> Optional[str]:
+    """The ``error`` of a publish the policy gate refused (403 with the gate's marker in the abort
+    body), or None for any other failure."""
     if _status_code(exc) != 403:
-        return False
+        return None
     body = _body(exc)
     # PubNub wraps the abort payload as {"message": <payload>, "status": 403}.
     payload = body.get("message", body) if isinstance(body, dict) else None
     error = payload.get("error") if isinstance(payload, dict) else None
-    return (
-        isinstance(error, dict)
-        and error.get("code") == _POLICY_REFUSAL_CODE
-        and error.get("error") in _POLICY_ERRORS
-    )
+    if not isinstance(error, dict) or error.get("code") != _POLICY_REFUSAL_CODE:
+        return None
+    code = error.get("error")
+    return code if code in _POLICY_ERRORS else None

@@ -6,7 +6,9 @@
   "scripts": {
     "start": "blocks run",
     "check": "blocks check",
-    "consumer": "npx tsx lifecycle-consumer.ts"
+    "consumer": "npx tsx lifecycle-consumer.ts",
+    "start:sessions": "tsx agent.ts",
+    "consumer:session": "tsx session-consumer.ts"
   },
   "dependencies": {
     "@blocks-network/sdk": "*",
@@ -14,7 +16,7 @@
     "pubnub": "^8.0.0"
   },
   "devDependencies": {
-    "tsx": "~4.21.0",
+    "tsx": "^4.21.0",
     "typescript": "^5.4.5"
   }
 }

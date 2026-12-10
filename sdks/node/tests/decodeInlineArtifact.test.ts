@@ -33,6 +33,11 @@ describe('decodeInlineArtifact', () => {
     expect(() => decodeInlineArtifact(ref)).toThrow('not an inline artifact');
   });
 
+  it('decodes an empty inline file to empty bytes', () => {
+    const ref: ArtifactRef = { kind: 'inline', mimeType: 'text/plain', size: 0, data: '' };
+    expect(decodeInlineArtifact(ref)).toEqual(new Uint8Array(0));
+  });
+
   it('handles binary data correctly', () => {
     const bytes = new Uint8Array([0, 1, 127, 128, 255]);
     const b64 = Buffer.from(bytes).toString('base64');

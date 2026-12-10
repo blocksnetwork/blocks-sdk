@@ -184,6 +184,13 @@ function resolveDeclared(
   return { key, affinity: cardStreams[key].affinity === 'shared' ? 'shared' : 'dedicated' };
 }
 
+/** A hold's `failuresBefore` once a flush of its writes failed: it lost output whatever the client counted. */
+const FLUSH_FAILED = -1;
+
+function removeJoin(entry: StreamEntry, exchangeId: string): void {
+  entry.joining.splice(entry.joining.indexOf(exchangeId), 1);
+}
+
 interface Hold {
   exchangeId: string;
   /** The client's publish failures when the hold began; only later ones are this hold's. */
@@ -196,9 +203,14 @@ interface Hold {
  */
 class StreamEntry {
   readonly holds = new Set<Hold>();
-  /** Joins whose setup call is in flight; the client outlives its last hold until they settle. */
-  joining = 0;
+  /** The exchange of each join whose setup call is in flight; the client outlives its last hold until they settle. */
+  readonly joining: string[] = [];
+  /** An exchange's end its in-flight join now announces, as the earliest `failuresBefore` of its ended holds. */
+  readonly owedEnds = new Map<string, number>();
+  /** Per exchange, its holds whose end is still flushing; the last to settle announces for them all. */
+  readonly closing = new Map<string, { count: number; failuresBefore: number }>();
   ended = false;
+  lost = false;
 
   constructor(
     readonly session: StreamHolderSession,
@@ -235,7 +247,7 @@ export class ProviderStreams {
     const live = base === undefined ? undefined : this.shared.get(`${sessionId}/${base}`);
     const streamId =
       live?.streamId ?? (base === undefined ? crypto.randomUUID() : `${base}-${producerSuffix()}`);
-    if (live) live.joining++;
+    if (live) live.joining.push(exchangeId);
     let grant: StreamGrant;
     try {
       grant = await this.options.api.setUp(
@@ -250,27 +262,30 @@ export class ProviderStreams {
         signal,
       );
     } catch (err) {
-      if (live) await this.leaveJoin(live);
+      if (live) await this.leaveJoin(live, exchangeId);
       // An abort or deadline may land after the backend granted and announced the stream.
       else this.endCall(session, streamId);
       if (err instanceof SessionError) throw err;
       throw new SessionError('stream_setup_failed', `stream setup did not complete: ${String(err)}`);
     }
     if (session.ended) {
-      if (live) await this.leaveJoin(live);
+      if (live) await this.leaveJoin(live, exchangeId);
       else this.endCall(session, streamId, 0);
       throw new SessionError('session_ended', `session ${sessionId} ended during stream setup`);
     }
     if (live?.ended) {
       // The producer was lost while this exchange joined; the caller may open the stream again.
-      live.joining--;
+      removeJoin(live, exchangeId);
+      live.owedEnds.delete(exchangeId);
       await session.send('stream_failed', { exchangeId, streamId, reason: 'producer_lost' });
       this.endCall(session, streamId);
       throw new SessionError('stream_failed', `stream ${streamId} lost its producer during setup`);
     }
     const entry = live ?? this.createEntry(session, grant, base);
-    if (live) live.joining--;
-    const hold: Hold = { exchangeId, failuresBefore: entry.client.publishFailures };
+    if (live) removeJoin(live, exchangeId);
+    const owed = entry.owedEnds.get(exchangeId) ?? Number.POSITIVE_INFINITY;
+    entry.owedEnds.delete(exchangeId);
+    const hold: Hold = { exchangeId, failuresBefore: Math.min(entry.client.publishFailures, owed) };
     entry.holds.add(hold);
     if (!live) {
       const graceMs = this.options.subscribeGraceMs ?? SUBSCRIBE_GRACE_MS;
@@ -298,7 +313,8 @@ export class ProviderStreams {
   async lose(entry: StreamEntry): Promise<void> {
     const holds = [...entry.holds];
     entry.holds.clear();
-    await this.finish(entry);
+    entry.lost = true;
+    await this.finish(entry, false);
     for (const hold of holds) {
       await entry.session.send('stream_failed', {
         exchangeId: hold.exchangeId,
@@ -336,33 +352,79 @@ export class ProviderStreams {
 
   private async endHold(entry: StreamEntry, hold: Hold): Promise<void> {
     if (!entry.holds.delete(hold)) return;
-    if (entry.holds.size > 0 || entry.joining > 0) await entry.client.flush();
-    else await this.finish(entry);
-    const failed = entry.client.publishFailures > hold.failuresBefore;
+    const { exchangeId } = hold;
+    const closing = entry.closing.get(exchangeId) ?? { count: 0, failuresBefore: hold.failuresBefore };
+    closing.count++;
+    closing.failuresBefore = Math.min(closing.failuresBefore, hold.failuresBefore);
+    entry.closing.set(exchangeId, closing);
+    try {
+      await entry.client.flush();
+    } catch (err) {
+      closing.failuresBefore = FLUSH_FAILED;
+      logger('warn', 'stream flush failed; the stream is announced as lost', {
+        sessionId: entry.session.sessionId,
+        error: String(err),
+      });
+    }
+    if (--closing.count > 0) return;
+    entry.closing.delete(exchangeId);
+    // Checked after the flush: the exchange may have acquired the stream again meanwhile.
+    if (this.handOver(entry, exchangeId, closing.failuresBefore)) return;
+    await this.announceEnd(entry, exchangeId, closing.failuresBefore);
+  }
+
+  /**
+   * The consumer keys a stream by exchange, so the exchange's last hold or join announces its
+   * end; the one left carries any loss of the ended hold.
+   */
+  private handOver(entry: StreamEntry, exchangeId: string, failuresBefore: number): boolean {
+    if (this.handToSibling(entry, exchangeId, failuresBefore)) return true;
+    if (!entry.joining.includes(exchangeId)) return false;
+    entry.owedEnds.set(exchangeId, Math.min(entry.owedEnds.get(exchangeId) ?? failuresBefore, failuresBefore));
+    return true;
+  }
+
+  private handToSibling(entry: StreamEntry, exchangeId: string, failuresBefore: number): boolean {
+    const sibling = [...entry.holds].find((h) => h.exchangeId === exchangeId);
+    if (!sibling) return false;
+    sibling.failuresBefore = Math.min(sibling.failuresBefore, failuresBefore);
+    return true;
+  }
+
+  private async announceEnd(entry: StreamEntry, exchangeId: string, failuresBefore: number): Promise<void> {
+    const failed = entry.lost || entry.client.publishFailures > failuresBefore;
+    // A clean end marker would complete the consumer's read before it learns of the loss.
+    if (entry.holds.size === 0 && entry.joining.length === 0) await this.finish(entry, !failed);
     await entry.session.send(failed ? 'stream_failed' : 'stream_ended', {
-      exchangeId: hold.exchangeId,
+      exchangeId,
       streamId: entry.streamId,
       ...(failed ? { reason: 'producer_lost' } : {}),
     });
     if (entry.ended) this.endCall(entry.session, entry.streamId);
   }
 
-  /** A join whose setup failed: the client ends if nothing else holds it. */
-  private async leaveJoin(entry: StreamEntry): Promise<void> {
-    entry.joining--;
-    if (entry.holds.size === 0 && entry.joining === 0 && !entry.ended) {
+  /** A join whose setup failed: it announces the end it owes, and the client ends if nothing else holds it. */
+  private async leaveJoin(entry: StreamEntry, exchangeId: string): Promise<void> {
+    removeJoin(entry, exchangeId);
+    const owed = entry.owedEnds.get(exchangeId);
+    if (owed !== undefined) {
+      entry.owedEnds.delete(exchangeId);
+      if (!this.handOver(entry, exchangeId, owed)) await this.announceEnd(entry, exchangeId, owed);
+      return;
+    }
+    if (entry.holds.size === 0 && entry.joining.length === 0 && !entry.ended) {
       await this.finish(entry);
       this.endCall(entry.session, entry.streamId);
     }
   }
 
-  private async finish(entry: StreamEntry): Promise<void> {
+  private async finish(entry: StreamEntry, endMarker = true): Promise<void> {
     if (entry.ended) return;
     entry.ended = true;
     this.entries.delete(entry);
     const key = `${entry.session.sessionId}/${entry.base}`;
     if (entry.base !== undefined && this.shared.get(key) === entry) this.shared.delete(key);
-    await entry.client.end();
+    await entry.client._end(endMarker);
   }
 
   /**

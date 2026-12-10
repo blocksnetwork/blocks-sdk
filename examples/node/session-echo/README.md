@@ -31,8 +31,8 @@ npm start
 ```
 
 `npm start` runs `agent.ts`, which calls `startAgentInstance()` with the
-session handlers. `blocks run` starts the task handler only, so the agent
-would not serve sessions under it.
+session handlers explicitly. `blocks run` serves the same sessions, because
+`handler.ts` exports `onSessionOpen`, `onExchange` and `onSessionClose`.
 
 ## Run the consumer
 

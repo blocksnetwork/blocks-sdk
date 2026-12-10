@@ -214,9 +214,12 @@ class SessionWorker {
     this.session.start();
   }
 
-  /** Reads run one at a time, each back to the session's cursor as it stood when the read began. */
+  /** Reads run one at a time, each back to the session's cursor as it stood when the read was asked for. */
   private readHistory(onFirstAttempt?: () => void): Promise<void> {
-    const read = this.reads.then(() => this.readWithRetries(onFirstAttempt));
+    // Fixed now: a live message applied while the read waits behind another, or between its
+    // retries, must not move it past what it missed.
+    const end = this.session.historyCursor;
+    const read = this.reads.then(() => this.readWithRetries(end, onFirstAttempt));
     this.reads = read;
     return read;
   }
@@ -225,11 +228,12 @@ class SessionWorker {
    * A failed attempt changes nothing: held messages stay held for the next. Once the last retry
    * fails the read gives up, and the session skips its gaps as a successful read would.
    */
-  private async readWithRetries(onFirstAttempt: () => void = () => {}): Promise<void> {
+  private async readWithRetries(
+    end: string | undefined,
+    onFirstAttempt: () => void = () => {},
+  ): Promise<void> {
     if (this.released) return onFirstAttempt();
     const openAtStart = this.session.beginHistoryRead();
-    // Fixed for every retry: a live message applied meanwhile must not move the read past what it missed.
-    const end = this.session.historyCursor;
     try {
       for (let attempt = 0; !this.released; attempt++) {
         try {

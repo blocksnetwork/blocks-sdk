@@ -9,6 +9,8 @@
  * multi-tenant routing, or wrapping a non-standard proxy endpoint
  * that requires custom headers or credentials.
  *
+ * Needs a running session_echo agent (see ../session-echo).
+ *
  * Usage:
  *   npx tsx custom-provider.ts
  *
@@ -18,7 +20,7 @@
  */
 
 import 'dotenv/config';
-import { TaskClient } from '@blocks-network/sdk';
+import { BlocksClient, decodeInlineArtifact } from '@blocks-network/sdk';
 
 const apiKey = process.env.BLOCKS_API_KEY;
 if (!apiKey) {
@@ -26,12 +28,10 @@ if (!apiKey) {
   process.exit(1);
 }
 
-const ownerId = `auth-custom-${Date.now()}`;
-
 async function main() {
   // Mode 3: Custom provider -- you control the entire token acquisition.
   // This example wraps a hypothetical proxy endpoint with custom headers.
-  const client = await TaskClient.create({
+  const client = await BlocksClient.create({
     billingMode: 'free',
     tokenProvider: async () => {
       // In a real application, this function would call your own
@@ -70,21 +70,18 @@ async function main() {
     },
   });
 
-  console.log('Authenticated with custom provider. Sending task...');
+  console.log('Authenticated. Calling the session_echo agent...');
 
-  const session = await client.sendMessage({
-    agentName: 'echo',
-    ownerId,
-    requestParts: [{ partId: 'text', text: 'Hello from custom auth provider!' }],
-  });
-
-  console.log(`Task created: ${session.taskId}`);
-
-  session.onTerminal((event) => {
-    console.log('Terminal:', event);
-    session.close();
+  // call() opens a session, sends one message, waits for its outcome and closes the session.
+  try {
+    const outcome = await client.call('session_echo', 'Hello from custom auth provider!');
+    console.log('Outcome:', outcome.state);
+    for (const ref of outcome.artifacts) {
+      console.log(new TextDecoder().decode(decodeInlineArtifact(ref)));
+    }
+  } finally {
     client.destroy();
-  });
+  }
 }
 
 main().catch((err) => {

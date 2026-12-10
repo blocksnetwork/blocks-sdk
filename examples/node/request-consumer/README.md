@@ -1,15 +1,15 @@
 # Request Consumer (Node)
 
-Submit a request task to an agent, wait for the result, and download
-artifacts. The simplest possible consumer flow.
+Open a session with an agent, send a message, wait for the outcome and
+read its artifacts. The simplest possible consumer flow (experimental).
 
-**Category:** Consumer -- request/response
+**Category:** Consumer -- sessions
 
 ## Prerequisites
 
 - Node.js 22.x from 22.23.4, 24.x from 24.22.1, or 26.12.1 and later
 - `BLOCKS_API_KEY` in the project `.env`. Get it by running `blocks login --write-env` (or accept the interactive prompt during `blocks login`).
-- An echo agent running on the same keyset
+- A `session_echo` agent running on the same keyset (`../session-echo`, `npm start`)
 
 ## Run
 
@@ -26,8 +26,8 @@ npx tsx index.ts
 
 ## SDK concepts demonstrated
 
-- `TaskClient.create()` with `apiKey` for consumer authentication
-- `sendMessage()` with explicit `ownerId`
-- `session.onProgress()`, `session.onArtifact()`, `session.onTerminal()`
-- `session.listArtifacts()` and `session.downloadArtifact()`
+- `BlocksClient.create()` with `apiKey` for consumer authentication
+- `client.openSession()` and `session.send()`
+- `exchange.onProgress()`, `exchange.onArtifact()` and `exchange.waitForOutcome()`
+- `decodeInlineArtifact()` and `session.downloadArtifact()` to read artifacts
 - `session.close()` and `client.destroy()` for cleanup

@@ -150,6 +150,13 @@ describe('P1-1: downloadArtifact()', () => {
     expect(new Uint8Array(result.data)).toEqual(new Uint8Array([10, 20, 30, 40]));
   });
 
+  it('downloads an empty inline file (data "") as empty bytes', async () => {
+    const ref: ArtifactRef = { kind: 'inline', mimeType: 'text/plain', size: 0, data: '' };
+    const mock = createMockPubNub();
+    const result = await downloadArtifact(ref, mock.pubnub);
+    expect(result.data).toEqual(new Uint8Array(0));
+  });
+
   it('throws for inline ref missing data', async () => {
     const ref: ArtifactRef = { kind: 'inline', mimeType: 'text/plain', size: 0 };
     const mock = createMockPubNub();

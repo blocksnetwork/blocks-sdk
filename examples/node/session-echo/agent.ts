@@ -1,8 +1,8 @@
 /**
  * Session Echo agent -- starts an instance that serves sessions and tasks.
  *
- * `blocks run` starts task handlers only, so this script calls
- * `startAgentInstance()` itself to register the session handlers.
+ * This script calls `startAgentInstance()` itself to register the session
+ * handlers. `blocks run` does the same when the handler module exports them.
  *
  * Usage:
  *   npx tsx agent.ts

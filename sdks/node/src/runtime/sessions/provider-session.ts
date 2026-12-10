@@ -26,7 +26,7 @@ import type {
 } from './provider-types.js';
 import type { ProviderStreams } from './provider-streams.js';
 import { INVALID_INPUT, invalidInputReason, type DeclaredInput } from './exchange-input.js';
-import { isPolicyRefusal } from './policy-refusal.js';
+import { type PolicyRefusalError, policyRefusalError } from './policy-refusal.js';
 import { SessionTimer, type SessionLimits } from './session-timers.js';
 import type {
   ExchangeOutcomeState,
@@ -52,7 +52,6 @@ export const STATUS_THROTTLE_MS = 1_000;
 /** Matches the longest ready wait a consumer may set, so no consumer is still waiting when it expires. */
 export const SESSION_OPEN_TIMEOUT_MS = 120_000;
 const PUBLISH_ATTEMPTS = 2;
-const POLICY_REJECTED_ERROR = 'policy_rejected';
 const END_RETRY_MIN_MS = 1_000;
 const END_RETRY_MAX_MS = 60_000;
 
@@ -179,8 +178,8 @@ export class ProviderSession {
   private finished = false;
   private endReason = '';
   private lastOutcome: ExchangeOutcomeState | undefined;
-  /** Exchanges the policy gate refused a publish for; each ends failed · policy_rejected. */
-  private readonly policyRejected = new Set<string>();
+  /** Exchanges the policy gate refused a publish for, with the refusal's error; each ends failed with it. */
+  private readonly policyRefused = new Map<string, PolicyRefusalError>();
   /** Exchanges whose outcome has gone out, so a late refusal leaves no mark behind. */
   private readonly outcomesSent = new Set<string>();
   private readonly endRetry = new AbortController();
@@ -759,13 +758,15 @@ export class ProviderSession {
   /**
    * Decided in the outbox, as the outcome goes out: every earlier publish of the exchange has
    * resolved by then, so a refusal among them is known whichever path settled it. Whatever the
-   * handler returned, a refused exchange ends failed · policy_rejected.
+   * handler returned, a refused exchange ends failed · with the refusal's error.
    */
   private applyPolicyRefusal(exchangeId: string, message: Record<string, JsonValue>): void {
     this.rememberOutcomeSent(exchangeId);
-    if (this.policyRejected.delete(exchangeId)) {
+    const refusal = this.policyRefused.get(exchangeId);
+    if (refusal) {
+      this.policyRefused.delete(exchangeId);
       message.state = 'failed';
-      message.error = POLICY_REJECTED_ERROR;
+      message.error = refusal;
     }
     this.lastOutcome = message.state as ExchangeOutcomeState;
   }
@@ -816,12 +817,14 @@ export class ProviderSession {
           await publish();
           return true;
         } catch (err) {
-          if (isPolicyRefusal(err)) {
+          const refusal = policyRefusalError(err);
+          if (refusal) {
             // A refusal is final: a retry is refused again and only costs the gate a check.
             const { exchangeId } = fields;
             // Once its outcome is out, the exchange is over: a late refusal changes nothing.
             if (typeof exchangeId === 'string' && !this.outcomesSent.has(exchangeId)) {
-              this.policyRejected.add(exchangeId);
+              // The gate refuses an exchange's publishes with one code, so the first stands.
+              if (!this.policyRefused.has(exchangeId)) this.policyRefused.set(exchangeId, refusal);
             }
             logger('warn', 'session publish refused by policy', {
               sessionId: this.sessionId,

@@ -9,21 +9,32 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..artifacts import build_artifact_ref, should_inline_artifact
 from ..config import ARTIFACT_INLINE_LIMIT_BYTES
+from ..file_upload import presigned_upload_flow
 from ..protocol_version import CURRENT_PROTOCOL_VERSION
 from ..types import RequestPart
 from . import wire
-from .counterpart import provider_counterparts
+from .consumer_receiver import GAP_RECOVERY_DELAY_S
+from .counterpart import InboundKind, classify_inbound, provider_counterparts
 from .exchange_input import INVALID_INPUT, DeclaredInput, invalid_input_reason
-from .policy_refusal import is_policy_refusal
+from .policy_refusal import policy_refusal_error
 from .provider_receiver import BackendNotice, ProviderReceiver, StartedExchange
+from .provider_streams import ProviderStreams, SessionStream
 from .provider_transport import SessionClient
-from .provider_types import ExchangeContext, SessionContext, SessionHandlers
+from .provider_types import (
+    SESSIONS_UNAVAILABLE,
+    ExchangeContext,
+    ExchangeSessions,
+    SessionContext,
+    SessionDelegation,
+    SessionHandlers,
+)
 from .scheduler import Cancellable, Scheduler
-from .session_limits import SessionLimits
+from .sequencing import InOrderBuffer
+from .session_limits import SessionLimits, SessionTimer
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +42,12 @@ logger = logging.getLogger(__name__)
 MAX_PENDING_EXCHANGES = 8
 # Settled exchange IDs remembered per session, so a re-sent exchange is not run twice.
 MAX_SETTLED_EXCHANGE_IDS = 256
+# Held creator messages past which the session fails; a conforming creator holds about 25.
+MAX_HELD_CREATOR_MESSAGES = MAX_SETTLED_EXCHANGE_IDS
 STATUS_THROTTLE_S = 1.0
 # The longest ready wait a consumer may set, so no consumer is still waiting when it expires.
 SESSION_OPEN_TIMEOUT_S = 120.0
 _PUBLISH_ATTEMPTS = 2
-_POLICY_REJECTED_ERROR = "policy_rejected"
 # An unsent session_end is retried, these waits doubling, until it is sent or the session ends.
 END_RETRY_MIN_S = 1.0
 END_RETRY_MAX_S = 60.0
@@ -59,6 +71,11 @@ class SessionOffer:
     org_id: Optional[str]
     owner_id: str
     caller_claims: Dict[str, Any]
+    delegation: Optional[SessionDelegation] = None
+
+
+# (session_id, exchange_id) of the calling exchange -> the sessions it may open.
+SessionsForExchange = Callable[[str, str], ExchangeSessions]
 
 
 def spawn_daemon(fn: Callable[[], None]) -> None:
@@ -160,6 +177,14 @@ class _StatusThrottle:
             self._timer = None
 
 
+@dataclass(frozen=True)
+class _Inbound:
+    publisher: str
+    seq: int
+    message: Any
+    timetoken: Optional[int]
+
+
 @dataclass
 class _Running:
     exchange_id: str
@@ -208,8 +233,19 @@ class ProviderSession:
         clock: Callable[[], float] = time.monotonic,
         inputs: Sequence[DeclaredInput] = (),
         connections: Any = None,
+        sessions_for: Optional[SessionsForExchange] = None,
+        upload: Optional[Tuple[str, Any]] = None,
+        streams: Optional[ProviderStreams] = None,
+        read_history: Callable[[], None] = lambda: None,
     ) -> None:
+        # Run when a creator seq gap outlasts the reorder window.
+        self._read_history = read_history
+        # None when the instance cannot reach the backend; create_stream() then raises.
+        self._streams = streams
         self._connections = connections
+        # (base_url, agent_auth) for an artifact over the inline limit.
+        self._upload = upload
+        self._sessions_for = sessions_for
         self._channel = offer.channel
         self._inputs = inputs
         self._client = client
@@ -240,15 +276,28 @@ class ProviderSession:
         self._finished = False
         self._end_reason = ""
         self._last_outcome: Optional[str] = None
-        # Exchanges the policy gate refused a publish for; each ends failed · policy_rejected.
-        self._policy_rejected: Set[str] = set()
+        # Exchanges the policy gate refused a publish for, with the refusal's error; each ends failed with it.
+        self._policy_refused: Dict[str, str] = {}
         # Exchanges whose outcome has gone out, so a late refusal leaves no mark behind.
         self._outcomes_sent: "OrderedDict[str, None]" = OrderedDict()
         # Set by any local end, which cuts a session_end retry wait short.
         self._end_retry = threading.Event()
-        self._idle_timer: Optional[Cancellable] = None
-        self._idle_generation = 0
-        self._receiver = self._receiver_for(offer)
+        self._idle = SessionTimer(scheduler, clock, self._lock, self._idle_out)
+        # The creator's messages, applied in seq order; one above a gap waits for History.
+        self._intake: "InOrderBuffer[_Inbound]" = InOrderBuffer(self._apply)
+        self._gap_timers: Dict[str, Tuple[object, Cancellable]] = {}
+        self._reads_in_flight = 0
+        self._newest_applied: Optional[int] = None
+        self._applied_seq: Dict[str, int] = {}
+        # Set by an exchange queued during a delivery, which pumps once the delivery ends.
+        self._pump_due = False
+        self._counterparts = provider_counterparts(
+            session_id=offer.session_id,
+            consumer_uuid=offer.creator_id,
+            backend_uuid=offer.backend_id,
+            new_wire=True,
+        )
+        self._receiver = self._receiver_for()
 
     def _context(self, offer: SessionOffer) -> SessionContext:
         return SessionContext(
@@ -259,16 +308,12 @@ class ProviderSession:
             caller_claims=offer.caller_claims,
             close=lambda: self._close("provider_closed"),
             connections=self._connections,
+            delegation=offer.delegation,
         )
 
-    def _receiver_for(self, offer: SessionOffer) -> ProviderReceiver:
+    def _receiver_for(self) -> ProviderReceiver:
         return ProviderReceiver(
-            counterparts=provider_counterparts(
-                session_id=offer.session_id,
-                consumer_uuid=offer.creator_id,
-                backend_uuid=offer.backend_id,
-                new_wire=True,
-            ),
+            counterparts=self._counterparts,
             # The offer opened it: exchanges queue at once and run after session_ready.
             state=wire.STATE_READY,
             on_exchange=self._enqueue,
@@ -283,8 +328,135 @@ class ProviderSession:
         holds no seat."""
         return self._ending
 
-    def receive(self, publisher: Optional[str], message: Any) -> bool:
-        return self._receiver.deliver(publisher, message)
+    def receive(
+        self, publisher: Optional[str], message: Any, timetoken: Optional[int] = None
+    ) -> bool:
+        """Backend notices apply at once; the creator's messages go through the in-order intake.
+        True when the message was applied or held."""
+        with self._lock:
+            accepted = self._receive_locked(publisher, message, timetoken, replayed=False)
+        self._pump_if_due()
+        return accepted
+
+    @property
+    def history_cursor(self) -> Optional[int]:
+        """History replays back to here, the newest creator message applied: the intake applies
+        them contiguously, so no seq below it is still missing."""
+        with self._lock:
+            return self._newest_applied
+
+    def begin_history_read(self) -> Dict[str, int]:
+        """Returns the gaps open now; pass them to :meth:`end_history_read`."""
+        with self._lock:
+            self._reads_in_flight += 1
+            self._sync_idle_locked()
+            return self._intake.held_cutoffs()
+
+    def end_history_read(
+        self, open_at_start: Dict[str, int], entries: Sequence[Tuple[int, Any, Any]] = ()
+    ) -> None:
+        """Apply what the read returned, then skip every seq still missing below the gaps open
+        when it began and below any held message it returned, and apply what they held. One
+        delivery: an exchange queued here pumps only after all of it."""
+        with self._lock:
+            for timetoken, publisher, message in entries:
+                if isinstance(publisher, str):
+                    self._receive_locked(publisher, message, timetoken, replayed=True)
+            cutoffs = dict(open_at_start)
+            for publisher, seq in self._intake.replayed_cutoffs().items():
+                cutoffs[publisher] = max(seq, cutoffs.get(publisher, 0))
+            for publisher, through in cutoffs.items():
+                released = self._intake.skip_gaps(publisher, through)
+                # What is still held waits behind a newer gap, which gets its own window.
+                self._sync_gap_timer_locked(publisher, restart=released)
+            self._reads_in_flight -= 1
+            self._sync_idle_locked()
+        self._pump_if_due()
+
+    def _receive_locked(
+        self, publisher: Optional[str], message: Any, timetoken: Optional[int], replayed: bool
+    ) -> bool:
+        inbound = classify_inbound(self._counterparts, publisher, message)
+        if inbound.kind is InboundKind.DROP or publisher is None:
+            return False
+        if inbound.kind is InboundKind.NOTICE:
+            return self._receiver.deliver(publisher, message)
+        accepted = self._intake.accept(
+            publisher, inbound.seq, _Inbound(publisher, inbound.seq, message, timetoken), replayed
+        )
+        if self._holds_more_than_a_conforming_creator_locked():
+            logger.warning(
+                "more creator messages held above a seq gap than a conforming creator sends; "
+                "failing session %s",
+                self.session_id,
+            )
+            self._fail_soon("provider_error")
+        self._sync_gap_timer_locked(publisher)
+        self._sync_idle_locked()
+        return accepted
+
+    def _holds_more_than_a_conforming_creator_locked(self) -> bool:
+        held = self._intake.held_items()
+        exchanges = sum(1 for inbound in held if inbound.message.get("type") == wire.EXCHANGE)
+        return exchanges > MAX_PENDING_EXCHANGES or len(held) > MAX_HELD_CREATOR_MESSAGES
+
+    def _apply(self, inbound: _Inbound) -> None:
+        """The intake's delivery, under the lock."""
+        last = self._applied_seq.get(inbound.publisher, 0)
+        if inbound.seq > last + 1:
+            logger.warning(
+                "session %s seq %d..%d from %s missing from History; skipped",
+                self.session_id,
+                last + 1,
+                inbound.seq - 1,
+                inbound.publisher,
+            )
+        self._applied_seq[inbound.publisher] = inbound.seq
+        if self._receiver.deliver(inbound.publisher, inbound.message) and (
+            inbound.timetoken is not None
+        ):
+            self._newest_applied = max(self._newest_applied or 0, inbound.timetoken)
+
+    def _sync_idle_locked(self) -> None:
+        # A History read or a held message may still bring a turn, so the idle clock waits.
+        if self._reads_in_flight > 0 or self._intake.holding:
+            self._idle.pause()
+        else:
+            self._idle.resume()
+
+    def _sync_gap_timer_locked(self, publisher: str, restart: bool = False) -> None:
+        gapped = self._intake.has_gap(publisher) and not self._ending
+        entry = self._gap_timers.get(publisher)
+        if entry is not None and (restart or not gapped):
+            self._gap_timers.pop(publisher)[1].cancel()
+            entry = None
+        if gapped and entry is None:
+            token = object()
+            handle = self._scheduler.call_later(
+                GAP_RECOVERY_DELAY_S, lambda: self._on_gap_timeout(publisher, token)
+            )
+            self._gap_timers[publisher] = (token, handle)
+
+    def _on_gap_timeout(self, publisher: str, token: object) -> None:
+        with self._lock:
+            entry = self._gap_timers.get(publisher)
+            if entry is None or entry[0] is not token:
+                return
+            del self._gap_timers[publisher]
+        self._read_history()
+
+    def _drop_held_locked(self) -> None:
+        """At an ending: held messages are dropped and no gap waits for History."""
+        self._intake.dispose()
+        for _, handle in self._gap_timers.values():
+            handle.cancel()
+        self._gap_timers.clear()
+
+    def _pump_if_due(self) -> None:
+        with self._lock:
+            due, self._pump_due = self._pump_due, False
+        if due:
+            self._pump()
 
     def start(self) -> None:
         """Run ``on_session_open``, then publish ``session_ready``. Call only once the channel
@@ -314,6 +486,7 @@ class ProviderSession:
             self._end_reason = reason
             self._end_retry.set()
             self._stop_idle_locked()
+            self._drop_held_locked()
             self._queue.clear()
             current = self._current
             if current is not None:
@@ -398,6 +571,7 @@ class ProviderSession:
             self._ending = True
             self._end_reason = error
             self._stop_idle_locked()
+            self._drop_held_locked()
             # Unstarted exchanges are the consumer's to settle with the session's error.
             if not self._ready:
                 self._queue.clear()
@@ -430,6 +604,7 @@ class ProviderSession:
             self._ending = True
             self._end_reason = reason
             self._stop_idle_locked()
+            self._drop_held_locked()
             return True
 
     def _complete_close(self, reason: str) -> None:
@@ -470,7 +645,8 @@ class ProviderSession:
                 return
             self._queue.append(exchange)
             self._stop_idle_locked()
-        self._pump()
+            # Pumped after the delivery, so a cancel in the same delivery settles it unrun.
+            self._pump_due = True
 
     def _is_known_exchange(self, exchange_id: str) -> bool:
         return (
@@ -525,22 +701,41 @@ class ProviderSession:
             if not self._queue:
                 self._arm_idle_locked()
                 return
-            self._stop_idle_locked()
-            exchange = self._queue.popleft()
-            running = _Running(
-                exchange_id=exchange.exchange_id,
-                status=_StatusThrottle(
-                    lambda message: self._progress(exchange.exchange_id, message),
-                    self._scheduler,
-                    self._clock,
-                    self._lock,
-                ),
-            )
-            self._current = running
-            running.deadline = self._scheduler.call_later(
-                self._limits.exchange_s, lambda: self._time_out(running)
-            )
+            # No handler starts while an outcome publishes: its failure would fail the session.
+            publishing = [sent for sent in self._outcomes_in_flight if not sent.done()]
+            if not publishing:
+                exchange = self._queue.popleft()
+                running = self._start_running_locked(exchange)
+        if publishing:
+            spawn_daemon(lambda: self._pump_after(publishing))
+            return
         spawn_daemon(lambda: self._run_then_pump(running, exchange.request_parts))
+
+    def _pump_after(self, publishing: "List[Future[bool]]") -> None:
+        """A failed publish fails the session, so the next exchange starts only if all went out."""
+        try:
+            delivered = all([sent.result() for sent in publishing])
+        except Exception:
+            delivered = False
+        if delivered:
+            self._pump()
+
+    def _start_running_locked(self, exchange: StartedExchange) -> _Running:
+        self._stop_idle_locked()
+        running = _Running(
+            exchange_id=exchange.exchange_id,
+            status=_StatusThrottle(
+                lambda message: self._progress(exchange.exchange_id, message),
+                self._scheduler,
+                self._clock,
+                self._lock,
+            ),
+        )
+        self._current = running
+        running.deadline = self._scheduler.call_later(
+            self._limits.exchange_s, lambda: self._time_out(running)
+        )
+        return running
 
     def _time_out(self, running: _Running) -> None:
         """The next exchange still waits for the handler to return."""
@@ -561,24 +756,12 @@ class ProviderSession:
         spawn_daemon(lambda: self._finish_outcome(sent))
 
     def _arm_idle_locked(self) -> None:
-        self._stop_idle_locked()
-        self._idle_generation += 1
-        generation = self._idle_generation
-        self._idle_timer = self._scheduler.call_later(
-            self._limits.idle_s, lambda: self._idle_out(generation)
-        )
+        self._idle.start(self._limits.idle_s)
 
     def _stop_idle_locked(self) -> None:
-        if self._idle_timer is not None:
-            self._idle_timer.cancel()
-            self._idle_timer = None
+        self._idle.stop()
 
-    def _idle_out(self, generation: int) -> None:
-        with self._lock:
-            # Stopped or re-armed while this callback waited for the lock: an exchange came in.
-            if self._idle_timer is None or generation != self._idle_generation:
-                return
-            self._idle_timer = None
+    def _idle_out(self) -> None:
         logger.info(
             "session %s idle past its %g s limit; closing it", self.session_id, self._limits.idle_s
         )
@@ -737,6 +920,18 @@ class ProviderSession:
                 raise ValueError("Request part has no artifactRef")
             return self._client.download_artifact(ref)
 
+        def create_stream(**options: Any) -> SessionStream:
+            if self._streams is None:
+                raise RuntimeError("Session streams need the agent credential and a base_url")
+            if running.settled:
+                raise RuntimeError(f"exchange {running.exchange_id} has already settled")
+            return self._streams.open(
+                _StreamHolder(self),
+                running.exchange_id,
+                cancel_event=running.cancel_event,
+                **options,
+            )
+
         return ExchangeContext(
             exchange_id=running.exchange_id,
             request_parts=_request_parts(request_parts),
@@ -744,19 +939,23 @@ class ProviderSession:
             report_status=report_status,
             publish_artifact=publish_artifact,
             download_input_artifact=download_input_artifact,
+            create_stream=create_stream,
+            sessions=(
+                self._sessions_for(self.session_id, running.exchange_id)
+                if self._sessions_for is not None
+                else SESSIONS_UNAVAILABLE
+            ),
         )
 
     def _publish_artifact(self, running: _Running, artifact: Dict[str, Any]) -> None:
         data = _as_bytes(artifact.get("data"))
-        if not should_inline_artifact(len(data)):
-            raise ValueError(
-                f"session artifacts are limited to {ARTIFACT_INLINE_LIMIT_BYTES} bytes; "
-                f"got {len(data)}"
-            )
-        ref = build_artifact_ref(
-            data=data,
-            mime_type=artifact.get("mimeType") or _DEFAULT_MIME_TYPE,
-            file_name=artifact.get("fileName"),
+        mime_type = artifact.get("mimeType") or _DEFAULT_MIME_TYPE
+        if running.settled:
+            raise RuntimeError(f"exchange {running.exchange_id} has already settled")
+        ref = (
+            build_artifact_ref(data=data, mime_type=mime_type, file_name=artifact.get("fileName"))
+            if should_inline_artifact(len(data))
+            else self._upload_artifact(running, data, mime_type, artifact)
         )
         fields: Dict[str, Any] = {"exchangeId": running.exchange_id, "artifactRef": ref}
         if artifact.get("outputId"):
@@ -769,6 +968,33 @@ class ProviderSession:
         if not sent.result():
             raise RuntimeError(f"artifact publish failed for exchange {running.exchange_id}")
 
+    def _upload_artifact(
+        self, running: _Running, data: bytes, mime_type: str, artifact: Dict[str, Any]
+    ) -> Any:
+        """Uploaded into the session channel; the confirm answers the reference, which this
+        instance then publishes."""
+        if self._upload is None:
+            raise ValueError(
+                f"an artifact over {ARTIFACT_INLINE_LIMIT_BYTES} bytes needs a backend base_url "
+                "to upload it"
+            )
+        base_url, agent_auth = self._upload
+        result = presigned_upload_flow(
+            base_url,
+            data,
+            role="session-output",
+            file_name=artifact.get("fileName") or f"{running.exchange_id}-artifact",
+            mime_type=mime_type,
+            output_id=artifact.get("outputId"),
+            agent_auth=agent_auth,
+            session_id=self.session_id,
+            exchange_id=running.exchange_id,
+        )
+        ref = result.get("artifactRef")
+        if ref is None:
+            raise RuntimeError("confirm-upload returned no artifactRef")
+        return ref
+
     def _apply_policy_refusal(self, exchange_id: str, message: Dict[str, Any]) -> None:
         """Decided in the outbox, as the outcome goes out: every earlier publish of the exchange
         has resolved by then, so a refusal among them is known whichever path settled it. Runs on
@@ -776,10 +1002,10 @@ class ProviderSession:
         self._outcomes_sent[exchange_id] = None
         if len(self._outcomes_sent) > MAX_SETTLED_EXCHANGE_IDS:
             self._outcomes_sent.popitem(last=False)
-        if exchange_id in self._policy_rejected:
-            self._policy_rejected.discard(exchange_id)
+        refusal = self._policy_refused.pop(exchange_id, None)
+        if refusal:
             message["state"] = wire.OUTCOME_FAILED
-            message["error"] = _POLICY_REJECTED_ERROR
+            message["error"] = refusal
         self._last_outcome = message["state"]
 
     def _send(
@@ -820,14 +1046,16 @@ class ProviderSession:
             try:
                 self._client.publish(self._channel, message, meta)
             except Exception as exc:
-                if is_policy_refusal(exc):
+                refusal = policy_refusal_error(exc)
+                if refusal:
                     # A refusal is final: a retry is refused again and only costs the gate a check.
                     exchange_id = message.get("exchangeId")
                     # No lock: the outbox thread must never wait on one a caller may hold;
-                    # set.add is atomic, and the mark is set before this publish resolves.
+                    # the dict write is atomic, and the mark is set before this publish resolves.
                     # Once its outcome is out, the exchange is over: a late refusal changes nothing.
                     if isinstance(exchange_id, str) and exchange_id not in self._outcomes_sent:
-                        self._policy_rejected.add(exchange_id)
+                        # The gate refuses an exchange's publishes with one code: the first stands.
+                        self._policy_refused.setdefault(exchange_id, refusal)
                     logger.warning(
                         "session publish refused by policy (session %s, %s seq %s)",
                         self.session_id,
@@ -897,7 +1125,26 @@ class ProviderSession:
             self._silenced = True
             self._cancel_open_timer()
             self._stop_idle_locked()
+            self._drop_held_locked()
             if self._current is not None and self._current.deadline is not None:
                 self._current.deadline.cancel()
+        streams = self._streams
+        if streams is not None:
+            spawn_daemon(lambda: streams.release_session(self.session_id))
         self._outbox.stop()
         self._on_ended()
+
+
+class _StreamHolder:
+    """The session as its streams see it."""
+
+    def __init__(self, session: ProviderSession) -> None:
+        self._session = session
+        self.session_id = session.session_id
+
+    @property
+    def ended(self) -> bool:
+        return self._session._finished
+
+    def send(self, message_type: str, fields: Dict[str, Any]) -> bool:
+        return self._session._send(message_type, fields).result()

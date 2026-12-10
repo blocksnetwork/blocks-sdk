@@ -83,3 +83,15 @@ prints the final artifact.
 - Change the chunking strategy in `handler.ts` (`chunkText` function).
 - Adjust stream buffer options (`bundleSizeBytes`, `maxLatencyMs`).
 - Update `agent-card.json` to change capabilities or schema.
+
+## Sessions (experimental)
+
+The handler file also exports `onExchange`. Each exchange opens the card's outbound `_default` stream with `exchange.createStream()`, writes the echo chunk by chunk and returns the full text. The consumer reads it with `exchange.onStream()` and `events<T>()`.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks (`blocks run` serves tasks only)
+npm run consumer:session   # in another terminal
+```
+
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.

@@ -35,3 +35,19 @@ npx tsx index.ts
   (use `stream.bytes()` for `format: bytes` streams; `stream.inbound` is
   the lower-level wire iterator)
 - Terminal handling with `session.onTerminal()`
+
+## Sessions (experimental)
+
+`session.ts` is the session version: it opens a session, sends one exchange and
+reads every stream the agent opens, with `exchange.onStream()`, `events<T>()`
+for `format: events` streams and `bytes()` for `format: bytes` streams.
+
+```bash
+npx tsx session.ts                          # echo_stream agent
+npx tsx session.ts <agentName> "<message>" [--part-id <id>] [--timeout <seconds>]  # any agent that serves sessions and declares an outbound stream
+```
+
+The message goes in one input part, whose id must be declared on the agent card. Known examples are filled in (`echo_stream`, `stock_sim`, `advanced_stream`, `stock_sim_consumer`); for another agent pass `--part-id <id>`. The exchange may run for 60 seconds; `--timeout <seconds>` raises that for a longer run.
+
+Start the agent first, for example `npm run start:sessions` in `echo-stream/`.
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.

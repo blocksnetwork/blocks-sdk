@@ -11,8 +11,10 @@ import uuid
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union, cast
 
+from ..artifacts import ArtifactRef, build_artifact_ref, download_artifact, should_inline_artifact
+from ..file_upload import presigned_upload_flow
 from ..protocol_version import CURRENT_PROTOCOL_VERSION
 from ..task_client import SendMessageRequestPart
 from . import wire
@@ -28,6 +30,8 @@ from .counterpart import consumer_counterparts
 from .errors import SessionBackpressureError, SessionError, SessionFailedError
 from .futures import spawn
 from .http import OpenedSession, SessionHttp
+from .native_streams import NativeStreams, NativeStreamsHost, SessionStreamReader
+from .policy_refusal import policy_refusal_error
 from .scheduler import Cancellable, Scheduler
 
 logger = logging.getLogger(__name__)
@@ -69,9 +73,9 @@ def _invoke_app(callback: Callable[[Any], None], value: Any) -> None:
 
 
 def _wire_part(part: Any) -> Dict[str, Any]:
+    """A file part keeps ``file`` and ``fileName`` until :func:`_upload_file_parts` turns them
+    into an ``artifactRef``."""
     if isinstance(part, SendMessageRequestPart):
-        if part.file is not None:
-            raise TypeError("file parts are not supported on sessions yet")
         wire_part: Dict[str, Any] = {}
         if part.part_id is not None:
             wire_part["partId"] = part.part_id
@@ -79,12 +83,55 @@ def _wire_part(part: Any) -> Dict[str, Any]:
             wire_part["text"] = part.text
         if part.content_type is not None:
             wire_part["contentType"] = part.content_type
+        if part.file is not None:
+            wire_part["file"] = part.file
+            if part.file_name is not None:
+                wire_part["fileName"] = part.file_name
         return wire_part
     if isinstance(part, dict):
-        if part.get("file") is not None:
-            raise TypeError("file parts are not supported on sessions yet")
         return dict(part)
     raise TypeError("session input parts must be SendMessageRequestPart or dict")
+
+
+def _has_file_parts(parts: Sequence[Dict[str, Any]]) -> bool:
+    return any(part.get("file") is not None for part in parts)
+
+
+def _upload_file_parts(
+    parts: Sequence[Dict[str, Any]], upload_auth: Tuple[str, Any], session_id: str, exchange_id: str
+) -> List[Dict[str, Any]]:
+    """Each file part becomes an ``artifactRef``: inline at or under the threshold, otherwise
+    uploaded into the session as ``session-input``."""
+    base_url, auth_provider = upload_auth
+    wire_parts: List[Dict[str, Any]] = []
+    for part in parts:
+        data = part.get("file")
+        if data is None:
+            wire_parts.append(part)
+            continue
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("a session file part's file must be bytes")
+        data = bytes(data)
+        name = part.get("fileName") or "unnamed"
+        mime_type = part.get("contentType") or "application/octet-stream"
+        rest = {k: v for k, v in part.items() if k not in ("file", "fileName", "text")}
+        if should_inline_artifact(len(data)):
+            ref = build_artifact_ref(data=data, mime_type=mime_type, file_name=name)
+        else:
+            ref = presigned_upload_flow(
+                base_url,
+                data,
+                role="session-input",
+                file_name=name,
+                mime_type=mime_type,
+                auth_provider=auth_provider,
+                session_id=session_id,
+                exchange_id=exchange_id,
+            ).get("artifactRef")
+            if ref is None:
+                raise RuntimeError("confirm-upload returned no artifactRef")
+        wire_parts.append({**rest, "artifactRef": ref})
+    return wire_parts
 
 
 def to_request_parts(value: SessionInput) -> List[Dict[str, Any]]:
@@ -177,9 +224,11 @@ class Exchange:
         exchange_id: str,
         request_cancel: Callable[[str], "Future[None]"],
         delivery_lock: "threading.RLock",
+        native_streams: Optional[NativeStreams] = None,
     ) -> None:
         self.exchange_id = exchange_id
         self._request_cancel = request_cancel
+        self._native_streams = native_streams
         # Live progress and artifacts are delivered under this lock.
         self._delivery_lock = delivery_lock
         self._lock = threading.Lock()
@@ -207,6 +256,16 @@ class Exchange:
             for ref in received:
                 _invoke_app(callback, ref)
         return lambda: self._remove(self._artifact_cbs, callback)
+
+    def on_stream(self, callback: Callable[[SessionStreamReader], None]) -> Unsubscribe:
+        """Each stream the agent opens from this exchange (``create_stream()``), as the backend
+        announces it; also replays the ones already started. A stream may outlive its exchange
+        and ends with the session."""
+        if self._native_streams is None:
+            return lambda: None
+        return self._native_streams.on_stream(
+            self.exchange_id, lambda reader: _invoke_app(callback, reader)
+        )
 
     def wait_for_outcome(self, timeout: Optional[float] = None) -> ExchangeOutcome:
         """Block until the one outcome; raise ``TimeoutError`` only when ``timeout`` passes first."""
@@ -253,6 +312,8 @@ class SessionTransport:
     http: SessionHttp
     scheduler: Scheduler
     clock: Callable[[], float]
+    # (subscribe_key, publish_key), which a session stream's own client reads on.
+    keys: Optional[Tuple[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -282,8 +343,16 @@ class Session:
         transport: SessionTransport,
         lifecycle: SessionLifecycle,
         idle_timeout: Optional[float] = None,
+        parent: Optional[Any] = None,
     ) -> None:
         self._opened = opened
+        # The provider exchange this session was opened from; each exchange names it, so
+        # History holds the link.
+        self._parent: Optional[Dict[str, str]] = (
+            {"sessionId": parent.session_id, "exchangeId": parent.exchange_id}
+            if parent is not None
+            else None
+        )
         self._idle_timeout = idle_timeout
         self._idle_timer: Optional[Cancellable] = None
         self._idle_generation = 0
@@ -296,6 +365,11 @@ class Session:
         self._state_cbs: List[Callable[[str], None]] = []
         self._publishes: "queue.Queue[Any]" = queue.Queue()
         self._publisher: Optional[threading.Thread] = None
+        # Exchanges whose file parts are still uploading; cancelling one settles it unsent.
+        self._unsent: Set[str] = set()
+        self._preparing = 0
+        self._preparations: "queue.Queue[Any]" = queue.Queue()
+        self._preparer: Optional[threading.Thread] = None
         self._connected = False
         # Set once subscribed; a close before it still goes on the channel.
         self._channel_open = False
@@ -307,6 +381,17 @@ class Session:
         self._recovering = threading.Lock()
         # The newest timetoken received with no gap open; history replays from here.
         self._last_timetoken: Optional[int] = None
+        self._native_streams = NativeStreams(
+            NativeStreamsHost(
+                session_id=opened.session_id,
+                consumer_transport_uuid=opened.consumer_transport_uuid,
+                keys=transport.keys,
+                fetch_token=lambda stream_id: transport.http.fetch_native_stream_token(
+                    opened.session_id, stream_id
+                ),
+                scheduler=transport.scheduler,
+            )
+        )
         self._receiver = ConsumerReceiver(
             counterparts=consumer_counterparts(
                 session_id=opened.session_id,
@@ -320,6 +405,9 @@ class Session:
             on_progress=self._on_progress,
             on_artifact=self._on_artifact,
             on_outcome=self._settle,
+            on_native_stream_started=self._native_streams.started,
+            on_stream_ended=lambda key: self._native_streams.ended(*key),
+            on_stream_failed=lambda failure: self._native_streams.failed(*failure),
         )
         self._token = ConsumerTokenRotation(
             session_id=opened.session_id,
@@ -342,10 +430,11 @@ class Session:
         ready: ReadyDeadline,
         first_parts: Optional[List[Dict[str, Any]]] = None,
         idle_timeout: Optional[float] = None,
+        parent: Optional[Any] = None,
     ) -> Tuple["Session", Optional[Exchange]]:
         """Subscribe, read History once (catching a ``session_ready`` that beat the
         subscription), wait for ready, then send ``first_parts`` as the first exchange."""
-        session = cls(opened, transport, lifecycle, idle_timeout)
+        session = cls(opened, transport, lifecycle, idle_timeout, parent)
         lifecycle.on_created(session)
         try:
             session._subscribe()
@@ -408,11 +497,98 @@ class Session:
             # exchange canceled, which must not reach the provider after the close.
             if self._close_requested:
                 return exchange
-            published = self._publish_locked(
-                {"type": wire.EXCHANGE, "exchangeId": exchange.exchange_id, "requestParts": parts}
-            )
-        published.add_done_callback(lambda done: self._on_exchange_published(exchange, done))
+            if self._preparing == 0 and not _has_file_parts(parts):
+                published = self._publish_exchange_locked(parts, exchange)
+                direct = True
+            else:
+                direct = False
+            if not direct:
+                # In send order: an exchange waiting for an upload holds back every send behind
+                # it.
+                self._preparing += 1
+                self._unsent.add(exchange.exchange_id)
+                self._preparations.put((exchange, parts))
+                if self._preparer is None:
+                    self._preparer = threading.Thread(
+                        target=self._run_preparations, name="blocks-session-upload", daemon=True
+                    )
+                    self._preparer.start()
+        if direct:
+            self._watch_publish(exchange, published)
         return exchange
+
+    def download_artifact(self, ref: Any) -> bytes:
+        """The bytes an ``ArtifactRef`` names, inline or a file on the session channel, read with
+        this session's token. Ending the session revokes that token, so a file is read through
+        this method only while the session is open."""
+        artifact_ref = ref if isinstance(ref, ArtifactRef) else ArtifactRef.from_dict(ref)
+        return download_artifact(artifact_ref, self._transport.pubnub).data
+
+    def _publish_exchange_locked(
+        self, parts: List[Dict[str, Any]], exchange: Exchange
+    ) -> "Future[None]":
+        return self._publish_locked(
+            {
+                "type": wire.EXCHANGE,
+                "exchangeId": exchange.exchange_id,
+                "requestParts": parts,
+                **({"parent": self._parent} if self._parent is not None else {}),
+            }
+        )
+
+    def _watch_publish(self, exchange: Exchange, published: "Future[None]") -> None:
+        """Outside the lock: a publish already done runs the callback here, and it takes it."""
+        published.add_done_callback(lambda done: self._on_exchange_published(exchange, done))
+
+    def _run_preparations(self) -> None:
+        while True:
+            job = self._preparations.get()
+            if job is _STOP:
+                return
+            exchange, parts = job
+            try:
+                self._prepare(exchange, parts)
+            finally:
+                with self._lock:
+                    self._preparing -= 1
+
+    def _prepare(self, exchange: Exchange, parts: List[Dict[str, Any]]) -> None:
+        exchange_id = exchange.exchange_id
+        with self._lock:
+            if exchange_id not in self._unsent:
+                return
+        try:
+            wire_parts = _upload_file_parts(
+                parts, self._transport.http.upload_auth, self.session_id, exchange_id
+            )
+        except Exception as err:
+            with self._lock:
+                if exchange_id not in self._unsent:
+                    return
+                self._unsent.discard(exchange_id)
+            logger.warning("exchange upload failed (exchange %s): %s", exchange_id, err)
+            self._receiver.forget_exchange(exchange_id)
+            self._settle(ExchangeOutcome(exchange_id, wire.OUTCOME_FAILED, PUBLISH_FAILED))
+            return
+        with self._lock:
+            # Canceled while uploading: it was settled locally and never reaches the instance.
+            if exchange_id not in self._unsent:
+                return
+            self._unsent.discard(exchange_id)
+            published = self._publish_exchange_locked(wire_parts, exchange)
+        self._watch_publish(exchange, published)
+
+    def _cancel_exchange(self, exchange_id: str) -> "Future[None]":
+        with self._lock:
+            unsent = exchange_id in self._unsent
+            self._unsent.discard(exchange_id)
+        if not unsent:
+            return self._publish({"type": wire.EXCHANGE_CANCEL, "exchangeId": exchange_id})
+        self._receiver.forget_exchange(exchange_id)
+        self._settle(ExchangeOutcome(exchange_id, wire.OUTCOME_CANCELED))
+        done: "Future[None]" = Future()
+        done.set_result(None)
+        return done
 
     def on_state_change(self, callback: Callable[[str], None]) -> Unsubscribe:
         with self._lock:
@@ -687,10 +863,9 @@ class Session:
     def _track_locked(self) -> Exchange:
         exchange = Exchange(
             str(uuid.uuid4()),
-            lambda exchange_id: self._publish(
-                {"type": wire.EXCHANGE_CANCEL, "exchangeId": exchange_id}
-            ),
+            self._cancel_exchange,
             self._receiver.delivery_lock,
+            self._native_streams,
         )
         self._pending[exchange.exchange_id] = exchange
         self._stop_idle_locked()
@@ -702,7 +877,8 @@ class Session:
             return
         logger.warning("exchange publish failed (exchange %s): %s", exchange.exchange_id, err)
         self._receiver.forget_exchange(exchange.exchange_id)
-        self._settle(ExchangeOutcome(exchange.exchange_id, wire.OUTCOME_FAILED, PUBLISH_FAILED))
+        error = policy_refusal_error(err) or PUBLISH_FAILED
+        self._settle(ExchangeOutcome(exchange.exchange_id, wire.OUTCOME_FAILED, error))
 
     def _settle(self, outcome: ExchangeOutcome) -> None:
         with self._lock:
@@ -770,6 +946,7 @@ class Session:
             _invoke_app(callback, state)
         if not self._terminal():
             return
+        self._native_streams.session_ended()
         # A terminal session publishes nothing more; close() releases it once it has run.
         with self._lock:
             release = not self._closing
@@ -905,6 +1082,7 @@ class Session:
             self._stop_idle_locked()
         self._token.stop()
         self._publishes.put(_STOP)
+        self._preparations.put(_STOP)
         pubnub = self._transport.pubnub
         for step in (
             lambda: pubnub.remove_listener(self._listener),

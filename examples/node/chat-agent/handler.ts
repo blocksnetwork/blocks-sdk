@@ -1,4 +1,10 @@
-import type { StartTaskMessage, TaskContext, HandlerResult } from '@blocks-network/sdk';
+import type {
+  ExchangeContext,
+  HandlerResult,
+  SessionContext,
+  StartTaskMessage,
+  TaskContext,
+} from '@blocks-network/sdk';
 
 /**
  * Multi-turn chat handler with context retention -- no LLM, no API key.
@@ -77,6 +83,43 @@ export default async function handler(
   return {
     artifacts: [{ data: JSON.stringify(payload, null, 2), mimeType: 'application/json' }],
   };
+}
+
+// ---------------------------------------------------------------------------
+// Session handlers (experimental). `npm run start:sessions` serves them.
+// The session is the conversation, so no conversationId is threaded through
+// the messages: state lives in a map keyed by `ctx.sessionId`.
+// ---------------------------------------------------------------------------
+
+const sessionChats = new Map<string, ConversationState>();
+
+export function onSessionOpen(ctx: SessionContext): void {
+  sessionChats.set(ctx.sessionId, { turns: [] });
+}
+
+export function onExchange(ctx: SessionContext, exchange: ExchangeContext): HandlerResult {
+  const { text } = extractInput(exchange.requestParts);
+  if (text === null) {
+    throw new Error('Missing request part with a "text" field.');
+  }
+  const state = sessionChats.get(ctx.sessionId) ?? { turns: [] };
+  sessionChats.set(ctx.sessionId, state);
+  state.turns.push(text);
+  const capturedName = extractName(text);
+  if (capturedName) state.name = capturedName;
+
+  exchange.reportStatus(`Turn ${state.turns.length}`);
+  const payload = {
+    ok: true,
+    reply: composeReply(text, state),
+    turn: state.turns.length,
+    remembered: state.turns.length - 1,
+  };
+  return { artifacts: [{ data: JSON.stringify(payload, null, 2), mimeType: 'application/json' }] };
+}
+
+export function onSessionClose(ctx: SessionContext): void {
+  sessionChats.delete(ctx.sessionId);
 }
 
 // ---------------------------------------------------------------------------

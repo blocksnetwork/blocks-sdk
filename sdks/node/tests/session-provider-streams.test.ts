@@ -33,7 +33,7 @@ vi.mock('../src/stream/stream-client.js', () => ({
     async flush() {
       this.flushes++;
     }
-    async end() {
+    async _end() {
       this.ended = true;
     }
     onError(cb: (err: { fatal: boolean }) => void) {
@@ -99,6 +99,21 @@ function harness(options: { endCallDelayMs?: number } = {}) {
   };
   return { streams, setUp, end, session };
 }
+
+/** Holds the next setup call until the returned function runs; `refuse` makes it throw then. */
+function gateNextSetUp(setUp: ReturnType<typeof harness>['setUp'], refuse = false): () => void {
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  const real = setUp.getMockImplementation()!;
+  setUp.mockImplementationOnce(async (...args) => {
+    await gate;
+    if (refuse) throw new SessionError('STREAM_SETUP_FAILED');
+    return real(...args);
+  });
+  return open;
+}
+
+const byExchange = (a: unknown[], b: unknown[]) => String(a[1]).localeCompare(String(b[1]));
 
 beforeEach(() => {
   clients.length = 0;
@@ -195,13 +210,7 @@ describe('provider session streams', () => {
     const { streams, setUp, session } = harness();
     const s = session('s-a');
     const first = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
-    let finish!: () => void;
-    const gate = new Promise<void>((r) => (finish = r));
-    const real = setUp.getMockImplementation()!;
-    setUp.mockImplementationOnce(async (...args) => {
-      await gate;
-      return real(...args);
-    });
+    const finish = gateNextSetUp(setUp);
 
     const joining = streams.open(s.holder, 'x2', { declaredStream: 'quotes' });
     await vi.waitFor(() => expect(setUp).toHaveBeenCalledTimes(2));
@@ -219,13 +228,7 @@ describe('provider session streams', () => {
     const { streams, setUp, session } = harness();
     const s = session('s-a');
     await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
-    let finish!: () => void;
-    const gate = new Promise<void>((r) => (finish = r));
-    const real = setUp.getMockImplementation()!;
-    setUp.mockImplementationOnce(async (...args) => {
-      await gate;
-      return real(...args);
-    });
+    const finish = gateNextSetUp(setUp);
 
     const joining = streams.open(s.holder, 'x2', { declaredStream: 'quotes' });
     await vi.waitFor(() => expect(setUp).toHaveBeenCalledTimes(2));
@@ -244,12 +247,7 @@ describe('provider session streams', () => {
     const { streams, setUp, end, session } = harness();
     const s = session('s-a');
     const first = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
-    let refuse!: () => void;
-    const gate = new Promise<void>((r) => (refuse = r));
-    setUp.mockImplementationOnce(async () => {
-      await gate;
-      throw new SessionError('STREAM_SETUP_FAILED');
-    });
+    const refuse = gateNextSetUp(setUp, true);
 
     const joining = streams.open(s.holder, 'x2', { declaredStream: 'quotes' });
     await vi.waitFor(() => expect(setUp).toHaveBeenCalledTimes(2));
@@ -275,6 +273,112 @@ describe('provider session streams', () => {
       ['stream_ended', 'x2'],
       ['stream_failed', 'x1'],
     ]);
+  });
+
+  it('announce concurrent clean endings of a shared stream as ended, not lost', async () => {
+    const { streams, session } = harness();
+    const s = session('s-a');
+    const a = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    const b = await streams.open(s.holder, 'x2', { declaredStream: 'quotes' });
+
+    await Promise.all([a.end(), b.end()]);
+
+    expect(s.sent.map(([type, f]) => [type, f.exchangeId]).sort(byExchange)).toEqual([
+      ['stream_ended', 'x1'],
+      ['stream_ended', 'x2'],
+    ]);
+  });
+
+  it('announce once the concurrent endings of two holds of one exchange', async () => {
+    const { streams, session } = harness();
+    const s = session('s-a');
+    const a = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    const b = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+
+    await Promise.all([a.end(), b.end()]);
+
+    expect(s.sent).toEqual([['stream_ended', { exchangeId: 'x1', streamId: a.streamId }]]);
+  });
+
+  it('announce as lost only the exchange whose own publishes failed, when both end at once', async () => {
+    const { streams, session } = harness();
+    const s = session('s-a');
+    const a = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    clients[0].publishFailures = 1;
+    const b = await streams.open(s.holder, 'x2', { declaredStream: 'quotes' });
+
+    await Promise.all([a.end(), b.end()]);
+
+    expect(s.sent.map(([type, f]) => [type, f.exchangeId]).sort(byExchange)).toEqual([
+      ['stream_failed', 'x1'],
+      ['stream_ended', 'x2'],
+    ]);
+  });
+
+  it('announce the end of a shared stream an exchange holds twice on its last hold, not its first', async () => {
+    const { streams, session } = harness();
+    const s = session('s-a');
+    const first = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    const second = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+
+    await first.end();
+    expect(s.sent).toEqual([]);
+    second.write({ px: 1 });
+
+    await second.end();
+    expect(s.sent).toEqual([['stream_ended', { exchangeId: 'x1', streamId: first.streamId }]]);
+    expect(clients[0].writes).toEqual([{ px: 1 }]);
+  });
+
+  it('announce as lost a stream an exchange holds twice when its first hold lost publishes', async () => {
+    const { streams, session } = harness();
+    const s = session('s-a');
+    const first = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    clients[0].publishFailures = 1;
+    const second = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+
+    await first.end();
+    await second.end();
+
+    expect(s.sent).toEqual([
+      ['stream_failed', { exchangeId: 'x1', streamId: first.streamId, reason: 'producer_lost' }],
+    ]);
+  });
+
+  it('leave the end of a stream an exchange is joining again to that join', async () => {
+    const { streams, setUp, session } = harness();
+    const s = session('s-a');
+    const first = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    clients[0].publishFailures = 1;
+    const finish = gateNextSetUp(setUp);
+
+    const joining = streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    await vi.waitFor(() => expect(setUp).toHaveBeenCalledTimes(2));
+    await first.end();
+    expect(s.sent).toEqual([]);
+    finish();
+    await (await joining).end();
+
+    expect(s.sent).toEqual([
+      ['stream_failed', { exchangeId: 'x1', streamId: first.streamId, reason: 'producer_lost' }],
+    ]);
+  });
+
+  it('announce the end a refused join of the exchange owed, and end the producer', async () => {
+    const { streams, setUp, end, session } = harness();
+    const s = session('s-a');
+    const first = await streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    const refuse = gateNextSetUp(setUp, true);
+
+    const joining = streams.open(s.holder, 'x1', { declaredStream: 'quotes' });
+    await vi.waitFor(() => expect(setUp).toHaveBeenCalledTimes(2));
+    await first.end();
+    refuse();
+
+    await expect(joining).rejects.toThrow();
+    expect(s.sent).toEqual([['stream_ended', { exchangeId: 'x1', streamId: first.streamId }]]);
+    expect(clients[0].ended).toBe(true);
+    await vi.waitFor(() => expect(end).toHaveBeenCalledWith('s-a', first.streamId, INSTANCE));
   });
 
   it('keep a session’s stream tokens while another of its exchanges still holds the stream', async () => {

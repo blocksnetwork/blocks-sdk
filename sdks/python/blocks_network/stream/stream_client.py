@@ -280,6 +280,9 @@ class StreamClient:
         cleanup is refcount-internal). Defaults to ``'dedicated'`` when
         not provided (backward-compatible for callers that pre-date the
         shared-stream lifecycle change).
+    user_id : str, optional
+        For a token bound to a user id. Default: a generated
+        ``{agent_name}-stream-{NNNN}``.
     """
 
     def __init__(
@@ -299,6 +302,7 @@ class StreamClient:
         gating: Optional[bool] = None,
         reorder_timeout_ms: Optional[int] = None,
         affinity: str = "dedicated",
+        user_id: Optional[str] = None,
     ) -> None:
         # Resolve agent name
         resolved_agent_name = agent_name or ""
@@ -343,7 +347,7 @@ class StreamClient:
         with _uuid_lock:
             _uuid_counter += 1
             counter = _uuid_counter
-        self._uuid = f"{resolved_agent_name}-stream-{counter:04d}"
+        self._uuid = user_id or f"{resolved_agent_name}-stream-{counter:04d}"
 
         # Use explicit channel or compute from agent_name + stream_id
         self._channel = channel if channel is not None else f"stream.{resolved_agent_name}.{stream_id}"
@@ -366,6 +370,8 @@ class StreamClient:
         pn_config.subscribe_key = subscribe_key
         pn_config.publish_key = publish_key
         pn_config.user_id = self._uuid
+        # The subscribe long-poll outlives stop(); a non-daemon thread would hold the process open.
+        pn_config.daemon = True
 
         # Self-publish filter for bidirectional streams — must be set
         # before PubNub() construction because the SDK deep-copies config.
@@ -440,6 +446,21 @@ class StreamClient:
     def uuid(self) -> str:
         return self._uuid
 
+    @property
+    def publish_failures(self) -> int:
+        """Written messages dropped after their publish retries ran out."""
+        return self._bundle.publish_failures if self._bundle is not None else 0
+
+    def set_token(self, token: str) -> None:
+        """Replace the stream token in place, without resubscribing."""
+        self._pubnub.set_token(token)
+
+    def flush(self) -> None:
+        """Publish everything written so far, leaving the stream open. No-op on a reading
+        client."""
+        if self._bundle is not None:
+            self._bundle.drain()
+
     # -- Write / End ---------------------------------------------------------
 
     def write(self, data: Any) -> None:
@@ -454,6 +475,9 @@ class StreamClient:
 
     def end(self) -> None:
         """Flush remaining data, unsubscribe, and destroy the PubNub client."""
+        self._end(publish_end_marker=True)
+
+    def _end(self, publish_end_marker: bool) -> None:
         if not self._is_active:
             return
         self._is_active = False
@@ -480,7 +504,8 @@ class StreamClient:
         # would end peer consumers' iterators mid-broadcast.
         # See the shared-affinity carve-out.
         if (
-            self._direction != 'bidirectional'
+            publish_end_marker
+            and self._direction != 'bidirectional'
             and self._bundle is not None
             and self._affinity != 'shared'
         ):

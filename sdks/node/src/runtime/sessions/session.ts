@@ -32,6 +32,7 @@ import { fetchSessionHistory, laterTimetoken } from './session-history.js';
 import { SESSION_LIFETIME_SEC, SessionTimer } from './session-timers.js';
 import { NativeStreams, type SessionStreamReader } from './native-streams.js';
 import { SessionStreams, type ExchangeStream } from './session-streams.js';
+import { policyRefusalError } from './policy-refusal.js';
 import type { Message } from './stream-types.js';
 import type {
   ExchangeOutcome as ReceivedOutcome,
@@ -539,7 +540,8 @@ export class ClientSession implements Session {
     const failed = (err: unknown) => {
       logger('warn', 'exchange publish failed', { exchangeId, error: String(err) });
       this.receiver.forgetExchange(exchangeId);
-      this.settle({ exchangeId, state: 'failed', error: 'publish_failed', artifacts: [] });
+      const error = policyRefusalError(err) ?? 'publish_failed';
+      this.settle({ exchangeId, state: 'failed', error, artifacts: [] });
     };
     if (this.preparing === 0 && !hasFileParts(requestParts)) {
       this.publish({ type: 'exchange', exchangeId, requestParts, ...parent }).catch(failed);

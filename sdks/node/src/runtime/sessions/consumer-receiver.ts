@@ -25,6 +25,7 @@ const STREAM_AFFINITIES: ReadonlySet<unknown> = new Set(['dedicated', 'shared'])
 const MAX_KNOWN_EXCHANGES = 256;
 const MAX_KNOWN_STREAMS = 1_024;
 const UNKNOWN_STREAM_KIND = 'session_stream';
+const PRODUCER_LOST = 'producer_lost';
 
 const STREAM_MODES: ReadonlySet<unknown> = new Set<StreamMode>(['access_manager', 'consent']);
 
@@ -86,6 +87,10 @@ function foreignSubscribeFields(message: SessionMessage): Partial<StreamStarted>
   };
 }
 
+function isProducerEnding(message: SessionMessage): boolean {
+  return message.type === 'stream_ended' || message.reason === PRODUCER_LOST;
+}
+
 function withoutUndefined<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;
 }
@@ -108,6 +113,8 @@ export class ConsumerSessionReceiver {
   private readonly nativeStreams = new Set<string>();
   /** Stopped streams, bounded: only a replayed `stream_started` consults it. */
   private readonly stoppedNative = new Set<string>();
+  /** Endings that arrived before their `stream_started`, as a recovery may replay it later. */
+  private readonly earlyEndings = new Map<string, SessionMessage>();
   private readonly delivery: InOrderDelivery<SessionMessage>;
   private readonly events: ConsumerReceiverEvents;
   private recovery?: Recovery;
@@ -391,6 +398,12 @@ export class ConsumerSessionReceiver {
             : undefined,
       }),
     );
+    const key = `${exchangeId}/${streamId}`;
+    const early = this.earlyEndings.get(key);
+    if (early !== undefined) {
+      this.earlyEndings.delete(key);
+      this.onStreamStopped(early);
+    }
   }
 
   private onStreamStopped(message: SessionMessage): void {
@@ -398,7 +411,22 @@ export class ConsumerSessionReceiver {
     const streamId = optionalString(message.streamId);
     if (exchangeId === undefined || streamId === undefined) return;
     const key = `${exchangeId}/${streamId}`;
-    if (!this.nativeStreams.delete(key)) return;
+    if (!this.nativeStreams.delete(key)) {
+      // A setup refusal is never kept: a retried setup may reuse the id of a stream still live.
+      const awaitsAnnouncement =
+        isProducerEnding(message) &&
+        this.knownExchanges.has(exchangeId) &&
+        !this.stoppedNative.has(key) &&
+        !this.earlyEndings.has(key);
+      if (awaitsAnnouncement) {
+        this.earlyEndings.set(key, message);
+        if (this.earlyEndings.size > MAX_KNOWN_STREAMS) {
+          const [oldest] = this.earlyEndings.keys();
+          this.earlyEndings.delete(oldest);
+        }
+      }
+      return;
+    }
     this.stoppedNative.add(key);
     if (this.stoppedNative.size > MAX_KNOWN_STREAMS) {
       const [oldest] = this.stoppedNative;

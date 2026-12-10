@@ -3,7 +3,7 @@ in sdks/node/tests/live/sessions/."""
 
 from __future__ import annotations
 
-from typing import Any, Iterator, List
+from typing import Any, Dict, Iterator, List
 
 import pytest
 
@@ -26,6 +26,7 @@ from tests.live.sessions.live_harness import (
 pytestmark = [live_only, sessions_on, needs_client]
 
 OUTCOME_TIMEOUT_S = 30.0
+TASK_TIMEOUT_S = 90.0
 INPUTS = ["first", "second", "third"]
 
 
@@ -120,8 +121,51 @@ def test_a_task_completes_on_an_instance_that_serves_sessions(echo_provider: str
         task = tasks.send_message(
             agent_name=echo_provider, request_parts=[{"partId": "text", "text": "hi"}]
         )
-        terminal = task.wait_for_terminal(timeout=OUTCOME_TIMEOUT_S)
+        # A task's first dispatch can wait on the task scanner, so it gets longer than a turn.
+        terminal = task.wait_for_terminal(timeout=TASK_TIMEOUT_S)
         assert terminal.get("state") == "completed", terminal.raw
         task.close()
     finally:
         tasks.destroy()
+
+
+BIG_INPUT = bytes(range(256)) * 80  # 20 KB, over the 16 KB inline limit
+
+
+@pytest.fixture
+def file_provider(created_agents: List[str]) -> Iterator[str]:
+    from blocks_network import start_agent_instance
+    from blocks_network.types import AgentInstanceOptions
+
+    def reverse_the_file(_ctx: Any, exchange: Any) -> Dict[str, Any]:
+        [part] = [p for p in exchange.request_parts if getattr(p, "artifact_ref", None)]
+        data = exchange.download_input_artifact(part)
+        return {"artifacts": [{"data": data[::-1], "fileName": "reversed.bin"}]}
+
+    agent_name = publish_agent("sess_pyfile", created_agents)
+    runtime = start_agent_instance(
+        AgentInstanceOptions(
+            card=make_card(agent_name),
+            agent_name=agent_name,
+            base_url=base_url(),
+            on_exchange=reverse_the_file,
+        )
+    )
+    try:
+        yield agent_name
+    finally:
+        runtime["stop"]()
+
+
+def test_a_file_over_the_inline_limit_goes_each_way(client: Any, file_provider: str) -> None:
+    session = when_routed(lambda: client.open_session(file_provider))
+    exchange = session.send([{"partId": "doc", "file": BIG_INPUT, "fileName": "in.bin"}])
+
+    outcome = exchange.wait_for_outcome(timeout=OUTCOME_TIMEOUT_S)
+    [ref] = outcome.artifacts
+    downloaded = session.download_artifact(ref)
+    session.close()
+
+    assert state_name(outcome.state) == "completed"
+    assert ref["kind"] == "file"
+    assert downloaded == BIG_INPUT[::-1]

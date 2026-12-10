@@ -1,4 +1,4 @@
-import type { HandlerResult, StartTaskMessage, TaskContext } from '@blocks-network/sdk';
+import type { ExchangeContext, HandlerResult, StartTaskMessage, TaskContext } from '@blocks-network/sdk';
 
 /**
  * advanced-stream handler.
@@ -133,4 +133,48 @@ function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.message === 'aborted';
+}
+
+// ---------------------------------------------------------------------------
+// Session handler (experimental). `npm run start:sessions` serves it.
+// One exchange opens the same three card-declared streams and ends them after
+// `ticks` ticks.
+// ---------------------------------------------------------------------------
+
+export async function onExchange(_ctx: unknown, exchange: ExchangeContext): Promise<HandlerResult> {
+  const ticks = parseTicks(exchange.requestParts);
+  exchange.reportStatus(`Streaming ${ticks} ticks across events/raw/broadcast...`);
+
+  const encoder = new TextEncoder();
+  let emitted = 0;
+  const opened: Array<{ end(): Promise<void> }> = [];
+  try {
+    // Streams are acquired inside the try, so one that fails to open still ends the others.
+    const events = await exchange.createStream({ declaredStream: 'events' });
+    opened.push(events);
+    const raw = await exchange.createStream({ declaredStream: 'raw' });
+    opened.push(raw);
+    const broadcast = await exchange.createStream({ declaredStream: 'broadcast' });
+    opened.push(broadcast);
+
+    for (let tick = 1; tick <= ticks && !exchange.cancelSignal.aborted; tick += 1) {
+      events.write({ tick, label: `event #${tick}`, at: new Date().toISOString() });
+      raw.write(encoder.encode(`chunk ${tick}\n`));
+      broadcast.write({ tick, kind: 'broadcast' });
+      emitted += 1;
+      await sleepMs(500, exchange.cancelSignal);
+    }
+  } catch (err) {
+    if (!isAbortError(err)) throw err;
+  } finally {
+    await Promise.all(opened.map((stream) => stream.end()));
+  }
+
+  const completionReason = exchange.isCancelled ? 'canceled' : 'completed';
+  return {
+    artifacts: [{
+      data: JSON.stringify({ ticksRequested: ticks, ticksEmitted: emitted, completionReason }, null, 2),
+      mimeType: 'application/json',
+    }],
+  };
 }

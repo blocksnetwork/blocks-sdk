@@ -1,4 +1,4 @@
-import type { StartTaskMessage, TaskContext, HandlerResult } from '@blocks-network/sdk';
+import type { ExchangeContext, HandlerResult, StartTaskMessage, TaskContext } from '@blocks-network/sdk';
 
 /**
  * Echo-stream handler.
@@ -85,4 +85,21 @@ function chunkText(text: string): string[] {
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object';
+}
+
+// ---------------------------------------------------------------------------
+// Session handler (experimental). `npm run start:sessions` serves it.
+// Each exchange opens the card's outbound `_default` stream, writes the echo
+// chunk by chunk, ends the stream and returns the full text as the artifact.
+// ---------------------------------------------------------------------------
+
+export async function onExchange(_ctx: unknown, exchange: ExchangeContext): Promise<HandlerResult> {
+  const fullText = extractInputText(exchange.requestParts);
+  exchange.reportStatus('Streaming echo output...');
+  const stream = await exchange.createStream();
+  for (const chunk of chunkText(fullText)) {
+    stream.write({ text: chunk });
+  }
+  await stream.end();
+  return { artifacts: [{ data: fullText, mimeType: 'text/plain' }] };
 }

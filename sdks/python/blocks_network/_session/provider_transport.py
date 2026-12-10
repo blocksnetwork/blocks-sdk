@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from pubnub.callbacks import SubscribeCallback
@@ -9,8 +10,11 @@ from pubnub.callbacks import SubscribeCallback
 from ..artifacts import download_artifact
 from ..stream.stream_client import _map_transport_category
 from ..types import ArtifactRef
+from .futures import spawn
+from .session import HISTORY_PAGE, HISTORY_PAGE_TIMEOUT_S
 
-OnMessage = Callable[[Optional[str], Optional[str], Any], None]
+# (channel, publisher, message, timetoken)
+OnMessage = Callable[[Optional[str], Optional[str], Any, Optional[int]], None]
 # Receives a neutral category: "connected", "reconnected", "access_denied", ...
 OnStatus = Callable[[str], None]
 # (timetoken, publisher, message)
@@ -28,8 +32,10 @@ class SessionClient(Protocol):
         """Return once delivered; raise on failure."""
         ...
 
-    def fetch_history(self, channel: str, count: int) -> List[HistoryEntry]:
-        """The channel's newest ``count`` messages, oldest first."""
+    def fetch_history_page(
+        self, channel: str, end: Optional[int], start: Optional[int]
+    ) -> List[HistoryEntry]:
+        """The newest ``HISTORY_PAGE`` messages with ``end <= timetoken < start``; raise on failure."""
         ...
 
     def download_artifact(self, ref: Any) -> bytes: ...
@@ -52,6 +58,7 @@ class PubNubSessionClient:
                     getattr(event, "channel", None),
                     getattr(event, "publisher", None),
                     getattr(event, "message", None),
+                    _timetoken_of(event),
                 )
 
             def status(self, _pubnub: Any, status: Any) -> None:
@@ -73,19 +80,31 @@ class PubNubSessionClient:
             True
         ).use_post(True).sync()
 
-    def fetch_history(self, channel: str, count: int) -> List[HistoryEntry]:
-        envelope = (
-            self._pubnub.fetch_messages()
-            .channels([channel])
-            .maximum_per_channel(count)
-            # Counterpart filtering needs each entry's publisher.
-            .include_uuid(True)
-            .sync()
-        )
-        result = getattr(envelope, "result", None)
-        items = (getattr(result, "channels", None) or {}).get(channel) or []
-        entries = [(int(i.timetoken), getattr(i, "uuid", None), i.message) for i in items]
-        return sorted(entries, key=lambda entry: entry[0])
+    def fetch_history_page(
+        self, channel: str, end: Optional[int], start: Optional[int]
+    ) -> List[HistoryEntry]:
+        def fetch() -> List[HistoryEntry]:
+            builder = (
+                self._pubnub.fetch_messages()
+                .channels([channel])
+                .maximum_per_channel(HISTORY_PAGE)
+                # Counterpart filtering needs each entry's publisher.
+                .include_uuid(True)
+            )
+            if end is not None:
+                builder = builder.end(end)
+            if start is not None:
+                builder = builder.start(start)
+            result = getattr(builder.sync(), "result", None)
+            items = (getattr(result, "channels", None) or {}).get(channel) or []
+            return [(int(i.timetoken), getattr(i, "uuid", None), i.message) for i in items]
+
+        try:
+            return spawn(fetch, "blocks-provider-history").result(timeout=HISTORY_PAGE_TIMEOUT_S)
+        except FutureTimeout:
+            raise TimeoutError(
+                f"session history page did not answer within {HISTORY_PAGE_TIMEOUT_S:g} s"
+            ) from None
 
     def download_artifact(self, ref: Any) -> bytes:
         artifact_ref = ref if isinstance(ref, ArtifactRef) else ArtifactRef.from_dict(ref)
@@ -108,3 +127,34 @@ class PubNubSessionClient:
                 errors.append(exc)
         if errors:
             raise errors[0]
+
+
+def _timetoken_of(event: Any) -> Optional[int]:
+    try:
+        return int(getattr(event, "timetoken", None))
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_session_history(
+    client: SessionClient,
+    channel: str,
+    end: Optional[int],
+    stopped: Callable[[], bool] = lambda: False,
+) -> List[HistoryEntry]:
+    """Every page back to ``end``, inclusive, oldest first. Raises if any page fails, so a
+    partial replay is never applied."""
+    fetched: List[HistoryEntry] = []
+    start: Optional[int] = None
+    while not stopped():
+        page = client.fetch_history_page(channel, end, start)
+        fetched.extend(page)
+        if len(page) < HISTORY_PAGE:
+            break
+        oldest = min(timetoken for timetoken, _, _ in page)
+        # A page that does not move the cursor back would repeat forever.
+        if start is not None and oldest >= start:
+            break
+        start = oldest
+    fetched.sort(key=lambda entry: entry[0])
+    return fetched

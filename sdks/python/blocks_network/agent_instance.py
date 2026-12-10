@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, TypeVar
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, TypeVar
 
 import os as _os_top
 
@@ -37,9 +37,13 @@ from .control_token_renewal import ControlTokenRenewal
 from ._rate_limit import RateLimitedError, connect_retry_delay_s
 from ._session import open_sessions as _open_sessions
 from .connections import ConnectionsClient, UnavailableConnectionsClient
+from ._session.client import BlocksClient
+from ._session.http import SessionParent
+from ._session.provider_types import SESSIONS_UNAVAILABLE, ExchangeSessions
 from ._session.exchange_input import declared_inputs
 from ._session.instance_sessions import InstanceSessions
 from ._session.presence_state import session_presence_state
+from ._session.provider_streams import HttpStreamSetupApi, ProviderStreams
 from ._session.provider_transport import PubNubSessionClient
 from ._session.provider_types import SessionHandlers
 from ._session.scheduler import ThreadingScheduler
@@ -2426,10 +2430,46 @@ def start_agent_instance(
             )
         )
 
+    # One client for every session the instance's exchanges open, made on first use.
+    delegated_client: Optional[BlocksClient] = None
+    delegated_client_lock = threading.Lock()
+
+    def _delegated_sessions(session_id: str, exchange_id: str) -> ExchangeSessions:
+        nonlocal delegated_client
+        if consumer_auth is None or not base_url_for_auth:
+            return SESSIONS_UNAVAILABLE
+        with delegated_client_lock:
+            if delegated_client is None:
+                keyset = _session_keyset()
+                delegated_client = BlocksClient.for_agent(
+                    subscribe_key=keyset.subscribe_key,
+                    publish_key=keyset.publish_key,
+                    base_url=base_url_for_auth,
+                    auth_provider=consumer_auth,
+                )
+            client = delegated_client
+        return client.sessions_for(SessionParent(session_id, exchange_id, instance_id))
+
     def _session_connections(session_id: str) -> Any:
         if agent_auth is None or not base_url_for_auth:
             return UnavailableConnectionsClient()
         return ConnectionsClient(agent_auth, base_url_for_auth, session_id=session_id)
+
+    def _session_keys() -> Tuple[str, str]:
+        keyset = _session_keyset()
+        return keyset.publish_key, keyset.subscribe_key
+
+    def _session_streams() -> Optional[ProviderStreams]:
+        if agent_auth is None or not base_url_for_auth:
+            return None
+        return ProviderStreams(
+            api=HttpStreamSetupApi(agent_auth, base_url_for_auth),
+            instance_id=instance_id,
+            agent_name=agent_name,
+            card=options.card,
+            keys=_session_keys,
+            scheduler=session_scheduler,
+        )
 
     def _start_session_provider() -> None:
         """Called with ``session_provider_lock`` held, before the control client subscribes."""
@@ -2458,7 +2498,10 @@ def start_agent_instance(
             scheduler=session_scheduler,
             inputs=declared_inputs(options.card),
             connections_for=_session_connections,
+            sessions_for=_delegated_sessions,
+            upload=(base_url_for_auth, agent_auth) if agent_auth and base_url_for_auth else None,
             on_instance_ended=_rejoin_as_new_instance,
+            streams=_session_streams(),
         )
         provider.on_session_count_change(_on_session_count_change)
         session_provider = provider
@@ -2992,6 +3035,8 @@ def start_agent_instance(
             control_renewal.stop()
         if provider is not None:
             provider.stop()
+        if delegated_client is not None:
+            delegated_client.destroy()
         if not drained:
             _leave_control_channel()
         _release_task_resources()
