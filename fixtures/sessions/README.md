@@ -24,6 +24,8 @@ deployed backend with sessions on.
 | An 11-minute turn completes under the default 600 s idle limit | Node | `sdks/node/tests/live/sessions/long-turn.live.test.ts` |
 | Fixture parity (both SDKs read and produce these fixtures) | Node + Python | `sdks/node/tests/session-fixtures-parity.test.ts`, `sdks/python/tests/test_session_fixtures_parity.py` |
 | Cross-SDK: Node caller with a Python instance, Python caller with a Node instance, and Python with Python; each outcome answers its own exchange | Node + Python | `sdks/node/tests/live/sessions/cross-sdk/cross-sdk.live.test.ts` (spawns `provider.py` / `consumer.py` with `$PYTHON`) |
+| Streams across SDKs: a Node caller reads a bytes stream a Python agent opens from an exchange, and a Python caller reads one a Node agent opens | Node + Python | `sdks/node/tests/live/sessions/cross-sdk/streams-cross-sdk.live.test.ts` (spawns `stream_provider.py` / `stream_consumer.py`) |
+| Agent to agent across SDKs: a Node agent calls a Python agent from inside an exchange, and a Python agent calls a Node agent | Node + Python | `sdks/node/tests/live/sessions/cross-sdk/agent-to-agent.live.test.ts` (spawns `provider.py` / `delegating_provider.py`) |
 | Python `call()`, `open_session()` with three exchanges, and a task on an instance that also serves sessions | Python | `sdks/python/tests/live/sessions/test_sessions_happy_path_live.py` |
 
 ## Running

@@ -755,6 +755,28 @@ describe('a native session stream on the new wire', () => {
     expect(events.at(-1)).toEqual(['ended', 'ex-1', 'quotes-abc']);
   });
 
+  it.each([
+    ['stream_ended', {}, ['ended', 'ex-1', 'quotes-abc']],
+    ['stream_failed', { reason: 'producer_lost' }, ['failed', 'ex-1', 'quotes-abc', 'producer_lost']],
+  ])('applies a %s that arrived live before the announcement a recovery replays, once', (type, extra, ending) => {
+    const { receiver, events } = receiving();
+    const early = fromInstance(type, 1, extra);
+    receiver.receive(PROVIDER, early);
+    receiver.receive(BACKEND, started, true);
+    receiver.receive(PROVIDER, early, true);
+
+    expect(events.slice(1)).toEqual([ending]);
+  });
+
+  it('keeps no setup refusal for a later announcement, as a retried setup may reuse a live stream’s id', () => {
+    const { receiver, events } = receiving();
+    const refused = { ...fromInstance('stream_failed', 0), reason: 'STREAM_SETUP_FAILED' };
+    receiver.receive(BACKEND, refused);
+    receiver.receive(BACKEND, started);
+
+    expect(events.map((e) => e[0])).toEqual(['started']);
+  });
+
   it('fails with the instance’s reason, and ignores an ending for a stream it never saw start', () => {
     const { receiver, events } = receiving();
     receiver.receive(PROVIDER, fromInstance('stream_failed', 1, { streamId: 'other', reason: 'producer_lost' }));

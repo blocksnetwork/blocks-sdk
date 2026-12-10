@@ -12,10 +12,12 @@ def _field(obj, name):
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
-def on_exchange(_ctx, exchange):
+def on_exchange(ctx, exchange):
     exchange.report_status("working")
     text = "".join(_field(p, "text") or "" for p in exchange.request_parts)
     payload = {"exchangeId": exchange.exchange_id, "text": text, "sdk": "python"}
+    if ctx.delegation is not None:
+        payload["delegationDepth"] = ctx.delegation.depth
     return {"artifacts": [{"data": json.dumps(payload), "mimeType": "application/json"}]}
 
 

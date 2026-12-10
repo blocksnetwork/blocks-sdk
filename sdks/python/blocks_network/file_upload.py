@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -69,6 +70,11 @@ def _build_multipart_body(
     return body, content_type
 
 
+def _require_http(url: str) -> None:
+    if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise FileUploadError(f"upload URL must use http or https: {url!r}")
+
+
 def _authenticated_json_post(
     url: str,
     body: Dict[str, Any],
@@ -119,10 +125,12 @@ def _authenticated_json_post(
 
     def _execute(hdrs: Dict[str, str]) -> Dict[str, Any]:
         ssl_ctx = https_context()
+        _require_http(url)
         req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
 
         try:
-            with urllib.request.urlopen(req, context=ssl_ctx, timeout=30) as resp:
+            # _require_http() admits http and https URLs only.
+            with urllib.request.urlopen(req, context=ssl_ctx, timeout=30) as resp:  # nosec B310
                 capture_affinity(resp)
                 resp_body = resp.read().decode("utf-8")
                 return json.loads(resp_body) if resp_body else {}
@@ -150,6 +158,9 @@ def _authenticated_json_post(
         raise
 
 
+SESSION_ROLES = frozenset({"session-input", "session-output"})
+
+
 def request_upload(
     base_url: str,
     *,
@@ -164,6 +175,8 @@ def request_upload(
     upload_session_id: Optional[str] = None,
     agent_auth: Any = None,
     auth_provider: Any = None,
+    session_id: Optional[str] = None,
+    exchange_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Step 1: Request a pre-signed upload URL from the backend.
 
@@ -172,7 +185,8 @@ def request_upload(
     base_url:
         Backend base URL.
     role:
-        ``"consumer-input"`` or ``"provider-output"``.
+        ``"consumer-input"``, ``"provider-output"``, ``"session-input"`` or
+        ``"session-output"``. A session role names ``session_id`` and ``exchange_id``.
     file_name, file_size, mime_type:
         File metadata.
     agent_name:
@@ -213,6 +227,11 @@ def request_upload(
             body["taskId"] = task_id
         if output_id:
             body["outputId"] = output_id
+    elif role in SESSION_ROLES:
+        body["sessionId"] = session_id
+        body["exchangeId"] = exchange_id
+        if output_id:
+            body["outputId"] = output_id
 
     return _authenticated_json_post(url, body, agent_auth=agent_auth, auth_provider=auth_provider)
 
@@ -233,6 +252,7 @@ def upload_to_presigned_url(
     """
     body, content_type = _build_multipart_body(form_fields, file_data, file_name, mime_type)
 
+    _require_http(upload_url)
     ssl_ctx = https_context()
     req = urllib.request.Request(
         upload_url,
@@ -242,7 +262,8 @@ def upload_to_presigned_url(
     )
 
     try:
-        with urllib.request.urlopen(req, context=ssl_ctx, timeout=120) as resp:
+        # _require_http() admits http and https URLs only.
+        with urllib.request.urlopen(req, context=ssl_ctx, timeout=120) as resp:  # nosec B310
             # S3 returns 204 on success
             if resp.status not in (200, 204):
                 raise FileUploadError(
@@ -295,6 +316,8 @@ def presigned_upload_flow(
     upload_session_id: Optional[str] = None,
     agent_auth: Any = None,
     auth_provider: Any = None,
+    session_id: Optional[str] = None,
+    exchange_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute the full three-step pre-signed URL upload flow.
 
@@ -316,6 +339,8 @@ def presigned_upload_flow(
         upload_session_id=upload_session_id,
         agent_auth=agent_auth,
         auth_provider=auth_provider,
+        session_id=session_id,
+        exchange_id=exchange_id,
     )
 
     upload_url = req_result.get("uploadUrl", "")

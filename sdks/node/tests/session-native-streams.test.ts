@@ -7,6 +7,7 @@ interface FakeReader {
   ended: boolean;
   tokens: string[];
   push(event: unknown): void;
+  /** Its stream_end marker: iteration ends, and the client is still subscribed. */
   finish(): void;
   failFatally(): void;
 }
@@ -24,6 +25,8 @@ vi.mock('../src/stream/stream-client.js', () => ({
       clients.push(this as unknown as FakeReader);
     }
     push(event: unknown) {
+      // As the real client: nothing arrives once it has ended and unsubscribed.
+      if (this.ended) return;
       this.queue.push(event);
       this.wake?.();
     }
@@ -297,5 +300,62 @@ describe('native session streams on the consumer', () => {
     const late = readers('x1');
     expect(late.map((r) => r.streamId)).toEqual(['unread']);
     expect(await collect(late[0])).toEqual([{ i: 2 }]);
+  });
+
+  describe('whose stream_ended arrives before the stream channel\'s last batch', () => {
+    async function liveReader(affinity: 'dedicated' | 'shared') {
+      const { streams, readers } = harness();
+      streams.started({ ...STARTED, affinity });
+      const [reader] = readers('x1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(clients).toHaveLength(1);
+      // The reader has long been live, so only stream_ended's arrival can start its wait.
+      await vi.advanceTimersByTimeAsync(10_000);
+      return { streams, read: collect(reader), client: clients[0] };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      return () => vi.useRealTimers();
+    });
+
+    it('deliver a dedicated stream\'s every event, ending on its marker', async () => {
+      const { streams, read, client } = await liveReader('dedicated');
+      client.push({ i: 1 });
+
+      streams.ended('x1', 'quotes-abc');
+      await vi.advanceTimersByTimeAsync(2_000);
+      client.push({ i: 2 });
+      client.finish();
+
+      expect(await read).toEqual([{ i: 1 }, { i: 2 }]);
+    });
+
+    it('read a dedicated stream whose marker never arrives for 5 s after stream_ended, then stop it', async () => {
+      const { streams, read, client } = await liveReader('dedicated');
+      client.push({ i: 1 });
+
+      streams.ended('x1', 'quotes-abc');
+      await vi.advanceTimersByTimeAsync(4_999);
+      client.push({ i: 2 });
+      expect(client.ended).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(client.ended).toBe(true);
+      expect(await read).toEqual([{ i: 1 }, { i: 2 }]);
+    });
+
+    it('keep the shared drain counted from stream_ended\'s arrival, not the reader\'s start', async () => {
+      const { streams, read, client } = await liveReader('shared');
+      client.push({ i: 1 });
+
+      streams.ended('x1', 'quotes-abc');
+      await vi.advanceTimersByTimeAsync(500);
+      client.push({ i: 2 });
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(client.ended).toBe(true);
+      expect(await read).toEqual([{ i: 1 }, { i: 2 }]);
+    });
   });
 });

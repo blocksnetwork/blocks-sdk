@@ -58,3 +58,17 @@ it operates within a handler that already has a task context.
   agent types.
 - Change `parseInput()` to accept different input formats.
 - Adjust `SUB_TASK_TIMEOUT_MS` for longer-running agents.
+
+## Sessions (experimental)
+
+`handler.ts` also exports `onSessionOpen`, `onExchange` and `onSessionClose`.
+`exchange.sessions.call()` opens a child session with another agent on behalf
+of the exchange's user and returns its outcome; children end with the parent
+session. The `echo2` and `adder` agents must be running with
+`npm run start:sessions`.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks
+npm run consumer:session   # in another terminal
+```

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from . import wire
 from ._callbacks import invoke, noop
 from .counterpart import Counterparts, InboundKind, classify_inbound
+from .native_streams import NativeStreamStarted
 from .scheduler import Cancellable, Scheduler, ThreadingScheduler
 from .sequencing import InOrderBuffer
 
@@ -20,12 +22,23 @@ GAP_RECOVERY_DELAY_S = 0.75
 Message = Dict[str, Any]
 
 _TERMINAL_MESSAGES = frozenset({wire.SESSION_CLOSED, wire.SESSION_FAILED, wire.SESSION_END})
+_STREAM_FORMATS = frozenset({"bytes", "events"})
+_STREAM_AFFINITIES = frozenset({"dedicated", "shared"})
+MAX_KNOWN_EXCHANGES = 256
+MAX_KNOWN_STREAMS = 1_024
 
 
 def _text(message: Message, key: str) -> Optional[str]:
     """A wire field that must be a string; any other value may not even be hashable."""
     value = message.get(key)
     return value if isinstance(value, str) else None
+
+
+def _is_producer_ending(message: Message) -> bool:
+    """A setup refusal is not: its stream never started, and a retried setup may reuse the id."""
+    return message.get("type") == wire.STREAM_ENDED or (
+        _text(message, "reason") == wire.PRODUCER_LOST
+    )
 
 
 def _exchange_id(message: Message) -> Optional[str]:
@@ -96,8 +109,22 @@ class ConsumerReceiver:
         on_progress: Callable[[ExchangeProgress], None] = noop,
         on_artifact: Callable[[ExchangeArtifact], None] = noop,
         on_outcome: Callable[[ExchangeOutcome], None] = noop,
+        on_native_stream_started: Callable[[NativeStreamStarted], None] = noop,
+        on_stream_ended: Callable[[Tuple[str, str]], None] = noop,
+        on_stream_failed: Callable[[Tuple[str, str, str]], None] = noop,
     ) -> None:
         self._counterparts = counterparts
+        self._on_native_stream_started = on_native_stream_started
+        # Called with (exchange_id, stream_id), and for a failure (exchange_id, stream_id, reason).
+        self._on_stream_ended = on_stream_ended
+        self._on_stream_failed = on_stream_failed
+        self._known_exchanges: "OrderedDict[str, None]" = OrderedDict()
+        # (exchange_id, stream_id): two exchanges may each start the same shared stream.
+        self._native_streams: Set[Tuple[str, str]] = set()
+        # Stopped streams, bounded: only a replayed stream_started consults it.
+        self._stopped_native: "OrderedDict[Tuple[str, str], None]" = OrderedDict()
+        # Endings that arrived before their stream_started, as a recovery may replay it later.
+        self._early_endings: "OrderedDict[Tuple[str, str], Message]" = OrderedDict()
         self._scheduler = scheduler or ThreadingScheduler()
         self._recover = recover
         self._on_state_change = on_state_change
@@ -125,6 +152,9 @@ class ConsumerReceiver:
             wire.EXCHANGE_PROGRESS: self._on_exchange_progress,
             wire.EXCHANGE_ARTIFACT: self._on_exchange_artifact,
             wire.EXCHANGE_OUTCOME: self._on_exchange_outcome,
+            wire.STREAM_STARTED: self._on_stream_started,
+            wire.STREAM_ENDED: self._on_stream_stopped,
+            wire.STREAM_FAILED: self._on_stream_stopped,
         }
 
     @property
@@ -164,6 +194,9 @@ class ConsumerReceiver:
         with self._lock:
             if self._state not in wire.TERMINAL_STATES:
                 self._artifacts_by_unsettled.setdefault(exchange_id, [])
+                self._known_exchanges[exchange_id] = None
+                if len(self._known_exchanges) > MAX_KNOWN_EXCHANGES:
+                    self._known_exchanges.popitem(last=False)
 
     def forget_exchange(self, exchange_id: str) -> None:
         """Stop tracking an exchange settled outside the channel, such as one whose publish failed."""
@@ -385,6 +418,59 @@ class ConsumerReceiver:
                 exchange_id, artifact_ref, output_id if isinstance(output_id, str) else None
             )
             invoke(self._on_artifact, artifact)
+
+    def _on_stream_started(self, message: Message) -> None:
+        exchange_id, stream_id = _exchange_id(message), _text(message, "streamId")
+        if exchange_id is None or stream_id is None or message.get("kind") != wire.STREAM_KIND_NATIVE:
+            return
+        key = (exchange_id, stream_id)
+        if (
+            exchange_id not in self._known_exchanges
+            or key in self._native_streams
+            or key in self._stopped_native
+            or message.get("format") not in _STREAM_FORMATS
+            or message.get("affinity") not in _STREAM_AFFINITIES
+        ):
+            return
+        self._native_streams.add(key)
+        metadata = message.get("metadata")
+        started = NativeStreamStarted(
+            exchange_id=exchange_id,
+            stream_id=stream_id,
+            format=message["format"],
+            affinity=message["affinity"],
+            declared_stream=_text(message, "declaredStream"),
+            metadata=metadata if isinstance(metadata, dict) else None,
+        )
+        invoke(self._on_native_stream_started, started)
+        early = self._early_endings.pop(key, None)
+        if early is not None:
+            self._on_stream_stopped(early)
+
+    def _on_stream_stopped(self, message: Message) -> None:
+        exchange_id, stream_id = _exchange_id(message), _text(message, "streamId")
+        if exchange_id is None or stream_id is None:
+            return
+        key = (exchange_id, stream_id)
+        if key not in self._native_streams:
+            if (
+                exchange_id in self._known_exchanges
+                and key not in self._stopped_native
+                and _is_producer_ending(message)
+            ):
+                self._early_endings.setdefault(key, message)
+                if len(self._early_endings) > MAX_KNOWN_STREAMS:
+                    self._early_endings.popitem(last=False)
+            return
+        self._native_streams.discard(key)
+        self._stopped_native[key] = None
+        if len(self._stopped_native) > MAX_KNOWN_STREAMS:
+            self._stopped_native.popitem(last=False)
+        if message.get("type") == wire.STREAM_ENDED:
+            invoke(self._on_stream_ended, key)
+        else:
+            reason = _text(message, "reason") or wire.STREAM_FAILED
+            invoke(self._on_stream_failed, (exchange_id, stream_id, reason))
 
     def _on_exchange_outcome(self, message: Message) -> None:
         exchange_id = _exchange_id(message)

@@ -54,3 +54,16 @@ limit.
 - Narrow the input with `accept`, for example `["application/pdf", "image/*"]`.
 - Replace the echo with your own processing, and return the result as a
   file or text artifact.
+
+## Sessions (experimental)
+
+`handler.ts` also exports `onSessionOpen`, `onExchange` and `onSessionClose`.
+The exchange receives the file in `requestParts`, and
+`exchange.downloadInputArtifact()` reads it whether it was sent inline or as a
+larger file.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks
+cd ../file-consumer && npx tsx index.ts ./some-file.pdf
+```

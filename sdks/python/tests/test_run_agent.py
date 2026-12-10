@@ -119,3 +119,113 @@ def test_dotenv_import_error_is_swallowed(tmp_path, monkeypatch) -> None:
             run_agent.main([])
 
     run_mock.assert_called_once()
+
+
+def test_run_from_agent_card_passes_session_handlers(tmp_path) -> None:
+    card_path = tmp_path / "agent-card.json"
+    _write_card(card_path)
+    (tmp_path / "handler.py").write_text(
+        "def handler(task, ctx=None):\n    return {}\n"
+        "def on_exchange(ctx, exchange):\n    return {}\n"
+        "def on_session_close(ctx, reason):\n    pass\n",
+        encoding="utf-8",
+    )
+
+    with patch("scripts.run_agent._start_and_block") as start_mock:
+        run_agent._run_from_agent_card(str(card_path))
+
+    assert sorted(start_mock.call_args.kwargs["session_handlers"]) == [
+        "on_exchange",
+        "on_session_close",
+    ]
+
+
+def test_run_from_agent_card_task_only_module_has_no_session_handlers(tmp_path) -> None:
+    card_path = tmp_path / "agent-card.json"
+    _write_card(card_path)
+    _write_handler(tmp_path / "handler.py")
+
+    with patch("scripts.run_agent._start_and_block") as start_mock:
+        run_agent._run_from_agent_card(str(card_path))
+
+    assert start_mock.call_args.kwargs["session_handlers"] == {}
+
+
+def test_pick_session_handlers_rejects_non_callable_and_orphans() -> None:
+    import types
+
+    import pytest
+
+    with pytest.raises(ValueError, match="must be callable"):
+        run_agent.pick_session_handlers(types.SimpleNamespace(on_exchange="nope"))
+    with pytest.raises(ValueError, match="without on_exchange"):
+        run_agent.pick_session_handlers(types.SimpleNamespace(on_session_open=lambda ctx: None))
+
+
+def test_start_and_block_forwards_session_handlers_to_options() -> None:
+    def on_exchange(ctx, exchange):
+        return {}
+
+    class _Stop(Exception):
+        pass
+
+    with patch("blocks_network.agent_instance.start_agent_instance", side_effect=_Stop) as start:
+        try:
+            run_agent._start_and_block(
+                handler_fn=lambda task, ctx=None: {},
+                agent_name="a",
+                name="a",
+                description="",
+                tags=[],
+                concurrency=1,
+                expected_instances=1,
+                session_handlers={"on_exchange": on_exchange},
+            )
+        except _Stop:
+            pass
+
+    assert start.call_args.args[0].on_exchange is on_exchange
+
+
+def test_shutdown_waits_for_the_session_drain_before_exiting(monkeypatch) -> None:
+    import signal
+    import threading
+    import time
+    import types
+
+    events = []
+
+    def stop_and_wait() -> None:
+        time.sleep(0.2)
+        events.append("drained")
+
+    instance = types.SimpleNamespace(
+        instance_id="AG-a-1",
+        stop=lambda: events.append("stop-only"),
+        stop_and_wait=stop_and_wait,
+    )
+    handlers = {}
+    monkeypatch.setattr(signal, "signal", lambda sig, fn: handlers.setdefault(sig, fn))
+    monkeypatch.setattr(run_agent.os, "_exit", lambda code: events.append("exit"))
+
+    with patch("blocks_network.agent_instance.start_agent_instance", return_value=instance):
+        runner = threading.Thread(
+            target=run_agent._start_and_block,
+            kwargs=dict(
+                handler_fn=lambda task, ctx=None: {},
+                agent_name="a",
+                name="a",
+                description="",
+                tags=[],
+                concurrency=1,
+                expected_instances=1,
+                session_handlers={"on_exchange": lambda ctx, exchange: {}},
+            ),
+        )
+        runner.start()
+        while signal.SIGTERM not in handlers:
+            time.sleep(0.01)
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        runner.join(5)
+
+    assert events == ["drained", "exit"]

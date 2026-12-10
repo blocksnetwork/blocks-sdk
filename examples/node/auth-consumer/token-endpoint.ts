@@ -19,6 +19,8 @@
  * `/api/v1/auth/agent/consumer-token` with a browser session cookie).
  * Custom apps usually use the customer-owned proxy shape shown here.
  *
+ * Needs a running session_echo agent (see ../session-echo).
+ *
  * Usage:
  *   npx tsx token-endpoint.ts
  *
@@ -28,7 +30,7 @@
  */
 
 import 'dotenv/config';
-import { TaskClient } from '@blocks-network/sdk';
+import { BlocksClient, decodeInlineArtifact } from '@blocks-network/sdk';
 
 const tokenEndpoint = process.env.BLOCKS_TOKEN_ENDPOINT;
 if (!tokenEndpoint) {
@@ -39,12 +41,10 @@ if (!tokenEndpoint) {
   process.exit(1);
 }
 
-const ownerId = `auth-endpoint-${Date.now()}`;
-
 async function main() {
   // Mode 2: Token endpoint -- the SDK POSTs to this URL with an empty
   // JSON body. Your backend proxy adds the API key and returns a JWT.
-  const client = await TaskClient.create({
+  const client = await BlocksClient.create({
     billingMode: 'free',
     tokenEndpoint,
     onAuthError: (err) => {
@@ -52,21 +52,18 @@ async function main() {
     },
   });
 
-  console.log('Authenticated via token endpoint. Sending task...');
+  console.log('Authenticated. Calling the session_echo agent...');
 
-  const session = await client.sendMessage({
-    agentName: 'echo',
-    ownerId,
-    requestParts: [{ partId: 'text', text: 'Hello from token endpoint auth!' }],
-  });
-
-  console.log(`Task created: ${session.taskId}`);
-
-  session.onTerminal((event) => {
-    console.log('Terminal:', event);
-    session.close();
+  // call() opens a session, sends one message, waits for its outcome and closes the session.
+  try {
+    const outcome = await client.call('session_echo', 'Hello from token endpoint auth!');
+    console.log('Outcome:', outcome.state);
+    for (const ref of outcome.artifacts) {
+      console.log(new TextDecoder().decode(decodeInlineArtifact(ref)));
+    }
+  } finally {
     client.destroy();
-  });
+  }
 }
 
 main().catch((err) => {

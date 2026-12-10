@@ -89,7 +89,8 @@ export const buildArtifactRef = (input: BuildArtifactInput): ArtifactRef => {
  * interface and artifact-ref.schema.json).
  */
 export function decodeInlineArtifact(ref: ArtifactRef): Uint8Array {
-  if (ref.kind !== 'inline' || !ref.data) {
+  // An empty file is inline as data "", which is not missing.
+  if (ref.kind !== 'inline' || typeof ref.data !== 'string') {
     throw new Error('ArtifactRef is not an inline artifact or has no data');
   }
   const binaryString = atob(ref.data);
@@ -116,7 +117,7 @@ export async function downloadArtifact(
   pubnub: PubNub,
 ): Promise<DownloadedArtifact> {
   if (ref.kind === 'inline') {
-    if (!ref.data) {
+    if (typeof ref.data !== 'string') {
       throw new Error('Inline ArtifactRef is missing data');
     }
     const data = decodeInlineArtifact(ref);

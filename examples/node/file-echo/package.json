@@ -5,13 +5,15 @@
   "private": true,
   "scripts": {
     "start": "blocks run",
-    "check": "blocks check"
+    "check": "blocks check",
+    "start:sessions": "tsx agent.ts"
   },
   "dependencies": {
     "@blocks-network/sdk": "*",
     "dotenv": "^16.4.5"
   },
   "devDependencies": {
-    "typescript": "^5.4.5"
+    "typescript": "^5.4.5",
+    "tsx": "^4.21.0"
   }
 }

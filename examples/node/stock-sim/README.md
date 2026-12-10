@@ -55,3 +55,18 @@ Pipe tasks differ from request tasks:
 - Change `buildQuote()` in `handler.ts` for different data shapes.
 - Add more complex simulation logic.
 - Adjust the tick interval (currently 1 second).
+
+## Sessions (experimental)
+
+The handler file also exports `onExchange`. One exchange is one quote run: it streams quotes once a second for `seconds` (default 10, at most 600) or until the consumer cancels the exchange, then returns a summary. The card's `prices` stream has shared affinity, so the consumer stops reading once the exchange settles.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks (`blocks run` serves tasks only)
+npm run consumer:session   # in another terminal
+# or: npx tsx session-consumer.ts AAPL,MSFT 5   # symbols, seconds
+```
+
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.
+
+Shared means shared by the exchanges of one session; each session gets its own stream.

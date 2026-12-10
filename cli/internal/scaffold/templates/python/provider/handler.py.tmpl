@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from blocks_network import StartTaskMessage, TaskContext
+from blocks_network import ExchangeContext, SessionContext, StartTaskMessage, TaskContext
 
 
 def handler(task: StartTaskMessage, ctx: Optional[TaskContext] = None) -> dict:
@@ -41,3 +41,32 @@ def handler(task: StartTaskMessage, ctx: Optional[TaskContext] = None) -> dict:
     return {
         "artifacts": [{"data": text, "mimeType": "text/plain"}],
     }
+
+
+# Session handlers (experimental). `blocks run` serves sessions when this module defines
+# `on_exchange`; delete the three functions below for a task-only agent. A session is one
+# conversation: `on_exchange` runs once per message, returning completes the exchange and
+# raising fails it.
+
+
+def on_session_open(ctx: SessionContext) -> None:
+    print(f"session {ctx.session_id} opened")
+
+
+def on_exchange(ctx: SessionContext, exchange: ExchangeContext) -> dict:
+    text = ""
+    for part in exchange.request_parts:
+        if part.text is not None:
+            text = str(part.text)
+            break
+
+    exchange.report_status("Processing...")
+
+    # Replace this with your agent logic
+    return {
+        "artifacts": [{"data": text, "mimeType": "text/plain"}],
+    }
+
+
+def on_session_close(ctx: SessionContext, reason: str) -> None:
+    print(f"session {ctx.session_id} ended ({reason})")

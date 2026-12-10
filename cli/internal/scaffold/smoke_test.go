@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	esbuild "github.com/evanw/esbuild/pkg/api"
@@ -47,6 +49,7 @@ func TestScaffoldedProviderPythonParses(t *testing.T) {
 	}
 	pyCompile(t, filepath.Join(dir, "handler.py"))
 	pyCompile(t, filepath.Join(dir, "trigger.py"))
+	pyCompile(t, filepath.Join(dir, "session.py"))
 }
 
 // tsParse calls esbuild.Transform with the TypeScript loader. It only
@@ -84,6 +87,63 @@ func TestScaffoldedProviderNodeParses(t *testing.T) {
 	}
 	tsParse(t, filepath.Join(dir, "handler.ts"))
 	tsParse(t, filepath.Join(dir, "trigger.ts"))
+	tsParse(t, filepath.Join(dir, "session.ts"))
+}
+
+// The runner serves sessions only when the handler module exports these names, so a
+// scaffold that renames one would silently produce a task-only agent.
+func TestScaffoldedProviderServesAndDrivesSessions(t *testing.T) {
+	cases := []struct {
+		language string
+		handler  string
+		driver   string
+		handlers []string
+		calls    []string
+	}{
+		{"node", "handler.ts", "session.ts",
+			[]string{"export function onSessionOpen", "export function onExchange", "export function onSessionClose"},
+			[]string{"openSession('smoke_agent')", "session.send(", "session.close()"}},
+		{"python", "handler.py", "session.py",
+			[]string{"def on_session_open", "def on_exchange", "def on_session_close"},
+			[]string{"open_session(\"smoke_agent\")", "session.send(", "session.close()"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.language, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "smoke_agent")
+			cfg := wizard.Config{
+				Name: "smoke_agent", Description: "smoke", Language: tc.language, Mode: "provider",
+				Concurrency: 1, ExpectedInstances: 1, TaskKinds: []string{"request"},
+			}
+			if err := Project(dir, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			handler, err := os.ReadFile(filepath.Join(dir, tc.handler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range tc.handlers {
+				if !strings.Contains(string(handler), want) {
+					t.Errorf("%s is missing %q", tc.handler, want)
+				}
+			}
+			driver, err := os.ReadFile(filepath.Join(dir, tc.driver))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range tc.calls {
+				if !strings.Contains(string(driver), want) {
+					t.Errorf("%s is missing %q", tc.driver, want)
+				}
+			}
+			card, err := os.ReadFile(filepath.Join(dir, "agent-card.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(card), "\"session\"") {
+				t.Error("agent card must not declare a session task kind")
+			}
+		})
+	}
 }
 
 var consumerTargets = []string{"translator", ""}
@@ -169,5 +229,43 @@ func TestScaffoldedWebappAppJSParses(t *testing.T) {
 		if len(result.Errors) > 0 {
 			t.Fatalf("esbuild parse errors in %s:\n%+v", appJSPath, result.Errors)
 		}
+	}
+}
+
+// Callers send plain text, which the SDK addresses to part id "text" unless a part id is named.
+// A generated caller that names another id is refused by the generated card.
+func TestScaffoldedCallersAddressTheCardsInput(t *testing.T) {
+	named := regexp.MustCompile(`textPart\([^)]*,\s*'([^']+)'\)|part_id="([^"]+)"`)
+	cases := []struct {
+		language, mode string
+		files          []string
+	}{
+		{"node", "provider", []string{"trigger.ts", "session.ts"}},
+		{"python", "provider", []string{"trigger.py", "session.py"}},
+		{"node", "consumer", []string{"index.ts"}},
+		{"python", "consumer", []string{"main.py"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.language+"/"+tc.mode, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "smoke_agent")
+			cfg := wizard.Config{
+				Name: "smoke_agent", Description: "smoke", Language: tc.language, Mode: tc.mode,
+				Concurrency: 1, ExpectedInstances: 1, TaskKinds: []string{"request"},
+			}
+			if err := Project(dir, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range tc.files {
+				src, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, m := range named.FindAllStringSubmatch(string(src), -1) {
+					if id := m[1] + m[2]; id != "text" {
+						t.Errorf("%s names part id %q, but the SDK default and the generated card use \"text\"", name, id)
+					}
+				}
+			}
+		})
 	}
 }

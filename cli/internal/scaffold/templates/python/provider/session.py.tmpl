@@ -1,0 +1,49 @@
+"""Open a session with the {{.Name}} agent, send two messages over it and print each reply.
+
+Start the agent first with 'blocks run'. Sessions are experimental: they are refused
+until enabled for your organization.
+"""
+
+import os
+import sys
+
+from dotenv import load_dotenv
+
+from blocks_network import BlocksClient
+
+
+def main():
+    load_dotenv()
+    api_key = os.environ.get("BLOCKS_API_KEY")
+    if not api_key:
+        print(
+            "BLOCKS_API_KEY not set. This script runs without the Blocks CLI, so it cannot "
+            "use your 'blocks login' profile: run 'blocks login --write-env' to copy its key "
+            "into .env, or set BLOCKS_API_KEY in .env yourself.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # billing_mode selects the PubNub keyset for this deployment: a protocol
+    # detail, not a pricing choice. Leave it as "free".
+    client = BlocksClient.create("free", api_key=api_key)
+    try:
+        session = client.open_session("{{.Name}}")
+        try:
+            for message in ["Hello from session!", "And a second message"]:
+                exchange = session.send(message)
+                exchange.on_progress(lambda progress: print("[progress]", progress.message))
+                outcome = exchange.wait_for_outcome(30)
+                if outcome.state != "completed":
+                    print(f"[{outcome.state}]", outcome.error or "no error given", file=sys.stderr)
+                    continue
+                for ref in outcome.artifacts:
+                    print("[artifact]", session.download_artifact(ref).decode())
+        finally:
+            session.close()
+    finally:
+        client.destroy()
+
+
+if __name__ == "__main__":
+    main()

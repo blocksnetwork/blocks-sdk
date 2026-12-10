@@ -17,6 +17,10 @@ SESSION_FAILED = "session_failed"
 # The new wire's one ending, from the instance or the backend.
 SESSION_END = "session_end"
 STREAM_STARTED = "stream_started"
+STREAM_ENDED = "stream_ended"
+STREAM_FAILED = "stream_failed"
+STREAM_KIND_NATIVE = "native"
+PRODUCER_LOST = "producer_lost"
 
 STATE_OPEN = "open"
 STATE_READY = "ready"

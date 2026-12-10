@@ -11,6 +11,8 @@ const logger = createLogger('Session');
 const STREAM_TOKEN_BUDGET_MS = 10_000;
 /** A shared stream has no `stream_end` marker: `stream_ended` ends it after the reorder wait. */
 const DRAIN_MS = 750;
+/** A dedicated stream ends on its `stream_end` marker; `stream_ended` stops it if the marker never comes. */
+const END_MARKER_WAIT_MS = 5_000;
 const MAX_TRACKED_EXCHANGES = 256;
 
 export interface NativeStreamStarted {
@@ -58,6 +60,7 @@ class Reader implements SessionStreamReader {
   readonly format: StreamFormat;
   readonly declaredStream?: string;
   readonly metadata?: Record<string, unknown>;
+  private readonly affinity: StreamAffinity;
   private client?: StreamClient;
   private refreshTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
@@ -85,6 +88,7 @@ class Reader implements SessionStreamReader {
     this.format = started.format;
     this.declaredStream = started.declaredStream;
     this.metadata = started.metadata;
+    this.affinity = started.affinity;
     this.ready = this.start(started).catch((err: unknown) => {
       this.failure = err instanceof Error ? err : new Error(String(err));
       this.stopped = true;
@@ -109,10 +113,11 @@ class Reader implements SessionStreamReader {
     this.onDone();
   }
 
-  /** The drain runs from the client's start, so a slow first token fetch still delivers. */
+  /** Waits from the later of `stream_ended` and the client's start: a slow first token still delivers. */
   ended(): void {
+    const wait = this.affinity === 'shared' ? DRAIN_MS : END_MARKER_WAIT_MS;
     void this.ready.then(() => {
-      setTimeout(() => void this.stop(), DRAIN_MS).unref?.();
+      setTimeout(() => void this.stop(), wait).unref?.();
     });
   }
 

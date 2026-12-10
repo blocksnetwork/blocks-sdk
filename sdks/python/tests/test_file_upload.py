@@ -239,3 +239,9 @@ class TestFileUploadError:
     def test_error_without_status(self) -> None:
         err = FileUploadError("no status")
         assert err.status_code is None
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://host/x"])
+def test_refuses_an_upload_url_that_is_not_http(url: str) -> None:
+    with pytest.raises(FileUploadError, match="http or https"):
+        upload_to_presigned_url(url, [], b"x", "a.bin")

@@ -335,6 +335,11 @@ export class StreamClient {
    * Flush remaining data, unsubscribe, and destroy the PubNub client.
    */
   async end(): Promise<void> {
+    await this._end(true);
+  }
+
+  /** As {@link end}; a writer whose publishes were lost ends without the clean end marker. */
+  async _end(publishEndMarker: boolean): Promise<void> {
     if (!this._isActive) {
       return;
     }
@@ -362,6 +367,7 @@ export class StreamClient {
     // we NEVER publish the marker on shared streams — producer OR
     // consumer-writer. See the shared-affinity carve-out.
     if (
+      publishEndMarker &&
       this.direction !== 'bidirectional' &&
       this.bundle &&
       this._affinity !== 'shared'

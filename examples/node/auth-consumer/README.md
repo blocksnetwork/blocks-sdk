@@ -9,7 +9,7 @@ demonstrates a different way to acquire and refresh tokens.
 
 - Node.js 22.x from 22.23.4, 24.x from 24.22.1, or 26.12.1 and later
 - `BLOCKS_API_KEY` for api-key and custom-provider modes
-- A running echo agent on the same keyset
+- A running `session_echo` agent on the same keyset (`../session-echo`, `npm start`)
 
 ## Authentication modes
 
@@ -70,8 +70,8 @@ proxy endpoints requiring custom headers or credentials.
 
 ## SDK concepts demonstrated
 
-- `TaskClient.create()` with `apiKey` (Mode 1)
-- `TaskClient.create()` with `tokenEndpoint` (Mode 2)
-- `TaskClient.create()` with `tokenProvider` (Mode 3)
+- `BlocksClient.create()` with `apiKey` (Mode 1)
+- `BlocksClient.create()` with `tokenEndpoint` (Mode 2)
+- `BlocksClient.create()` with `tokenProvider` (Mode 3)
 - `onAuthError` callback for permanent refresh failures
 - Transparent token refresh across all modes

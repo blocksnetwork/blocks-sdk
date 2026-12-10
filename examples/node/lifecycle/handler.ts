@@ -1,4 +1,10 @@
-import type { HandlerResult, StartTaskMessage, TaskContext } from '@blocks-network/sdk';
+import type {
+  ExchangeContext,
+  HandlerResult,
+  SessionContext,
+  StartTaskMessage,
+  TaskContext,
+} from '@blocks-network/sdk';
 
 /**
  * lifecycle handler — teaches the boundary between task-lifecycle ops the
@@ -200,4 +206,44 @@ function isAbortError(err: unknown): boolean {
 
 function isEndedStreamError(err: unknown): boolean {
   return err instanceof Error && err.message === 'Cannot write to an ended stream';
+}
+
+// ---------------------------------------------------------------------------
+// Session handlers (experimental). `npm run start:sessions` serves them.
+//
+// A session runs one exchange at a time, so a control message cannot reach a running
+// exchange: pause and resume have no session equivalent here. Cancel and retry do:
+//   - cancel: the consumer calls exchange.cancel(); exchange.cancelSignal aborts the loop
+//             and the exchange ends `canceled`.
+//   - retry:  a throw ends the exchange `failed`; the consumer sends the exchange again.
+// ---------------------------------------------------------------------------
+
+export function onSessionOpen(ctx: SessionContext): void {
+  console.log(`[lifecycle] session ${ctx.sessionId} opened`);
+}
+
+export async function onExchange(_ctx: SessionContext, exchange: ExchangeContext): Promise<HandlerResult> {
+  const params = parseParams(exchange.requestParts);
+  if (params.failOnce) {
+    throw new Error('lifecycle: simulated first-attempt failure (failOnce)');
+  }
+
+  let ticks = 0;
+  try {
+    for (; ticks < params.ticks && !exchange.cancelSignal.aborted; ticks += 1) {
+      exchange.reportStatus(`tick ${ticks + 1} of ${params.ticks}`);
+      await sleepMs(TICK_MS, exchange.cancelSignal);
+    }
+  } catch (err) {
+    if (!isAbortError(err)) throw err;
+  }
+
+  const completionReason = exchange.isCancelled ? 'canceled' : 'completed';
+  return {
+    artifacts: [{ data: JSON.stringify({ ticks, completionReason }, null, 2), mimeType: 'application/json' }],
+  };
+}
+
+export function onSessionClose(ctx: SessionContext, reason: string): void {
+  console.log(`[lifecycle] session ${ctx.sessionId} ended (${reason})`);
 }

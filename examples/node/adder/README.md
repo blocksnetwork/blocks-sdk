@@ -38,3 +38,16 @@ receive `{ "ok": true, "a": 5, "b": 3, "sum": 8 }`.
 - Change `parseMathInput()` in `handler.ts` to accept different input
   shapes.
 - Update `agent-card.json` to change the agent type or schema.
+
+## Sessions (experimental)
+
+`handler.ts` also exports `onSessionOpen`, `onExchange` and `onSessionClose`.
+Each exchange carries one `{ a, b }` request; the session keeps a running total.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks
+npm run consumer:session   # in another terminal
+```
+
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.

@@ -63,3 +63,8 @@ For agent-to-consumer streams, see [stock-sim](../stock-sim/) and
 - Rename or add streams under `streams` in `agent-card.json`, and open
   each with its `declaredStream` key in `handler.ts`.
 - Replace the report with your own processing of the inbound data.
+
+## Sessions
+
+Not ported. A session stream runs from the agent to the consumer only, and the
+service refuses a stream the consumer writes to, so this example stays on tasks.

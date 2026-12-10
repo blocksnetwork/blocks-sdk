@@ -18,7 +18,10 @@ import {
 import {
   signInAndGetClient,
   signInAndGetClients,
+  signInAndGetSessionClient,
+  signInAndGetSessionClients,
   signOut,
+  __setBlocksClientFactoryForTesting,
   __setStorageBackendForTesting,
   __setTaskClientFactoryForTesting,
 } from '../src/api.js';
@@ -27,6 +30,7 @@ import * as managerRegistry from '../src/manager-registry.js';
 import { __testing as popupTesting } from '../src/popup.js';
 import { computePartitionKey, createStorageBackend } from '../src/storage.js';
 import { BlocksAuthError } from '../src/types.js';
+import * as sdk from '@blocks-network/sdk';
 
 const BACKEND = 'https://blocks.ai';
 const BACKEND_ORIGIN = 'https://blocks.ai';
@@ -830,5 +834,113 @@ describe('cdmUrl plumbing into TaskClient.create (refined Option A)', () => {
 
     const factoryArg = factorySpy.mock.calls[0]![0] as { cdmUrl?: string };
     expect(factoryArg.cdmUrl).toBe('http://localhost:3001/api/v1/cdm');
+  });
+});
+
+describe('signInAndGetSessionClient(s) — the session client from the same sign-in', () => {
+  let sessionFactorySpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    sessionFactorySpy = vi.fn().mockImplementation(
+      async (opts: { billingMode: 'free' | 'paid'; tokenProvider?: unknown; cdmUrl?: string }) => ({
+        __session: true,
+        ...opts,
+      }),
+    ) as unknown as ReturnType<typeof vi.fn>;
+    __setBlocksClientFactoryForTesting(
+      sessionFactorySpy as unknown as typeof import('@blocks-network/sdk').BlocksClient.create,
+    );
+  });
+
+  afterEach(() => {
+    __setBlocksClientFactoryForTesting(null);
+  });
+
+  it('builds a BlocksClient on the sign-in token, never a TaskClient', async () => {
+    arrangePopupReply([{ name: 'translator', billingMode: 'free' }]);
+    const client = await signInAndGetSessionClient({ agent: 'translator', backendBaseUrl: BACKEND });
+    expect(client).toMatchObject({
+      __session: true,
+      billingMode: 'free',
+      cdmUrl: `${BACKEND}/api/v1/cdm`,
+    });
+    expect(typeof (client as unknown as { tokenProvider: unknown }).tokenProvider).toBe('function');
+    expect(factorySpy).not.toHaveBeenCalled();
+  });
+
+  it('returns one session client per billingMode, keyed by agent name', async () => {
+    arrangePopupReply([
+      { name: 'a', billingMode: 'free' },
+      { name: 'b', billingMode: 'free' },
+      { name: 'c', billingMode: 'paid' },
+    ]);
+    const map = await signInAndGetSessionClients({ agents: ['a', 'b', 'c'], backendBaseUrl: BACKEND });
+    expect(sessionFactorySpy).toHaveBeenCalledTimes(2);
+    expect(map.a).toBe(map.b);
+    expect(map.a).not.toBe(map.c);
+  });
+
+  it('builds session clients on a silent resume, from the stored CDM', async () => {
+    const agents = [
+      { name: 'translator', id: AGENT_IDS[0]!, billingMode: 'free' as const },
+    ];
+    const partitionKey = await computePartitionKey({
+      backendBaseUrl: BACKEND,
+      pageOrigin: PAGE_ORIGIN,
+      agentNames: ['translator'],
+    });
+    const storage = createStorageBackend();
+    storage.setSession(partitionKey, {
+      refreshToken: 'r'.repeat(32),
+      agentIds: [AGENT_IDS[0]!],
+      agents,
+      orgId: ORG_ID,
+      userId: USER_ID,
+      pageOrigin: PAGE_ORIGIN,
+      backendBaseUrl: BACKEND,
+      cdmUrl: 'https://cdm.example.test/config.json',
+    });
+    __setStorageBackendForTesting(storage);
+    fetchSpy.mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          token: 'fresh.jwt.value',
+          refreshToken: 'r-rotated-fresh.jwt.value',
+          expiresIn: 60,
+          agentIds: [AGENT_IDS[0]!],
+          userId: USER_ID,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const client = await signInAndGetSessionClient({ agent: 'translator', backendBaseUrl: BACKEND });
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(client).toMatchObject({ __session: true, cdmUrl: 'https://cdm.example.test/config.json' });
+    expect(factorySpy).not.toHaveBeenCalled();
+  });
+
+  it("creates the session client with the SDK's own BlocksClient when nothing overrides it", async () => {
+    __setBlocksClientFactoryForTesting(null);
+    const create = vi
+      .spyOn(sdk.BlocksClient, 'create')
+      .mockResolvedValue({ __real: true } as unknown as sdk.BlocksClient);
+    arrangePopupReply([{ name: 'translator', billingMode: 'free' }]);
+    const client = await signInAndGetSessionClient({ agent: 'translator', backendBaseUrl: BACKEND });
+    expect(client).toEqual({ __real: true });
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ billingMode: 'free', cdmUrl: `${BACKEND}/api/v1/cdm` }),
+    );
+  });
+
+  it('names the session surface in a misuse error', async () => {
+    await expect(
+      signInAndGetSessionClient({
+        agent: 'translator',
+        // @ts-expect-error — runtime defense
+        agents: ['translator'],
+        backendBaseUrl: BACKEND,
+      }),
+    ).rejects.toThrow('pass `agents` to signInAndGetSessionClients, not signInAndGetSessionClient');
   });
 });

@@ -86,6 +86,11 @@ func scaffoldProviderNode(dir string, cfg wizard.Config) error {
 		return err
 	}
 
+	// session.ts (template on disk)
+	if err := writeTemplate(dir, "session.ts", "templates/node/provider/session.ts.tmpl", cfg); err != nil {
+		return err
+	}
+
 	// package.json
 	if err := writeNodePackageJSON(dir, cfg); err != nil {
 		return err
@@ -113,6 +118,11 @@ func scaffoldProviderPython(dir string, cfg wizard.Config) error {
 
 	// trigger.py (template on disk)
 	if err := writeTemplate(dir, "trigger.py", "templates/python/provider/trigger.py.tmpl", cfg); err != nil {
+		return err
+	}
+
+	// session.py (template on disk)
+	if err := writeTemplate(dir, "session.py", "templates/python/provider/session.py.tmpl", cfg); err != nil {
 		return err
 	}
 
@@ -237,7 +247,7 @@ func writeAgentCard(dir string, cfg wizard.Config) error {
 		IO: &ioJSON{
 			Inputs: []ioInputJSON{
 				{
-					ID:          "request",
+					ID:          "text",
 					Description: "Task input.",
 					ContentType: "application/json",
 					Required:    true,

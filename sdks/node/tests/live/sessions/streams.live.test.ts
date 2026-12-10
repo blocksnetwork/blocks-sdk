@@ -19,6 +19,7 @@ import { loadSessionSdk } from './session-sdk.js';
 const STREAMS = {
   _default: { direction: 'outbound', format: 'bytes' },
   quotes: { direction: 'outbound', format: 'events', affinity: 'shared' },
+  ticks: { direction: 'outbound', format: 'events' },
 } as const;
 
 /** Over one 16 KB message, so the bytes path splits it into multipart messages. */
@@ -47,6 +48,8 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session streams (live)', () => {
       const card = makePipeTestCard({ agentName, streams: STREAMS });
       await publishAgent(agentName, card, { billingMode: 'free', listing: 'private' });
       const held: { end(): Promise<void> }[] = [];
+      let ticksDone!: (written: number) => void;
+      const ticksWritten = new Promise<number>((resolve) => (ticksDone = resolve));
       const instance = await sdk.startAgentInstance({
         agentName,
         card,
@@ -62,6 +65,15 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session streams (live)', () => {
             for (let i = 0; i < EVENT_COUNT; i++) stream.write({ symbols, n, i });
             held.push(stream);
             if (n === '2') for (const s of held.splice(0)) await s.end();
+          } else if (input === 'ticks') {
+            const stream = await ex.createStream({ declaredStream: 'ticks' });
+            let i = 0;
+            while (!ex.isCancelled) {
+              stream.write({ i: i++ });
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            await stream.end();
+            ticksDone(i);
           } else if (input === 'bytes') {
             const stream = await ex.createStream({ declaredStream: '_default' });
             stream.write(BYTES);
@@ -117,6 +129,20 @@ describe.skipIf(liveGuard || !sessionsFlagOn)('session streams (live)', () => {
         const indexes = (events: Joined[], n: string) => events.filter((e) => e.n === n).map((e) => e.i);
         expect(indexes(firstEvents, '1')).toEqual([...Array(EVENT_COUNT).keys()]);
         expect(indexes(secondEvents, '2')).toEqual([...Array(EVENT_COUNT).keys()]);
+
+        // A canceled stream turn delivers every event it wrote; the unit tests pin stream_ended arriving first.
+        const ticks = session.send('ticks') as unknown as Parameters<typeof firstStream>[0] & {
+          cancel(): Promise<void>;
+        };
+        const ticksReader = await firstStream(ticks);
+        const ticksIter = ticksReader.events<{ i: number }>()[Symbol.asyncIterator]();
+        // The producer is writing once its first tick arrives; cancel 2 s after that.
+        const firstTick = await ticksIter.next();
+        const ticksRead = collect({ [Symbol.asyncIterator]: () => ticksIter });
+        await new Promise((r) => setTimeout(r, 2_000));
+        await ticks.cancel();
+        const written = await ticksWritten;
+        expect([firstTick.value, ...(await ticksRead)].map((e) => e.i)).toEqual([...Array(written).keys()]);
 
         await Promise.all([session.close(), other.close()]);
       } finally {

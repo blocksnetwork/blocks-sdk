@@ -1,12 +1,14 @@
 /**
- * Request Consumer -- submit a request task, wait for terminal, download artifacts.
+ * Request Consumer -- open a session, send a message, read the outcome and artifacts.
  *
  * Demonstrates the simplest consumer flow:
- *   1. Create a TaskClient with API key authentication
- *   2. Send a request task via sendMessage()
- *   3. Listen for artifacts and terminal events
- *   4. List and download artifacts from the completed task
+ *   1. Create a BlocksClient with API key authentication
+ *   2. Open a session with openSession()
+ *   3. Send a message and listen for progress and artifacts
+ *   4. Wait for the outcome and read its artifacts
  *   5. Clean up with session.close() and client.destroy()
+ *
+ * Needs a running session_echo agent (see ../session-echo).
  *
  * Usage:
  *   npx tsx index.ts
@@ -17,7 +19,9 @@
  */
 
 import 'dotenv/config';
-import { TaskClient } from '@blocks-network/sdk';
+import { BlocksClient, SessionNoRouteError, SessionsDisabledError, decodeInlineArtifact } from '@blocks-network/sdk';
+
+const AGENT_NAME = 'session_echo';
 
 const apiKey = process.env.BLOCKS_API_KEY;
 if (!apiKey) {
@@ -25,59 +29,38 @@ if (!apiKey) {
   process.exit(1);
 }
 
-const ownerId = `request-consumer-${Date.now()}`;
-
 async function main() {
-  const client = await TaskClient.create({
-    billingMode: 'free',
-    apiKey,
-  });
+  const client = await BlocksClient.create({ billingMode: 'free', apiKey });
+  try {
+    const session = await client.openSession(AGENT_NAME);
+    console.log(`Session ${session.sessionId} is ${session.state}`);
+    try {
+      const exchange = session.send('Hello from the request consumer!');
+      exchange.onProgress((progress) => console.log('Progress:', progress.message));
+      exchange.onArtifact((ref) => console.log('Artifact event:', ref));
 
-  console.log('Sending request task to echo agent...');
-
-  const session = await client.sendMessage({
-    agentName: 'echo',
-    ownerId,
-    requestParts: [{ partId: 'text', text: 'Hello from the request consumer!' }],
-  });
-
-  console.log(`Task created: ${session.taskId}`);
-
-  session.onProgress((event) => {
-    console.log('Progress:', event);
-  });
-
-  session.onArtifact((event) => {
-    console.log('Artifact event:', event);
-  });
-
-  const done = new Promise<void>((resolve) => {
-    session.onTerminal(async (event) => {
-      console.log('Terminal:', event);
-
-      const artifacts = session.listArtifacts();
-      console.log(`Artifacts found: ${artifacts.length}`);
-
-      for (const ref of artifacts) {
-        try {
-          const downloaded = await session.downloadArtifact(ref);
-          const text = new TextDecoder().decode(downloaded.data);
-          console.log(`Downloaded artifact (${downloaded.mimeType}): ${text}`);
-        } catch (err) {
-          console.error('Failed to download artifact:', err);
-        }
+      const outcome = await exchange.waitForOutcome(30_000);
+      console.log(`Outcome: ${outcome.state}`);
+      for (const ref of outcome.artifacts) {
+        // Inline artifacts carry their bytes; a file artifact is read with session.downloadArtifact(ref).
+        const bytes = ref.kind === 'inline' ? decodeInlineArtifact(ref) : await session.downloadArtifact(ref);
+        console.log(`Artifact (${ref.mimeType ?? 'unknown'}): ${new TextDecoder().decode(bytes)}`);
       }
-
-      session.close();
-      client.destroy();
-      resolve();
-    });
-  });
-
-  await done;
+    } finally {
+      await session.close();
+    }
+  } finally {
+    client.destroy();
+  }
 }
 
 main().catch((err) => {
-  console.error(err);
+  if (err instanceof SessionsDisabledError) {
+    console.error('Sessions are not enabled for your organization yet.');
+  } else if (err instanceof SessionNoRouteError) {
+    console.error(`No running ${AGENT_NAME} instance is serving sessions.`);
+  } else {
+    console.error(err);
+  }
   process.exit(1);
 });

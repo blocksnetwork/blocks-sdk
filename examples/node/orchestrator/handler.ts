@@ -1,4 +1,7 @@
+import { decodeInlineArtifact } from '@blocks-network/sdk';
 import type {
+  ExchangeContext,
+  SessionContext,
   StartTaskMessage,
   TaskContext,
   HandlerResult,
@@ -179,13 +182,16 @@ interface OrchestratorInput {
 }
 
 function parseInput(task: StartTaskMessage): OrchestratorInput {
+  return parseParts(task.requestParts ?? []);
+}
+
+function parseParts(parts: unknown[]): OrchestratorInput {
   const defaults: OrchestratorInput = {
     echoText: 'Hello from Orchestrator!',
     a: 3,
     b: 4,
   };
 
-  const parts = task.requestParts ?? [];
   for (const p of parts) {
     if (p !== null && typeof p === 'object' && !Array.isArray(p)) {
       const obj = parsePartContent(p as Record<string, unknown>);
@@ -210,4 +216,68 @@ function parsePartContent(part: Record<string, unknown>): Record<string, unknown
     }
   }
   return part;
+}
+
+// ---------------------------------------------------------------------------
+// Session handlers (experimental). `npm run start:sessions` serves them.
+//
+// exchange.sessions opens sessions with other agents on behalf of this exchange's user.
+// They are children of this session and end with it. The echo2 and adder agents must be
+// running with `npm run start:sessions`.
+// ---------------------------------------------------------------------------
+
+export function onSessionOpen(_ctx: SessionContext): void {}
+
+export async function onExchange(_ctx: SessionContext, exchange: ExchangeContext) {
+  const input = parseParts(exchange.requestParts);
+  exchange.reportStatus('Calling echo2 and adder...');
+
+  const adderText = JSON.stringify({ kind: 'math_add', a: input.a, b: input.b });
+  const [echo, adder] = await Promise.all([
+    callChild(exchange, 'echo2', [{ partId: 'text', text: input.echoText }]),
+    callChild(exchange, 'adder', [{ partId: 'numbers', text: adderText }]),
+  ]);
+
+  const output = {
+    ok: echo.status === 'completed' && adder.status === 'completed',
+    echo,
+    adder,
+    summary: `Echo: ${echo.status}, Adder: ${adder.status}`,
+  };
+  return { artifacts: [{ data: JSON.stringify(output, null, 2), mimeType: 'application/json' }] };
+}
+
+export function onSessionClose(_ctx: SessionContext): void {}
+
+async function callChild(
+  exchange: ExchangeContext,
+  agentName: string,
+  parts: { partId: string; text: string }[],
+): Promise<SubTaskResult> {
+  try {
+    // A child session is opened explicitly so a file artifact can be downloaded before it closes
+    const session = await exchange.sessions.openSession(agentName);
+    try {
+      const outcome = await session.send(parts).waitForOutcome(SUB_TASK_TIMEOUT_MS);
+      if (outcome.state !== 'completed') {
+        return { status: 'failed', error: outcome.error ?? outcome.state };
+      }
+      const ref = outcome.artifacts[0];
+      if (!ref) return { status: 'completed' };
+      const bytes = ref.kind === 'inline' ? decodeInlineArtifact(ref) : await session.downloadArtifact(ref);
+      return { status: 'completed', artifact: tryParse(new TextDecoder().decode(bytes)) };
+    } finally {
+      await session.close();
+    }
+  } catch (err) {
+    return { status: 'failed', error: (err as Error).message };
+  }
+}
+
+function tryParse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }

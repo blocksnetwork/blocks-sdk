@@ -50,10 +50,10 @@ def _started_exchange(value: Any) -> Optional[StartedExchange]:
 class ProviderReceiver:
     """Turns consumer and backend messages into session events for the provider runtime.
 
-    Unlike the consumer, the provider does not hold messages behind a ``seq`` gap: it logs
-    the gap and keeps processing. A consumer ``session_close`` moves the session to
-    ``closing`` and fires ``on_close_requested``; the runtime cancels the in-flight
-    exchange, publishes ``session_end``, then calls :meth:`terminate`.
+    A ``seq`` gap is logged and processing continues; ordering is the provider session's
+    in-order intake. A consumer ``session_close`` moves the session to ``closing`` and fires
+    ``on_close_requested``; the runtime cancels the in-flight exchange, publishes
+    ``session_end``, then calls :meth:`terminate`.
     """
 
     def __init__(

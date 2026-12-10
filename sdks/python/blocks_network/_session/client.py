@@ -16,7 +16,8 @@ from ..pubnub_client import create_pubnub_client
 from . import wire
 from .errors import ALREADY_OPEN, SessionAgentBusyError, SessionError
 from .futures import spawn
-from .http import OpenedSession, SessionHttp
+from .http import OpenedSession, SessionHttp, SessionParent
+from .provider_types import ExchangeSessions
 from .scheduler import Scheduler, ThreadingScheduler
 from .session import (
     SESSION_READY_TIMEOUT_S,
@@ -195,6 +196,48 @@ class BlocksClient:
         finally:
             session.close()
 
+    @classmethod
+    def for_agent(
+        cls, *, subscribe_key: str, publish_key: str, base_url: str, auth_provider: Any
+    ) -> "BlocksClient":
+        """The agent's own client for sessions its exchanges open, on its consumer credential."""
+        return cls(_ClientConfig(subscribe_key, publish_key, SessionHttp(base_url, auth_provider)))
+
+    def sessions_for(self, parent: SessionParent) -> ExchangeSessions:
+        """The sessions one provider exchange opens: each open names the exchange's session as
+        its parent, so the backend admits it as the same user's."""
+
+        def open_session(
+            agent_name: str,
+            *,
+            idempotency_key: Optional[str] = None,
+            ready_timeout: float = SESSION_READY_TIMEOUT_S,
+            idle_timeout: Optional[float] = None,
+        ) -> Session:
+            session, _ = self._open(
+                agent_name, idempotency_key, ready_timeout, idle_timeout, parent=parent
+            )
+            return session
+
+        def call(
+            agent_name: str,
+            request: SessionInput,
+            *,
+            timeout: Optional[float] = None,
+            idempotency_key: Optional[str] = None,
+            ready_timeout: float = SESSION_READY_TIMEOUT_S,
+            idle_timeout: Optional[float] = None,
+        ) -> ExchangeOutcome:
+            session, exchange = self._open(
+                agent_name, idempotency_key, ready_timeout, idle_timeout, request, parent=parent
+            )
+            try:
+                return cast(Exchange, exchange).wait_for_outcome(timeout)
+            finally:
+                session.close()
+
+        return ExchangeSessions(open_session, call)
+
     def destroy(self) -> None:
         """Close every session, including any still opening, without waiting; stop credential
         refresh. Later opens are refused with ``session_canceled``."""
@@ -234,6 +277,8 @@ class BlocksClient:
         ready_timeout: float,
         idle_timeout: Optional[float],
         first_input: Optional[SessionInput] = None,
+        *,
+        parent: Optional[SessionParent] = None,
     ) -> Tuple[Session, Optional[Exchange]]:
         first_parts = None if first_input is None else to_request_parts(first_input)
         _check_idempotency_key(idempotency_key)
@@ -243,7 +288,7 @@ class BlocksClient:
             raise _destroyed_error()
         key = idempotency_key
         if key is None:
-            return self._open_once(agent_name, None, ready, idle, first_parts, None)
+            return self._open_once(agent_name, None, ready, idle, first_parts, None, parent)
         with self._lock:
             if key in self._keys_held:
                 raise SessionError(
@@ -254,7 +299,7 @@ class BlocksClient:
             self._keys_held.add(key)
         hold = _KeyHold(free=lambda: self._free_key(key))
         try:
-            return self._open_once(agent_name, key, ready, idle, first_parts, hold)
+            return self._open_once(agent_name, key, ready, idle, first_parts, hold, parent)
         except BaseException:
             # A session created before the failure is still tearing down, and its release
             # frees the key; an abandoned request may yet open one, so the key waits for it.
@@ -277,9 +322,10 @@ class BlocksClient:
         idle: Optional[float],
         first_parts: Optional[List[Dict[str, Any]]],
         hold: Optional[_KeyHold],
+        parent: Optional[SessionParent] = None,
     ) -> Tuple[Session, Optional[Exchange]]:
         config = self._config
-        opened = self._request_open_while_busy(agent_name, key, ready, hold)
+        opened = self._request_open_while_busy(agent_name, key, ready, hold, parent)
         if opened.idempotent and opened.state != wire.STATE_OPEN:
             if self._destroyed:
                 raise _destroyed_error()
@@ -324,11 +370,14 @@ class BlocksClient:
 
         return Session._open(
             opened,
-            SessionTransport(pubnub, config.http, scheduler, clock),
+            SessionTransport(
+                pubnub, config.http, scheduler, clock, (config.subscribe_key, config.publish_key)
+            ),
             SessionLifecycle(created, released),
             ready=ready,
             first_parts=first_parts,
             idle_timeout=idle,
+            parent=parent,
         )
 
     def _request_open_while_busy(
@@ -337,11 +386,12 @@ class BlocksClient:
         key: Optional[str],
         ready: ReadyDeadline,
         hold: Optional[_KeyHold],
+        parent: Optional[SessionParent] = None,
     ) -> OpenedSession:
         """Each wait ±20%, never past the ready deadline."""
         for attempt in range(len(OPEN_BUSY_DELAYS_S) + 1):
             try:
-                return self._request_open(agent_name, key, ready, hold)
+                return self._request_open(agent_name, key, ready, hold, parent)
             except SessionAgentBusyError:
                 if attempt == len(OPEN_BUSY_DELAYS_S):
                     raise
@@ -377,6 +427,7 @@ class BlocksClient:
         key: Optional[str],
         ready: ReadyDeadline,
         hold: Optional[_KeyHold],
+        parent: Optional[SessionParent] = None,
     ) -> OpenedSession:
         """``POST /api/v1/sessions``, abandoned when the ready deadline passes or the client
         is destroyed. Auth preparation runs inside it, so a stalled refresh is bounded too."""
@@ -387,7 +438,9 @@ class BlocksClient:
                 raise _destroyed_error()
             self._pending_opens.add(wake)
         try:
-            opening = spawn(lambda: http.open_session(agent_name, key), "blocks-session-open")
+            opening = spawn(
+                lambda: http.open_session(agent_name, key, parent), "blocks-session-open"
+            )
             opening.add_done_callback(lambda _: wake.set())
             wake.wait(ready.remaining())
             if opening.done():

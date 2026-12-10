@@ -21,7 +21,7 @@ def main():
 
     session = client.send_message(
         agent_name="{{.Name}}",
-        request_parts=[SendMessageRequestPart(part_id="request", text="Hello from trigger!")],
+        request_parts=[SendMessageRequestPart(part_id="text", text="Hello from trigger!")],
     )
 
     print(f"Task created: {session.task_id}")

@@ -38,7 +38,8 @@ def decode_inline_artifact(ref: ArtifactRef) -> bytes:
 
     Raises ValueError if the ref has no ``data`` field.
     """
-    if not ref.data:
+    # An empty file is inline as data "", which is not missing.
+    if ref.data is None:
         raise ValueError("Inline artifact ref is missing 'data' field")
     return base64.b64decode(ref.data)
 

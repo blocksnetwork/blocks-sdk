@@ -6,7 +6,9 @@
   "scripts": {
     "start": "blocks run",
     "check": "blocks check",
-    "consumer": "npx tsx advanced-stream-consumer.ts"
+    "consumer": "npx tsx advanced-stream-consumer.ts",
+    "start:sessions": "tsx agent.ts",
+    "consumer:session": "tsx session-consumer.ts"
   },
   "dependencies": {
     "@blocks-network/sdk": "*",

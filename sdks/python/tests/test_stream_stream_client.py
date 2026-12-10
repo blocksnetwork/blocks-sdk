@@ -164,6 +164,25 @@ class TestConstructor:
         c2 = _make_client(agent_name="myAgent")
         assert c2.uuid == "myAgent-stream-0002"
 
+    def test_connects_as_a_given_user_id_for_a_token_bound_to_it(self, mock_pubnub):
+        _, fake_config, _ = mock_pubnub
+        client = _make_client(user_id="AG-agent-1")
+        assert (client.uuid, fake_config.user_id) == ("AG-agent-1", "AG-agent-1")
+
+    def test_runs_its_subscribe_loop_on_daemon_threads_so_it_never_holds_the_process_open(
+        self, mock_pubnub
+    ):
+        _, fake_config, _ = mock_pubnub
+        _make_client(direction="inbound")
+        assert fake_config.daemon is True
+
+    def test_set_token_replaces_the_token_without_resubscribing(self):
+        client = _make_client(direction="inbound")
+        subscribes = client._pubnub.subscribe.call_count
+        client.set_token("renewed")
+        mock_set_token.assert_called_with("renewed")
+        assert client._pubnub.subscribe.call_count == subscribes
+
     def test_uuid_increments(self):
         c1 = _make_client()
         c2 = _make_client()

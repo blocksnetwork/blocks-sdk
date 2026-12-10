@@ -91,3 +91,18 @@ not require it.
 - Change `ticks` or the tick cadence (`TICK_MS`) in `handler.ts`.
 - Add more control verbs to the inbound schema in `agent-card.json` and a
   matching branch in the handler's control reader.
+
+## Sessions (experimental)
+
+`handler.ts` also exports `onSessionOpen`, `onExchange` and `onSessionClose`.
+A session runs one exchange at a time, so pause and resume have no session
+equivalent here. Cancel and retry do:
+
+- **cancel**: `exchange.cancel()` aborts `exchange.cancelSignal`; the loop stops and the exchange ends `canceled`.
+- **retry**: a throw ends the exchange `failed`; the consumer sends it again.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks
+npm run consumer:session   # in another terminal
+```

@@ -8,6 +8,8 @@
  * This is the recommended mode for backend services, scripts, and
  * cron jobs where the API key can be stored securely.
  *
+ * Needs a running session_echo agent (see ../session-echo).
+ *
  * Usage:
  *   npx tsx api-key.ts
  *
@@ -17,7 +19,7 @@
  */
 
 import 'dotenv/config';
-import { TaskClient } from '@blocks-network/sdk';
+import { BlocksClient, decodeInlineArtifact } from '@blocks-network/sdk';
 
 const apiKey = process.env.BLOCKS_API_KEY;
 if (!apiKey) {
@@ -25,11 +27,9 @@ if (!apiKey) {
   process.exit(1);
 }
 
-const ownerId = `auth-api-key-${Date.now()}`;
-
 async function main() {
   // Mode 1: API key -- the SDK handles JWT acquisition and refresh.
-  const client = await TaskClient.create({
+  const client = await BlocksClient.create({
     billingMode: 'free',
     apiKey,
     onAuthError: (err) => {
@@ -37,21 +37,18 @@ async function main() {
     },
   });
 
-  console.log('Authenticated with API key. Sending task...');
+  console.log('Authenticated. Calling the session_echo agent...');
 
-  const session = await client.sendMessage({
-    agentName: 'echo',
-    ownerId,
-    requestParts: [{ partId: 'text', text: 'Hello from API key auth!' }],
-  });
-
-  console.log(`Task created: ${session.taskId}`);
-
-  session.onTerminal((event) => {
-    console.log('Terminal:', event);
-    session.close();
+  // call() opens a session, sends one message, waits for its outcome and closes the session.
+  try {
+    const outcome = await client.call('session_echo', 'Hello from API key auth!');
+    console.log('Outcome:', outcome.state);
+    for (const ref of outcome.artifacts) {
+      console.log(new TextDecoder().decode(decodeInlineArtifact(ref)));
+    }
+  } finally {
     client.destroy();
-  });
+  }
 }
 
 main().catch((err) => {

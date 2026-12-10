@@ -1,4 +1,10 @@
-import type { StartTaskMessage, TaskContext, HandlerResult } from '@blocks-network/sdk';
+import type {
+  ExchangeContext,
+  HandlerResult,
+  SessionContext,
+  StartTaskMessage,
+  TaskContext,
+} from '@blocks-network/sdk';
 
 /**
  * Echo handler -- returns the input text back.
@@ -47,4 +53,22 @@ function extractText(input: unknown): string {
   }
   if (typeof input === 'string') return input;
   return JSON.stringify(input ?? 'Hello from Blocks!');
+}
+
+// ---------------------------------------------------------------------------
+// Session handlers (experimental). `npm run start:sessions` serves them.
+// A session is one conversation: each exchange is one message, answered at once.
+// ---------------------------------------------------------------------------
+
+export function onSessionOpen(ctx: SessionContext): void {
+  console.log(`[echo] session ${ctx.sessionId} opened`);
+}
+
+export function onExchange(_ctx: SessionContext, exchange: ExchangeContext): HandlerResult {
+  exchange.reportStatus('Echoing...');
+  return { artifacts: [{ data: `Processed: ${extractText(exchange.requestParts[0])}`, mimeType: 'text/plain' }] };
+}
+
+export function onSessionClose(ctx: SessionContext, reason: string): void {
+  console.log(`[echo] session ${ctx.sessionId} ended (${reason})`);
 }

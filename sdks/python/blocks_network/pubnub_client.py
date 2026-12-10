@@ -12,6 +12,7 @@ import threading
 from typing import Any, Optional
 
 from . import config as _cfg
+from .tls import warn_if_no_post_quantum_tls
 
 # Attempt import -- allow graceful failure so the rest of the package
 # can be imported even without the pubnub dependency installed.
@@ -402,6 +403,7 @@ def create_pubnub_client(
             "subscribe_key is required: provide it as an argument or via CDM config"
         )
 
+    warn_if_no_post_quantum_tls()
     pnconfig = PNConfiguration()
     pnconfig.origin = PUBNUB_ORIGIN
     pnconfig.subscribe_key = effective_subscribe_key

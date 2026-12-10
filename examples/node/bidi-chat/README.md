@@ -51,3 +51,8 @@ npx tsx bidi-chat-consumer.ts
 # or with custom messages:
 npx tsx bidi-chat-consumer.ts "first" "second" "third"
 ```
+
+## Sessions
+
+Not ported. A session stream runs from the agent to the consumer only, and the
+service refuses a stream the consumer writes to, so this example stays on tasks.

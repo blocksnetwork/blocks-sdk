@@ -58,7 +58,7 @@ async function main() {
   try {
     session = await client.sendMessage({
       agentName: AGENT_NAME,
-      requestParts: [textPart('Hello from {{.Name}}!', 'request')],
+      requestParts: [textPart('Hello from {{.Name}}!')],
     });
   } catch (err) {
     client.destroy();

@@ -47,6 +47,7 @@ def _start_and_block(
     card: Optional[dict] = None,
     max_pending_backlog: Optional[int] = None,
     max_running_time_sec: Optional[int] = None,
+    session_handlers: Optional[dict] = None,
 ) -> None:
     """Start the agent instance and block until shutdown signal."""
 
@@ -66,12 +67,15 @@ def _start_and_block(
         max_pending_backlog=max_pending_backlog,
         max_running_time_sec=max_running_time_sec,
         card=card,
+        **(session_handlers or {}),
     )
 
     result = start_agent_instance(options)
 
     instance_id_actual: str = getattr(result, "instance_id", "unknown")
-    stop_fn = getattr(result, "stop", None)
+    # A session provider drains in the background on stop(); stop_and_wait() lets the runner
+    # wait for that drain instead of exiting under it.
+    stop_fn = getattr(result, "stop_and_wait", None) or getattr(result, "stop", None)
 
     print(f"[agent] instance ID: {instance_id_actual}")
 
@@ -82,11 +86,12 @@ def _start_and_block(
     # executor shutdown). Tunable via env for ops who need a longer window
     # on slow machines; AGENT_SHUTDOWN_GRACE_SEC=0 hard-exits without
     # waiting (matches the previous fire-and-forget shape).
-    _grace_raw = os.environ.get("AGENT_SHUTDOWN_GRACE_SEC", "3")
+    _default_grace = "60" if session_handlers else "3"
+    _grace_raw = os.environ.get("AGENT_SHUTDOWN_GRACE_SEC", _default_grace)
     try:
         _shutdown_grace_sec = max(0.0, float(_grace_raw))
     except ValueError:
-        _shutdown_grace_sec = 3.0
+        _shutdown_grace_sec = float(_default_grace)
 
     def _shutdown(signum: int, frame: object) -> None:
         sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
@@ -119,6 +124,31 @@ def _start_and_block(
     # subscription-manager / request-handler threads, which never join on
     # their own and would re-introduce the hang we're fixing here.
     os._exit(0)
+
+
+_SESSION_HANDLER_NAMES = ("on_session_open", "on_exchange", "on_session_close")
+
+
+def pick_session_handlers(mod: object) -> dict:
+    """The session handlers a handler module exports by name.
+
+    A module without ``on_exchange`` serves tasks only. An export that is present but not
+    callable is an error, so a typo does not silently leave the agent task-only.
+    """
+    picked = {}
+    for name in _SESSION_HANDLER_NAMES:
+        value = getattr(mod, name, None)
+        if value is None:
+            continue
+        if not callable(value):
+            raise ValueError(f'Handler export "{name}" must be callable, got {type(value).__name__}.')
+        picked[name] = value
+    if ("on_session_open" in picked or "on_session_close" in picked) and "on_exchange" not in picked:
+        raise ValueError(
+            "Handler module defines on_session_open or on_session_close without on_exchange. "
+            "A session agent needs on_exchange."
+        )
+    return picked
 
 
 def _run_from_agent_card(card_path: str) -> None:
@@ -159,6 +189,11 @@ def _run_from_agent_card(card_path: str) -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     handler_fn = getattr(mod, handler_export)
+    try:
+        session_handlers = pick_session_handlers(mod)
+    except ValueError as exc:
+        print(f"[agent] {exc}", file=sys.stderr)
+        sys.exit(1)
 
     concurrency: int = int(runtime.get("concurrency", 1))
 
@@ -187,6 +222,7 @@ def _run_from_agent_card(card_path: str) -> None:
         max_pending_backlog=max_pending_backlog,
         max_running_time_sec=max_running_time_sec,
         card=card,
+        session_handlers=session_handlers,
     )
 
 

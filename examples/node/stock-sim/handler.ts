@@ -1,4 +1,4 @@
-import type { HandlerResult, StartTaskMessage, TaskContext } from '@blocks-network/sdk';
+import type { ExchangeContext, HandlerResult, StartTaskMessage, TaskContext } from '@blocks-network/sdk';
 
 const DEFAULT_SYMBOLS = ['AAPL', 'MSFT', 'NVDA'];
 
@@ -216,4 +216,60 @@ function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.message === 'aborted';
+}
+
+// ---------------------------------------------------------------------------
+// Session handler (experimental). `npm run start:sessions` serves it.
+// An exchange is one quote run: it streams quotes once a second for `seconds`
+// (default 10, at most 600) or until the consumer cancels the exchange, then
+// ends the stream and returns a summary. Send another exchange for another run.
+//   { "symbols": "AAPL,MSFT", "seconds": 5 }
+// ---------------------------------------------------------------------------
+
+const DEFAULT_RUN_SECONDS = 10;
+const MAX_RUN_SECONDS = 600;
+
+export async function onExchange(_ctx: unknown, exchange: ExchangeContext): Promise<HandlerResult> {
+  const symbols = parseSymbols(exchange.requestParts);
+  const seconds = parseSeconds(exchange.requestParts);
+  const stream = await exchange.createStream({ declaredStream: 'prices' });
+  exchange.reportStatus(`Streaming ${symbols.join(', ')} for ${seconds}s...`);
+
+  const lastQuotes: Record<string, QuoteEvent> = {};
+  let updatesEmitted = 0;
+  try {
+    for (let tick = 1; tick <= seconds && !exchange.cancelSignal.aborted; tick += 1) {
+      for (const symbol of symbols) {
+        const quote = buildQuote(symbol, lastQuotes[symbol]?.price, tick);
+        lastQuotes[symbol] = quote;
+        updatesEmitted += 1;
+        stream.write(quote);
+      }
+      await sleepMs(1_000, exchange.cancelSignal);
+    }
+  } catch (err) {
+    if (!isAbortError(err)) throw err;
+  } finally {
+    await stream.end();
+  }
+
+  const completionReason = exchange.isCancelled ? 'canceled' : 'completed';
+  return {
+    artifacts: [{
+      data: JSON.stringify({ symbols, updatesEmitted, completionReason, lastQuotes }, null, 2),
+      mimeType: 'application/json',
+    }],
+  };
+}
+
+function parseSeconds(parts: unknown[] | undefined): number {
+  for (const part of parts ?? []) {
+    if (part !== null && typeof part === 'object' && !Array.isArray(part)) {
+      const seconds = parsePartContent(part as Record<string, unknown>).seconds;
+      if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+        return Math.min(MAX_RUN_SECONDS, Math.trunc(seconds));
+      }
+    }
+  }
+  return DEFAULT_RUN_SECONDS;
 }

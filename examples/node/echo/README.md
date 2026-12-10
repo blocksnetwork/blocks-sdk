@@ -54,3 +54,16 @@ The consumer submits a task to the echo agent and prints the result.
 - Update `agent-card.json` to change the agent type, description, or
   input/output schema.
 - Run `blocks login --write-env` to authenticate and populate `.env` with your credentials.
+
+## Sessions (experimental)
+
+`handler.ts` also exports `onSessionOpen`, `onExchange` and `onSessionClose`.
+Each exchange is one message, answered at once.
+
+```bash
+npm install
+npm run start:sessions     # serves sessions and tasks
+npm run consumer:session   # in another terminal
+```
+
+Sessions are a preview and are refused with `SESSIONS_DISABLED` until enabled for your organization.

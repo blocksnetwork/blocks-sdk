@@ -11,8 +11,11 @@ SESSION_AGENT_BUSY = "SESSION_AGENT_BUSY"
 SESSION_NOT_FOUND = "SESSION_NOT_FOUND"
 SESSION_ALREADY_OPEN = "SESSION_ALREADY_OPEN"
 SESSION_E2E_UNSUPPORTED = "SESSION_E2E_UNSUPPORTED"
+SESSION_POLICY_UNAVAILABLE = "SESSION_POLICY_UNAVAILABLE"
 # Managed (Connector) sessions are in the Node SDK only.
 SESSION_MANAGED_UNSUPPORTED = "SESSION_MANAGED_UNSUPPORTED"
+# The stream token endpoint has no live instance token for the stream, or not yet.
+STREAM_NOT_FOUND = "STREAM_NOT_FOUND"
 # The code of the error a SESSION_ALREADY_OPEN refusal becomes, as an idempotent replay's.
 ALREADY_OPEN = "session_already_open"
 
@@ -75,6 +78,17 @@ class SessionBackpressureError(SessionError):
         )
 
 
+class SessionStreamError(SessionError):
+    """A session stream ended without finishing; ``code`` is why, such as ``producer_lost``.
+
+    .. warning:: Experimental: sessions are a preview and may change before general availability.
+    """
+
+    def __init__(self, code: str, state: str = "failed") -> None:
+        super().__init__(code, f"Stream exchange {state}: {code}")
+        self.state = state
+
+
 class SessionFailedError(SessionError):
     """The session failed; ``code`` is the failure reason, such as ``route_lost``."""
 
@@ -90,7 +104,9 @@ _HTTP_ERRORS: Dict[str, Callable[[Optional[str]], SessionError]] = {
     SESSION_NOT_FOUND: SessionNotFoundError,
     SESSION_ALREADY_OPEN: lambda message: SessionError(ALREADY_OPEN, message),
     SESSION_E2E_UNSUPPORTED: lambda message: SessionError(SESSION_E2E_UNSUPPORTED, message),
+    SESSION_POLICY_UNAVAILABLE: lambda message: SessionError(SESSION_POLICY_UNAVAILABLE, message),
     SESSION_MANAGED_UNSUPPORTED: lambda message: SessionError(SESSION_MANAGED_UNSUPPORTED, message),
+    STREAM_NOT_FOUND: lambda message: SessionError(STREAM_NOT_FOUND, message),
 }
 
 

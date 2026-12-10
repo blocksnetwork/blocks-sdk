@@ -501,7 +501,10 @@
           "additionalProperties": false,
           "properties": {
             "required": { "type": "boolean" },
-            "algorithm": { "type": "string" },
+            "algorithm": {
+              "type": "string",
+              "description": "Name of the end-to-end encryption scheme. Free-form. Prefer a hybrid post-quantum key agreement, such as X25519 with ML-KEM-768."
+            },
             "agentPublicKey": { "type": "string" },
             "agentKeyUrl": { "type": "string" },
             "consumerKeyRequired": { "type": "boolean" },

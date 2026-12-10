@@ -252,6 +252,7 @@ describe('BlocksClient.openSession', () => {
     [422, 'SESSION_PAID_AGENT_UNSUPPORTED', SessionPaidAgentError],
     [503, 'SESSION_NO_ROUTE', SessionNoRouteError],
     [422, 'SESSION_E2E_UNSUPPORTED', SessionError],
+    [503, 'SESSION_POLICY_UNAVAILABLE', SessionError],
   ])('rejects HTTP %i %s with its typed SessionError', async (status, code, ErrorClass) => {
     openResponse = () => json(status, { error: 'refused', code });
     const client = await createClient();
@@ -1249,6 +1250,26 @@ describe('Session transport failures', () => {
     });
     expect(session.state).toBe('ready');
   });
+
+  it.each(['policy_rejected', 'policy_unavailable'])(
+    'settles an exchange the policy gate refuses failed with %s',
+    async (code) => {
+      const session = await openReady(await createClient());
+      latest().publish.mockRejectedValueOnce(
+        Object.assign(new Error('Forbidden'), {
+          status: {
+            statusCode: 403,
+            errorData: { message: { ok: false, error: { code: 'PolicyRejected', error: code } } },
+          },
+        }),
+      );
+
+      const exchange = session.send('hello');
+
+      await expect(exchange.waitForOutcome()).resolves.toMatchObject({ state: 'failed', error: code });
+      expect(session.state).toBe('ready');
+    },
+  );
 });
 
 describe('Session token rotation', () => {
