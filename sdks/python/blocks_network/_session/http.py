@@ -17,10 +17,12 @@ from ..tls import https_context
 from ..write_affinity import capture_affinity, inject_affinity
 from . import wire
 from .errors import SessionError, session_error_from_response
+from .session_list import SessionListPage, parse_session_list_page
 from .token_schedule import is_refusal_status
 
 if TYPE_CHECKING:
     from .native_streams import NativeStreamCredentials
+    from .transcript import SessionReadGrant
 
 REQUEST_TIMEOUT_S = 30.0
 
@@ -221,7 +223,9 @@ def session_request(
             return None
     text = raw.decode("utf-8", errors="replace")
     refusal = _parse_refusal(text)
-    raise session_error_from_response(refusal.get("code"), refusal.get("error")) or SessionHttpError(
+    raise session_error_from_response(
+        refusal.get("code"), refusal.get("error"), refusal.get("details")
+    ) or SessionHttpError(
         status,
         f"{method} {path} failed: HTTP {status}{f' {text}' if text else ''}",
         retry_after_from(response_headers),
@@ -272,6 +276,19 @@ class SessionHttp:
         if parent is not None:
             body["parent"] = parent.wire()
         return parse_opened_session(self._request("/api/v1/sessions", body))
+
+    def list_sessions(self, query: str = "") -> SessionListPage:
+        """``GET /api/v1/sessions``; ``query`` is built by ``list_sessions_query``."""
+        return parse_session_list_page(self._request(f"/api/v1/sessions{query}", method="GET"))
+
+    def read_token(self, session_id: str) -> "SessionReadGrant":
+        """A reader's token for the session's channel, for its creator, the agent's provider
+        side or an admin."""
+        from .transcript import parse_read_grant
+
+        return parse_read_grant(
+            self._request(_session_path(session_id, "/read-token"), {}), session_id
+        )
 
     def refresh_token(self, session_id: str) -> SessionToken:
         return parse_session_token(self._request(_session_path(session_id, "/token"), {}))

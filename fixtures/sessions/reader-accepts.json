@@ -1,0 +1,15 @@
+{
+  "summary": "What a reader of a session's History keeps from each party: BlocksClient.readTranscript / read_transcript and their live follows.",
+  "readerAccepts": {
+    "creator": ["exchange", "exchange_cancel", "session_close"],
+    "instance": [
+      "session_ready",
+      "exchange_progress",
+      "exchange_artifact",
+      "exchange_outcome",
+      "stream_started",
+      "session_end"
+    ],
+    "backend": ["session_end"]
+  }
+}

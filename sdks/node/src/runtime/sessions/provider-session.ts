@@ -25,8 +25,11 @@ import type {
   SessionProviderOptions,
 } from './provider-types.js';
 import type { ProviderStreams } from './provider-streams.js';
+import { exchangeAuthRequiredDetails, type AuthRequiredDetails } from '../auth-required-terminal.js';
 import { INVALID_INPUT, invalidInputReason, type DeclaredInput } from './exchange-input.js';
+import { AUTH_REQUIRED_OUTCOME_ERROR } from './session-errors.js';
 import { type PolicyRefusalError, policyRefusalError } from './policy-refusal.js';
+import { publishWithRetry, waitUnlessAborted } from './publish-retry.js';
 import { SessionTimer, type SessionLimits } from './session-timers.js';
 import type {
   ExchangeOutcomeState,
@@ -51,7 +54,6 @@ export const MAX_HELD_CREATOR_MESSAGES = MAX_SETTLED_EXCHANGE_IDS;
 export const STATUS_THROTTLE_MS = 1_000;
 /** Matches the longest ready wait a consumer may set, so no consumer is still waiting when it expires. */
 export const SESSION_OPEN_TIMEOUT_MS = 120_000;
-const PUBLISH_ATTEMPTS = 2;
 const END_RETRY_MIN_MS = 1_000;
 const END_RETRY_MAX_MS = 60_000;
 
@@ -182,7 +184,7 @@ export class ProviderSession {
   private readonly policyRefused = new Map<string, PolicyRefusalError>();
   /** Exchanges whose outcome has gone out, so a late refusal leaves no mark behind. */
   private readonly outcomesSent = new Set<string>();
-  private readonly endRetry = new AbortController();
+  private readonly localEnd = new AbortController();
   private readonly idle = new SessionTimer(() => this.idleOut());
   private readonly parties: SessionParties;
   /** The creator's messages, applied in `seq` order; one above a gap waits for History. */
@@ -318,7 +320,7 @@ export class ProviderSession {
     if (this.silenced) return;
     this.endingState = true;
     this.silenced = true;
-    this.endRetry.abort();
+    this.localEnd.abort();
     this.endReason = reason;
     this.queue.length = 0;
     if (this.current) {
@@ -576,7 +578,13 @@ export class ProviderSession {
       });
       // Artifacts the handler started before it threw still precede the outcome.
       await running.artifacts;
-      await this.settle(running, 'failed', 'handler_error');
+      const details = exchangeAuthRequiredDetails(err);
+      await this.settle(
+        running,
+        'failed',
+        details ? AUTH_REQUIRED_OUTCOME_ERROR : 'handler_error',
+        details ?? undefined,
+      );
     } finally {
       running.deadline.stop();
     }
@@ -606,12 +614,13 @@ export class ProviderSession {
     running: RunningExchange,
     state: ExchangeOutcomeState,
     error?: string,
+    details?: AuthRequiredDetails,
   ): Promise<boolean> {
     if (running.settled) return running.settlement ?? true;
     running.settled = true;
     if (state === 'canceled') running.status.discard();
     else running.status.flush();
-    running.settlement = this.publishOutcome(running.exchangeId, state, error);
+    running.settlement = this.publishOutcome(running.exchangeId, state, error, undefined, details);
     return running.settlement;
   }
 
@@ -620,6 +629,7 @@ export class ProviderSession {
     state: ExchangeOutcomeState,
     error: string | undefined,
     reason?: string,
+    details?: AuthRequiredDetails,
   ): Promise<boolean> {
     this.rememberSettled(exchangeId);
     this.lastOutcome = state;
@@ -630,6 +640,7 @@ export class ProviderSession {
         state,
         ...(error ? { error } : {}),
         ...(reason ? { reason } : {}),
+        ...(details ? { details: { ...details } } : {}),
       },
       (message) => this.applyPolicyRefusal(exchangeId, message),
     );
@@ -767,6 +778,7 @@ export class ProviderSession {
       this.policyRefused.delete(exchangeId);
       message.state = 'failed';
       message.error = refusal;
+      delete message.details;
     }
     this.lastOutcome = message.state as ExchangeOutcomeState;
   }
@@ -809,39 +821,37 @@ export class ProviderSession {
       });
     this.outbox = this.outbox.then(async () => {
       finalize?.(message);
-      for (let attempt = 1; ; attempt++) {
-        // Rechecked before every attempt: a backend notice may have ended the session while this
-        // publish waited behind a slow one, or while its previous attempt was failing.
-        if (this.silenced) return false;
-        try {
-          await publish();
-          return true;
-        } catch (err) {
-          const refusal = policyRefusalError(err);
-          if (refusal) {
-            // A refusal is final: a retry is refused again and only costs the gate a check.
-            const { exchangeId } = fields;
-            // Once its outcome is out, the exchange is over: a late refusal changes nothing.
-            if (typeof exchangeId === 'string' && !this.outcomesSent.has(exchangeId)) {
-              // The gate refuses an exchange's publishes with one code, so the first stands.
-              if (!this.policyRefused.has(exchangeId)) this.policyRefused.set(exchangeId, refusal);
-            }
-            logger('warn', 'session publish refused by policy', {
-              sessionId: this.sessionId,
-              type,
-              seq: message.seq,
-            });
-            return false;
+      // A backend notice may have ended the session while this publish waited behind a slow one;
+      // one that ends it while this publish is failing cuts the retry wait short.
+      if (this.silenced) return false;
+      try {
+        await publishWithRetry(publish, { signal: this.localEnd.signal });
+        return true;
+      } catch (err) {
+        const refusal = policyRefusalError(err);
+        if (refusal) {
+          // A refusal is final: a retry is refused again and only costs the gate a check.
+          const { exchangeId } = fields;
+          // Once its outcome is out, the exchange is over: a late refusal changes nothing.
+          if (typeof exchangeId === 'string' && !this.outcomesSent.has(exchangeId)) {
+            // The gate refuses an exchange's publishes with one code, so the first stands.
+            if (!this.policyRefused.has(exchangeId)) this.policyRefused.set(exchangeId, refusal);
           }
-          if (attempt < PUBLISH_ATTEMPTS) continue;
-          logger('warn', 'session publish failed', {
+          logger('warn', 'session publish refused by policy', {
             sessionId: this.sessionId,
             type,
             seq: message.seq,
-            error: String(err),
           });
           return false;
         }
+        if (this.silenced) return false;
+        logger('warn', 'session publish failed', {
+          sessionId: this.sessionId,
+          type,
+          seq: message.seq,
+          error: String(err),
+        });
+        return false;
       }
     });
     return this.outbox;
@@ -868,17 +878,7 @@ export class ProviderSession {
 
   /** Cut short by any local end (teardown, a backend ending, a refused token), so no wait outlives the session. */
   private waitToRetryEnd(ms: number): Promise<void> {
-    const { signal } = this.endRetry;
-    return new Promise((resolve) => {
-      if (signal.aborted) return resolve();
-      const timer = setTimeout(done, ms);
-      function done(): void {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', done);
-        resolve();
-      }
-      signal.addEventListener('abort', done);
-    });
+    return waitUnlessAborted(ms, this.localEnd.signal);
   }
 
   private async runSessionClose(reason: string): Promise<void> {
@@ -901,6 +901,7 @@ export class ProviderSession {
       });
     });
     this.silenced = true;
+    this.localEnd.abort();
     this.intake.dispose();
     clearTimeout(this.openTimer);
     this.idle.stop();

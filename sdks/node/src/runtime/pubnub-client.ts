@@ -25,6 +25,14 @@ export interface PubNubClientConfig {
    * no upper bound; the constructor's validate() does enforce 6, so we
    * mutate maximumRetry on the policy object after construction.
    *
+   * The budget covers subscribe and Presence only. Publish, History,
+   * Files and the other REST groups in NOT_RETRIED_ENDPOINTS are not
+   * retried by PubNub and fail to their caller, which decides whether to
+   * retry. Presence stays covered because one failed heartbeat parks
+   * PubNub's presence engine in HEARTBEAT_FAILED, which drops the instance
+   * from Presence, and PubNub groups heartbeats with setState, hereNow and
+   * leave.
+   *
    * Default: true (parity with the Python SDK). Per-task / ephemeral /
    * per-stream call sites MUST pass `subscribeRetryUnbounded: false`
    * explicitly so they keep the fail-fast retry budget — a stuck task
@@ -43,6 +51,17 @@ export interface PubNubClientConfig {
 const UNBOUNDED_MAX_RETRY = 43_200;
 const UNBOUNDED_MAX_DELAY_S = 60;
 
+// PubNub's Endpoint values, so the mocked module in unit tests needs no enum.
+const NOT_RETRIED_ENDPOINTS: `${PubNub.Endpoint}`[] = [
+  'MessageSendEndpoint',
+  'MessageStorageEndpoint',
+  'FilesEndpoint',
+  'ChannelGroupsEndpoint',
+  'DevicePushNotificationsEndpoint',
+  'AppContextEndpoint',
+  'MessageReactionsEndpoint',
+];
+
 // Returns null when PubNub.ExponentialRetryPolicy isn't available — happens
 // in unit tests that mock the pubnub module's default export with a bare
 // constructor stub. In production the static is always present.
@@ -58,6 +77,7 @@ const buildUnboundedRetryPolicy = () => {
         minimumDelay: number;
         maximumDelay: number;
         maximumRetry: number;
+        excluded: `${PubNub.Endpoint}`[];
       }) => unknown;
     }
   ).ExponentialRetryPolicy;
@@ -66,6 +86,7 @@ const buildUnboundedRetryPolicy = () => {
     minimumDelay: 2,
     maximumDelay: UNBOUNDED_MAX_DELAY_S,
     maximumRetry: 6,
+    excluded: NOT_RETRIED_ENDPOINTS,
   }) as { maximumRetry: number; validate: () => void };
   try {
     policy.maximumRetry = UNBOUNDED_MAX_RETRY;

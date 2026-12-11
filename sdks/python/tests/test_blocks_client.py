@@ -7,6 +7,7 @@ and test_session_receive.py; these tests cover what the client and session add o
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import threading
@@ -14,25 +15,33 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import Future
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
+from pubnub.errors import PNERR_CONNECTION_ERROR
+from pubnub.exceptions import PubNubException
 
 from blocks_network import (
     AuthRefreshFailedError,
     BlocksClient,
     RateLimitedError,
+    RelayedAuthRequiredError,
     SessionAgentBusyError,
+    SessionAuthRequiredError,
     SessionBackpressureError,
     SessionError,
     SessionFailedError,
+    SessionListRow,
     SessionNoRouteError,
     SessionPaidAgentError,
     SessionRecoveryError,
     SessionsDisabledError,
+    auth_required_from_outcome,
 )
 from blocks_network._session import client as client_module
+from blocks_network._session import publish_retry
 from blocks_network._session import session as session_module
 from blocks_network._session.futures import spawn
 from blocks_network.cdm_config import CdmApiConfig, CdmConfig, CdmKeyset
@@ -53,6 +62,9 @@ OPENED = {
 OPEN_URL = f"{API}/api/v1/sessions"
 SESSION_URL = f"{API}/api/v1/sessions/ses1"
 TOKEN_URL = f"{SESSION_URL}/token"
+READ_TOKEN_URL = f"{SESSION_URL}/read-token"
+# Past every catch-up retry, and short of the read token's 80% renewal.
+TOKEN_RETRY_S_CAP_MS = 300_000
 REQUEST_UPLOAD_URL = f"{API}/api/v1/files/request-upload"
 CONFIRM_UPLOAD_URL = f"{API}/api/v1/files/confirm-upload"
 STORAGE_URL = "https://storage.test/upload"
@@ -137,6 +149,8 @@ class Backend:
             200,
             {"uploadId": "up-1", "artifactRef": FILE_REF},
         )
+        self.listing: Callable[[], Answer] = lambda: (200, {"sessions": [], "next": None})
+        self.read_tokens: Callable[[], Answer] = lambda: (404, {"code": "SESSION_NOT_FOUND"})
         self._hangs: List[threading.Event] = []
 
     def hang(self) -> Callable[[], Answer]:
@@ -174,12 +188,17 @@ class Backend:
             }
         )
         headers: Dict[str, str] = {}
-        if url == OPEN_URL:
+        if url == OPEN_URL and method == "POST":
             status, payload = self.open()
+        elif url.split("?")[0] == OPEN_URL and method == "GET":
+            status, payload = self.listing()
         elif url == REQUEST_UPLOAD_URL:
             status, payload = self.request_upload()
         elif url == CONFIRM_UPLOAD_URL:
             status, payload = self.confirm_upload()
+        elif url == READ_TOKEN_URL:
+            status, payload, *rest = self.read_tokens()
+            headers = rest[0] if rest else {}
         elif url == TOKEN_URL:
             status, payload, *rest = (
                 self.tokens.pop(0)() if self.tokens else (200, {"pamToken": "fresh", "ttlMinutes": 60})
@@ -229,6 +248,8 @@ class FakePubNub:
         self.listeners: List[Any] = []
         self.tokens: List[str] = []
         self.subscribes: List[List[str]] = []
+        self.subscribed_from: List[Optional[int]] = []
+        self.now = TT_BASE + 500
         # The channels subscribed now: a denial drops them all, as pubnub-python does.
         self.active: set = set()
         self.published: List[Dict[str, Any]] = []
@@ -256,9 +277,16 @@ class FakePubNub:
     def subscribe(self) -> _Builder:
         def run(params: Dict[str, Any]) -> None:
             self.subscribes.append(params["channels"])
+            self.subscribed_from.append(params.get("with_timetoken"))
             self.active.update(params["channels"])
 
         return _Builder(run)
+
+    def time(self) -> _Builder:
+        from pubnub.models.consumer.time import PNTimeResponse
+
+        # pubnub-python's own result type, which converts with int().
+        return _Builder(lambda _: SimpleNamespace(result=PNTimeResponse([self.now])))
 
     def publish(self) -> _Builder:
         def run(params: Dict[str, Any]) -> None:
@@ -335,6 +363,8 @@ class Harness:
         self.backend = Backend()
         self.scheduler = Scheduler()
         self.pubnubs: List[FakePubNub] = []
+        # ``publish_impl`` for the next fakes, in order.
+        self.next_publish_impls: List[Callable[[Dict[str, Any]], None]] = []
         self.provider_seq = 0
         self.clients: List[BlocksClient] = []
         self.auth: Any = SimpleNamespace(
@@ -354,6 +384,8 @@ class Harness:
 
     def _create_pubnub(self, **kwargs: Any) -> FakePubNub:
         fake = FakePubNub(kwargs["user_id"])
+        if self.next_publish_impls:
+            fake.publish_impl = self.next_publish_impls.pop(0)
         fake.options = kwargs
         self.pubnubs.append(fake)
         return fake
@@ -520,6 +552,51 @@ class TestOpenSession:
         assert isinstance(raised.value, SessionError)
         assert raised.value.code == code
         assert h.pubnubs == []
+
+    def test_raises_an_auth_required_refusal_with_its_connect_link(self, h: Harness) -> None:
+        connect_url = "https://app.test/connect/org1/salesforce?agent=crm"
+        h.backend.open = lambda: (
+            403,
+            {
+                "error": "Agent requires connection to salesforce",
+                "code": "AuthRequired",
+                "details": {
+                    "integration": "salesforce",
+                    "reason": "not_connected",
+                    "connectUrl": connect_url,
+                },
+            },
+        )
+
+        with pytest.raises(SessionAuthRequiredError) as raised:
+            h.client().open_session("crm")
+
+        err = raised.value
+        assert (err.code, str(err)) == ("AuthRequired", "Agent requires connection to salesforce")
+        assert (err.integration, err.reason, err.connect_url) == (
+            "salesforce",
+            "not_connected",
+            connect_url,
+        )
+        assert h.pubnubs == []
+
+    @pytest.mark.parametrize(
+        "details",
+        [None, {"integration": "salesforce", "reason": "not_connected", "connectUrl": 42}],
+    )
+    def test_keeps_a_malformed_auth_required_refusal_untyped(
+        self, h: Harness, details: object
+    ) -> None:
+        h.backend.open = lambda: (
+            403,
+            {"error": "refused", "code": "AuthRequired", "details": details},
+        )
+
+        with pytest.raises(Exception) as raised:
+            h.client().open_session("crm")
+
+        assert not isinstance(raised.value, SessionAuthRequiredError)
+        assert getattr(raised.value, "status", None) == 403
 
     def test_raises_session_failed_when_the_session_fails_before_ready_and_releases(
         self, h: Harness
@@ -900,6 +977,42 @@ class TestReplayedOpen:
         client.destroy()
         error_of(again)
 
+    @pytest.mark.parametrize(
+        "failures, status_code, tries",
+        [
+            pytest.param(1, 0, 2, id="fails in transit once, then goes out"),
+            pytest.param(1, 400, 1, id="is refused"),
+            pytest.param(99, 0, 4, id="fails in transit every time"),
+        ],
+    )
+    def test_tries_the_same_close_of_an_abandoned_open_then_disposes_and_frees_the_key(
+        self, h: Harness, monkeypatch, failures: int, status_code: int, tries: int
+    ) -> None:
+        monkeypatch.setattr(publish_retry, "PUBLISH_RETRY_S", (0.01,) * len(publish_retry.PUBLISH_RETRY_S))
+        answer_open, answer = h.backend.deferred()
+        h.backend.open = answer_open
+        client = h.client()
+        with pytest.raises(SessionError):
+            client.open_session("echo-agent", idempotency_key="k1", ready_timeout=0.02)
+        closes: List[Dict[str, Any]] = []
+        left = [failures]
+
+        def publish(params: Dict[str, Any]) -> None:
+            closes.append(copy.deepcopy(params["message"]))
+            if left[0] > 0:
+                left[0] -= 1
+                raise PubNubException(pn_error=PNERR_CONNECTION_ERROR, status_code=status_code)
+
+        h.next_publish_impls.append(publish)
+        answer((201, OPENED))
+
+        wait_until(lambda: bool(h.pubnubs) and h.pn.stops == 1)
+        assert len(closes) == tries
+        assert all(close == closes[0] for close in closes)
+        assert (closes[0]["type"], closes[0]["seq"]) == ("session_close", 1)
+        wait_until(lambda: "k1" not in client._keys_held)
+        client.destroy()
+
     def test_closes_nothing_when_a_replay_answers_an_abandoned_open(
         self, h: Harness
     ) -> None:
@@ -1039,6 +1152,53 @@ class TestExchanges:
         # Publishes go out in order, so the refused one would have gone out before this.
         wait_until(lambda: len(h.pn.published) == 9)
         assert h.pn.messages()[-1]["requestParts"] == [{"partId": "text", "text": "m8"}]
+
+    @pytest.mark.parametrize(
+        ("state", "error", "kept"),
+        [
+            ("failed", "auth_required", True),
+            ("failed", "handler_error", False),
+            ("completed", "auth_required", False),
+        ],
+        ids=[
+            "carries the link of an auth_required outcome",
+            "drops details sent with any other error",
+            "drops details on an outcome that did not fail",
+        ],
+    )
+    def test_reads_details_only_from_a_failed_auth_required_outcome(
+        self, h: Harness, state: str, error: str, kept: bool
+    ) -> None:
+        details = {
+            "integration": "salesforce",
+            "reason": "not_connected",
+            "connectUrl": "https://app.example/connect/o/salesforce",
+        }
+        session = h.open_ready()
+        exchange = session.send("hello")
+        wait_until(lambda: len(h.pn.published) == 1)
+        h.from_provider(
+            type="exchange_outcome",
+            exchangeId=exchange.exchange_id,
+            state=state,
+            error=error,
+            details=details,
+        )
+
+        outcome = exchange.wait_for_outcome(2)
+        refusal = auth_required_from_outcome(outcome)
+        if kept:
+            assert outcome.details == details
+            assert isinstance(refusal, RelayedAuthRequiredError)
+            assert not isinstance(refusal, SessionAuthRequiredError)
+            assert (refusal.integration, refusal.reason, refusal.connect_url) == (
+                "salesforce",
+                "not_connected",
+                details["connectUrl"],
+            )
+        else:
+            assert outcome.details is None
+            assert refusal is None
 
     def test_settles_an_unsettled_exchange_canceled_when_close_completes(self, h: Harness) -> None:
         session = h.open_ready()
@@ -1603,6 +1763,89 @@ class TestTransportFailures:
         assert (outcome.state, outcome.error) == ("failed", "publish_failed")
         assert session.state == "ready"
 
+    @staticmethod
+    def _exchange_tries(h: Harness) -> List[Dict[str, Any]]:
+        return [m for m in h.pn.messages() if m["type"] == "exchange"]
+
+    def test_sends_the_same_exchange_again_after_half_a_second_then_a_second_more(
+        self, h: Harness
+    ) -> None:
+        session = h.open_ready()
+        tries: List[Any] = []
+
+        def fail_twice(params: Dict[str, Any]) -> None:
+            if params["message"]["type"] == "exchange":
+                tries.append((time.monotonic(), copy.deepcopy(params["message"])))
+                if len(tries) <= 2:
+                    raise PubNubException(pn_error=PNERR_CONNECTION_ERROR, errormsg="network down")
+
+        h.pn.publish_impl = fail_twice
+        session.send("hello")
+
+        wait_until(lambda: len(tries) == 3, timeout=5)
+        gaps = [later[0] - earlier[0] for earlier, later in zip(tries, tries[1:])]
+        assert 0.45 <= gaps[0] < 0.9
+        assert 0.95 <= gaps[1] < 1.5
+        assert all(message == tries[0][1] for _, message in tries)
+        assert session.state == "ready"
+
+    def test_stops_retrying_a_publish_once_the_session_is_released(
+        self, h: Harness, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(publish_retry, "PUBLISH_RETRY_S", (0.3,) * len(publish_retry.PUBLISH_RETRY_S))
+        session = h.open_ready()
+
+        def fail(_: Any) -> None:
+            raise PubNubException(pn_error=PNERR_CONNECTION_ERROR, errormsg="network down")
+
+        h.pn.publish_impl = fail
+        session.send("hello")
+        wait_until(lambda: len(self._exchange_tries(h)) == 1)
+        h.from_backend(state="failed", reason="route_lost")
+        wait_until(lambda: session.state == "failed")
+        # Past the wait the publish was in: no try follows the release.
+        time.sleep(0.5)
+
+        assert len(self._exchange_tries(h)) == 1
+
+    def test_stops_retrying_a_publish_once_the_session_ends_before_its_release(
+        self, h: Harness, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(publish_retry, "PUBLISH_RETRY_S", (0.3,) * len(publish_retry.PUBLISH_RETRY_S))
+        session = h.open_ready()
+
+        def fail(_: Any) -> None:
+            raise PubNubException(pn_error=PNERR_CONNECTION_ERROR, errormsg="network down")
+
+        h.pn.publish_impl = fail
+        held = threading.Event()
+        session.on_state_change(lambda state: held.wait(5) if state == "failed" else None)
+        session.send("hello")
+        wait_until(lambda: len(self._exchange_tries(h)) == 1)
+        # The terminal callback holds the release past the retry wait.
+        delivering = spawn(lambda: h.from_backend(state="failed", reason="route_lost"))
+        time.sleep(0.6)
+        try:
+            assert len(self._exchange_tries(h)) == 1
+        finally:
+            held.set()
+            delivering.result(2)
+
+    def test_settles_an_exchange_publish_failed_once_its_retries_run_out(
+        self, h: Harness, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(publish_retry, "PUBLISH_RETRY_S", (0.01,) * len(publish_retry.PUBLISH_RETRY_S))
+        session = h.open_ready()
+
+        def fail(_: Any) -> None:
+            raise PubNubException(pn_error=PNERR_CONNECTION_ERROR, errormsg="network down")
+
+        h.pn.publish_impl = fail
+        outcome = session.send("hello").wait_for_outcome(2)
+
+        assert (outcome.state, outcome.error) == ("failed", "publish_failed")
+        assert len(self._exchange_tries(h)) == len(publish_retry.PUBLISH_RETRY_S) + 1
+
     @pytest.mark.parametrize("code", ["policy_rejected", "policy_unavailable"])
     def test_settles_an_exchange_the_policy_gate_refuses_failed_with_its_code(
         self, h: Harness, code: str
@@ -1615,6 +1858,7 @@ class TestTransportFailures:
         outcome = session.send("hello").wait_for_outcome(1)
 
         assert (outcome.state, outcome.error) == ("failed", code)
+        assert len(self._exchange_tries(h)) == 1
         assert session.state == "ready"
 
 
@@ -2175,3 +2419,986 @@ class TestRecovery:
 
         assert not fetched_after_stall.is_set()
         assert len(h.pn.history_calls) == 1
+
+
+class TestListSessions:
+    ROW = {
+        "sessionId": "s1",
+        "agentId": "a1",
+        "agentName": "echo",
+        "orgId": None,
+        "state": "closed",
+        "reason": None,
+        "result": None,
+        "createdAt": "2026-12-01T00:00:00.000Z",
+        "endedAt": None,
+        "closeRequestedAt": None,
+        "idempotencyKey": "k1",
+    }
+
+    @staticmethod
+    def last_query(h: Harness) -> Dict[str, str]:
+        from urllib.parse import parse_qsl, urlsplit
+
+        return dict(parse_qsl(urlsplit(h.backend.requests[-1]["url"]).query))
+
+    def test_sends_a_bodyless_get_with_no_query_for_no_options(self, h: Harness) -> None:
+        h.backend.listing = lambda: (200, {"sessions": [self.ROW], "next": "c2"})
+
+        page = h.client().list_sessions()
+
+        request = h.backend.requests[-1]
+        assert (request["method"], request["url"], request["body"]) == ("GET", OPEN_URL, None)
+        assert request["headers"]["authorization"] == "Bearer consumer-jwt"
+        assert "content-type" not in request["headers"]
+        assert page.next == "c2"
+        assert page.sessions[0].session_id == "s1"
+        assert page.sessions[0].idempotency_key == "k1"
+        assert page.sessions[0].ended_at is None
+
+    def test_converts_every_field_of_a_row(self, h: Harness) -> None:
+        ended = {
+            **self.ROW,
+            "sessionId": "s2",
+            "agentId": "a2",
+            "agentName": "other",
+            "orgId": "org-9",
+            "state": "failed",
+            "reason": "route_lost",
+            "result": "partial",
+            "createdAt": "2026-12-02T00:00:00.000Z",
+            "endedAt": "2026-12-02T01:00:00.000Z",
+            "closeRequestedAt": "2026-12-02T00:59:00.000Z",
+            "idempotencyKey": None,
+        }
+        absent_key = {k: v for k, v in self.ROW.items() if k != "idempotencyKey"}
+        h.backend.listing = lambda: (200, {"sessions": [self.ROW, ended, absent_key], "next": None})
+
+        rows = h.client().list_sessions().sessions
+
+        assert rows == [
+            SessionListRow("s1", "a1", "echo", None, "closed", None, None,
+                           "2026-12-01T00:00:00.000Z", None, None, "k1"),
+            SessionListRow("s2", "a2", "other", "org-9", "failed", "route_lost", "partial",
+                           "2026-12-02T00:00:00.000Z", "2026-12-02T01:00:00.000Z",
+                           "2026-12-02T00:59:00.000Z", None),
+            SessionListRow("s1", "a1", "echo", None, "closed", None, None,
+                           "2026-12-01T00:00:00.000Z", None, None, None),
+        ]
+
+    def test_encodes_every_option(self, h: Harness) -> None:
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 2, tzinfo=timezone(timedelta(hours=2)))
+
+        h.client().list_sessions(
+            scope="provider",
+            state=["ready", "closing"],
+            agent_name="echo bot",
+            counterparty_org_id="org-1",
+            created_at_start=start,
+            created_at_end=end,
+            limit=25,
+            cursor="c1",
+        )
+
+        assert self.last_query(h) == {
+            "scope": "provider",
+            "state": "ready,closing",
+            "agentName": "echo bot",
+            "counterpartyOrgId": "org-1",
+            "createdAtStart": "2026-12-01T00:00:00.000Z",
+            "createdAtEnd": "2026-12-01T22:00:00.000Z",
+            "limit": "25",
+            "cursor": "c1",
+        }
+
+    def test_reads_a_naive_datetime_as_utc_and_passes_a_string_through(self, h: Harness) -> None:
+        h.client().list_sessions(
+            created_at_start=datetime(2026, 12, 1), created_at_end="2026-12-02T00:00:00.000Z"
+        )
+
+        assert self.last_query(h) == {
+            "createdAtStart": "2026-12-01T00:00:00.000Z",
+            "createdAtEnd": "2026-12-02T00:00:00.000Z",
+        }
+
+    def test_accepts_a_single_state(self, h: Harness) -> None:
+        h.client().list_sessions(state="failed")
+
+        assert self.last_query(h) == {"state": "failed"}
+
+    @pytest.mark.parametrize(
+        "options",
+        [{"scope": "all"}, {"state": "paused"}, {"limit": 0}, {"limit": 101}],
+    )
+    def test_refuses_an_option_the_backend_would_before_calling_it(
+        self, h: Harness, options: Dict[str, Any]
+    ) -> None:
+        client = h.client()
+
+        with pytest.raises(ValueError):
+            client.list_sessions(**options)
+
+        assert h.backend.requests == []
+
+    def test_raises_sessions_disabled_when_sessions_are_off(self, h: Harness) -> None:
+        h.backend.listing = lambda: (
+            404,
+            {"code": "SESSIONS_DISABLED", "error": "Sessions are not enabled"},
+        )
+
+        with pytest.raises(SessionsDisabledError):
+            h.client().list_sessions()
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"sessions": {}, "next": None},
+            {"sessions": [], "next": 5},
+            {"sessions": [{**ROW, "sessionId": ""}], "next": None},
+        ],
+    )
+    def test_refuses_an_invalid_page(self, h: Harness, body: Any) -> None:
+        h.backend.listing = lambda: (200, body)
+
+        with pytest.raises(ValueError, match="invalid"):
+            h.client().list_sessions()
+
+    def test_destroy_abandons_a_list_stalled_in_authentication(self, h: Harness) -> None:
+        release = threading.Event()
+        stalled = SimpleNamespace(
+            get_auth_header=lambda: None,
+            on_auth_failure=lambda: False,
+            ensure_ready=release.wait,
+        )
+        client = h.client(auth_provider=stalled)
+        listing: "Future[Any]" = spawn(client.list_sessions)
+        time.sleep(0.05)
+        assert not listing.done()
+
+        client.destroy()
+
+        assert getattr(error_of(listing), "code", None) == "session_canceled"
+        release.set()
+
+    def test_gives_up_on_a_list_the_backend_never_answers(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(client_module, "LIST_TIMEOUT_S", 0.1)
+        h.backend.listing = h.backend.hang()
+
+        with pytest.raises(TimeoutError, match="did not answer"):
+            h.client().list_sessions()
+
+    def test_refuses_a_list_on_a_destroyed_client(self, h: Harness) -> None:
+        client = h.client()
+        client.destroy()
+
+        with pytest.raises(SessionError) as err:
+            client.list_sessions()
+
+        assert err.value.code == "session_canceled"
+
+
+# -- BlocksClient.read_transcript / follow_transcript --------------------------------------
+
+READ_GRANT = {
+    "sessionId": "ses1",
+    "agentName": "echo-agent",
+    "sessionChannel": OPENED["sessionChannel"],
+    "pamToken": "read-token",
+    "ttlMinutes": 60,
+    "readerTransportUuid": "obs-1",
+    "consumerTransportUuid": "consumer-uuid",
+    "providerTransportUuid": "provider-uuid",
+    "backendTransportUuid": "backend-uuid",
+    "state": "ready",
+    "reason": None,
+    "createdAt": "2026-12-04T14:00:00.000Z",
+    "endedAt": None,
+}
+ENDED_GRANT = {
+    **READ_GRANT,
+    "state": "closed",
+    "reason": "consumer_closed",
+    "endedAt": "2026-12-04T14:05:00.000Z",
+}
+
+
+def grants(*answers: Dict[str, Any]) -> Callable[[], Answer]:
+    """One grant per mint, each under its own reader id; the last repeats."""
+    minted = [0]
+
+    def answer() -> Answer:
+        minted[0] += 1
+        grant = answers[min(minted[0], len(answers)) - 1]
+        return 200, {**grant, "readerTransportUuid": f"obs-{minted[0]}"}
+
+    return answer
+
+
+def creator_item(seq: int, **fields: Any) -> Any:
+    return history_item(seq, "consumer-uuid", **fields)
+
+
+class TestReadTranscript:
+    def test_mints_reads_history_as_the_reader_and_leaves_no_client_behind(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        h.backend.read_tokens = lambda: (200, ENDED_GRANT)
+        items = [
+            creator_item(1, type="exchange", exchangeId="e1", requestParts=[]),
+            history_item(2, type="exchange_outcome", exchangeId="e1", state="completed"),
+        ]
+
+        def reader(**kwargs: Any) -> FakePubNub:
+            fake = h._create_pubnub(**kwargs)
+            fake.history_impl = history_of(items)
+            return fake
+
+        monkeypatch.setattr(client_module, "create_pubnub_client", reader)
+        client = h.client()
+        transcript = client.read_transcript("ses1")
+
+        assert [r["url"] for r in h.backend.requests] == [READ_TOKEN_URL]
+        assert h.pn.user_id == "obs-1"
+        assert h.pn.tokens == ["read-token"]
+        assert h.pn.subscribes == []
+        assert h.pn.stops == 1
+        assert (transcript.state, transcript.reason) == ("closed", "consumer_closed")
+        assert [(t.exchange_id, t.outcome and t.outcome.state) for t in transcript.turns] == [
+            ("e1", "completed")
+        ]
+
+    def test_refuses_a_session_the_caller_may_not_read_opening_no_pubnub_client(
+        self, h: Harness
+    ) -> None:
+        from blocks_network import SessionNotFoundError
+
+        with pytest.raises(SessionNotFoundError):
+            h.client().read_transcript("ses1")
+        assert h.pubnubs == []
+
+    @pytest.mark.parametrize(
+        "grant",
+        [
+            {**ENDED_GRANT, "readerTransportUuid": None},
+            {**ENDED_GRANT, "state": "paused"},
+            {**ENDED_GRANT, "state": ["closed"]},
+            {**ENDED_GRANT, "sessionId": "other"},
+        ],
+        ids=[
+            "without its reader id",
+            "with an unknown state",
+            "with a state that is not a string",
+            "for another session",
+        ],
+    )
+    def test_refuses_an_invalid_grant_before_any_reader_uses_it(
+        self, h: Harness, grant: Dict[str, Any]
+    ) -> None:
+        h.backend.read_tokens = lambda: (200, grant)
+        with pytest.raises(ValueError, match="read-token"):
+            h.client().read_transcript("ses1")
+        assert h.pubnubs == []
+
+    def test_stops_the_reader_when_history_fails_and_the_next_read_starts_fresh(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        h.backend.read_tokens = grants(ENDED_GRANT)
+        failing = [True]
+
+        def reader(**kwargs: Any) -> FakePubNub:
+            fake = h._create_pubnub(**kwargs)
+            if failing.pop() if failing else False:
+
+                def down(_: Dict[str, Any]) -> List[Any]:
+                    raise RuntimeError("history down")
+
+                fake.history_impl = down
+            return fake
+
+        monkeypatch.setattr(client_module, "create_pubnub_client", reader)
+        client = h.client()
+
+        with pytest.raises(RuntimeError, match="history down"):
+            client.read_transcript("ses1")
+        failed = h.pn
+        assert failed.stops == 1
+
+        assert client.read_transcript("ses1").state == "closed"
+        assert h.pn is not failed
+        assert (h.pn.user_id, h.pn.stops) == ("obs-2", 1)
+
+    def test_gives_up_a_read_token_request_destroy_abandons_opening_no_reader(
+        self, h: Harness
+    ) -> None:
+        h.backend.read_tokens = h.backend.hang()
+        client = h.client()
+
+        reading = spawn(lambda: client.read_transcript("ses1"))
+        wait_until(lambda: any(r["url"] == READ_TOKEN_URL for r in h.backend.requests))
+        client.destroy()
+
+        err = error_of(reading)
+        assert isinstance(err, SessionError) and err.code == "session_canceled"
+        assert h.pubnubs == []
+
+
+class TestFollowTranscript:
+    @staticmethod
+    def follow(
+        h: Harness,
+        items: List[Any],
+        *grant_answers: Dict[str, Any],
+        on_error: Optional[Callable[[Exception], None]] = None,
+    ) -> Tuple[Any, List[Any]]:
+        h.backend.read_tokens = grants(*(grant_answers or (READ_GRANT,)))
+        h.history_items = items
+        updates: List[Any] = []
+        follow = h.client().follow_transcript("ses1", updates.append, on_error=on_error)
+        return follow, updates
+
+    @pytest.fixture(autouse=True)
+    def shared_history(self, h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Every reader serves the same channel History, which a test appends to."""
+        h.history_items = []
+
+        def reader(**kwargs: Any) -> FakePubNub:
+            fake = h._create_pubnub(**kwargs)
+            fake.history_impl = lambda params: history_of(h.history_items)(params)
+            return fake
+
+        monkeypatch.setattr(client_module, "create_pubnub_client", reader)
+
+    @staticmethod
+    def publish(h: Harness, item: Any) -> None:
+        """Into History, and live to the current reader."""
+        h.history_items.append(item)
+        h.pn.deliver(item.uuid, item.message, item.timetoken)
+
+    def test_reads_history_once_then_follows_live_from_the_newest_message_read(
+        self, h: Harness
+    ) -> None:
+        exchange = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        follow, updates = self.follow(h, [history_item(1, type="session_ready"), exchange])
+
+        assert [len(u.turns) for u in updates] == [1]
+        assert follow.transcript is updates[-1]
+        assert h.pn.subscribes == [[OPENED["sessionChannel"]]]
+        assert h.pn.subscribed_from == [h.pn.now]
+        assert len(h.pn.history_calls) == 1
+
+        self.publish(h, history_item(2, type="exchange_progress", exchangeId="e1", message="working"))
+
+        assert updates[-1].turns[0].progress == ["working"]
+        assert len(h.pn.history_calls) == 1
+
+    def test_subscribes_from_a_message_history_holds_newer_than_the_time_taken_before_it(
+        self, h: Harness
+    ) -> None:
+        """Published while History was read: the subscribe starts after it, not before."""
+        newer = SimpleNamespace(
+            timetoken=TT_BASE + 900,
+            uuid="provider-uuid",
+            message={"type": "session_ready", "sessionId": "ses1", "seq": 1},
+        )
+        self.follow(h, [newer])
+        assert h.pn.subscribed_from == [TT_BASE + 900]
+
+    def test_delivers_a_message_history_and_the_subscribe_both_hold_once(self, h: Harness) -> None:
+        ready = history_item(1, type="session_ready")
+        exchange = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        follow, updates = self.follow(h, [ready, exchange])
+
+        h.pn.deliver(exchange.uuid, exchange.message, exchange.timetoken)
+        h.pn.status("PNReconnectedCategory")
+        wait_until(lambda: len(h.pn.history_calls) == 2)
+        wait_until(
+            lambda: not any(t.name == "blocks-session-follow-catch-up" for t in threading.enumerate())
+        )
+
+        assert len(updates) == 1
+        assert [t.exchange_id for t in follow.transcript.turns] == ["e1"]
+
+    def test_catches_up_from_history_after_a_reconnect(self, h: Harness) -> None:
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+        missed = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        missed.timetoken = h.pn.now + 100
+        h.history_items.append(missed)
+
+        h.pn.status("PNReconnectedCategory")
+
+        wait_until(lambda: len(updates) == 2)
+        assert h.pn.history_calls[-1]["end"] == h.pn.now
+        assert [t.exchange_id for t in follow.transcript.turns] == ["e1"]
+
+    def test_on_an_end_reads_history_again_under_the_recorded_end_and_stops(
+        self, h: Harness
+    ) -> None:
+        recorded = {**READ_GRANT, "state": "failed", "reason": "route_lost", "endedAt": "2026-12-04T15:00:00.000Z"}
+        follow, updates = self.follow(
+            h,
+            [history_item(1, type="session_ready"), creator_item(1, type="exchange", exchangeId="e1", requestParts=[])],
+            READ_GRANT,
+            recorded,
+        )
+        live = h.pn
+
+        self.publish(h, history_item(2, type="session_end", state="failed", reason="instance_lost"))
+
+        wait_until(lambda: updates[-1].ended_at is not None)
+        assert (updates[-1].state, updates[-1].reason) == ("failed", "route_lost")
+        assert updates[-1].turns[0].outcome.error == "route_lost"
+        assert not live.active and live.stops == 1 and live.listeners == []
+        final_reader = h.pn
+        assert final_reader is not live and final_reader.subscribes == [] and final_reader.stops == 1
+        wait_until(lambda: not h.clients[0]._follows)
+
+    def test_an_ended_session_is_delivered_once_and_nothing_is_subscribed(self, h: Harness) -> None:
+        follow, updates = self.follow(
+            h, [creator_item(1, type="exchange", exchangeId="e1", requestParts=[])], ENDED_GRANT
+        )
+
+        assert [u.state for u in updates] == ["closed"]
+        assert follow.transcript.turns[0].outcome.state == "canceled"
+        assert h.pn.subscribes == [] and h.pn.stops == 1
+        assert not h.clients[0]._follows
+
+    def test_close_releases_the_reader_and_stops_updates(self, h: Harness) -> None:
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+        reader = h.pn
+
+        follow.close()
+        follow.close()
+        reader.deliver("consumer-uuid", creator_item(1, type="exchange", exchangeId="e1", requestParts=[]).message, TT_BASE + 9)
+
+        assert (reader.active, reader.listeners, reader.stops) == (set(), [], 1)
+        assert len(updates) == 1
+        h.scheduler.advance(60 * 60 * 1000)
+        assert [r["url"] for r in h.backend.requests].count(READ_TOKEN_URL) == 1
+
+    def test_destroy_closes_every_follow(self, h: Harness) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+        reader = h.pn
+
+        h.clients[0].destroy()
+
+        assert (reader.active, reader.stops) == (set(), 1)
+        with pytest.raises(SessionError, match="destroyed"):
+            h.clients[0].follow_transcript("ses1", lambda _: None)
+
+    def test_renews_the_read_token_at_80_percent_of_its_ttl_on_a_new_reader_from_the_cursor(
+        self, h: Harness
+    ) -> None:
+        exchange = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        self.follow(h, [exchange])
+        first = h.pn
+
+        h.scheduler.advance(60 * 60 * 1000 * 0.8 - 1)
+        assert len(h.pubnubs) == 1
+        h.scheduler.advance(1)
+
+        wait_until(lambda: len(h.pubnubs) == 2 and bool(h.pn.subscribes))
+        assert (h.pn.user_id, h.pn.subscribed_from) == ("obs-2", [first.now])
+        assert (first.active, first.stops) == (set(), 1)
+
+    def test_renews_at_once_on_access_denied(self, h: Harness) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+
+        wait_until(lambda: len(h.pubnubs) == 2 and bool(h.pn.subscribes))
+
+    def test_a_refused_renewal_stops_the_follow_and_calls_on_error_once(self, h: Harness) -> None:
+        errors: List[Exception] = []
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")], on_error=errors.append)
+        reader = h.pn
+        h.backend.read_tokens = lambda: (403, {"code": "SESSION_NOT_FOUND"})
+
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+
+        wait_until(lambda: bool(errors))
+        assert len(errors) == 1 and isinstance(errors[0], SessionError)
+        assert (reader.active, reader.stops) == (set(), 1)
+        wait_until(lambda: not h.clients[0]._follows)
+
+    def test_a_failed_renewal_in_transit_retries_after_the_minimum_backoff(
+        self, h: Harness
+    ) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+        answers: List[Answer] = [(503, {}), (200, {**READ_GRANT, "readerTransportUuid": "obs-2"})]
+        h.backend.read_tokens = lambda: answers.pop(0)
+
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+        wait_until(lambda: len(answers) == 1)
+        wait_until(
+            lambda: not any(t.name == "blocks-session-follow-renew" for t in threading.enumerate())
+        )
+        h.scheduler.advance(5000 - 1)
+        assert len(answers) == 1 and len(h.pubnubs) == 1
+
+        h.scheduler.advance(1)
+        wait_until(lambda: len(h.pubnubs) == 2 and bool(h.pn.subscribes))
+        assert h.pn.user_id == "obs-2"
+
+    def test_raises_as_read_transcript_does_and_leaves_nothing_running(self, h: Harness) -> None:
+        from blocks_network import SessionNotFoundError
+
+        h.backend.read_tokens = lambda: (404, {"code": "SESSION_NOT_FOUND"})
+        with pytest.raises(SessionNotFoundError):
+            h.client().follow_transcript("ses1", lambda _: None)
+        assert h.pubnubs == [] and not h.clients[0]._follows
+
+    @staticmethod
+    def mints(h: Harness) -> int:
+        return [r["url"] for r in h.backend.requests].count(READ_TOKEN_URL)
+
+    @staticmethod
+    def settled() -> None:
+        """No follow thread is still reading or minting."""
+        wait_until(
+            lambda: not any(
+                t.name.startswith("blocks-session-follow") or t.name == "blocks-session-history"
+                for t in threading.enumerate()
+            )
+        )
+
+    def test_reads_history_from_the_cursor_on_the_first_connect(self, h: Harness) -> None:
+        """Subscribe catch-up holds only PubNub's last 100 messages."""
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+        beyond = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        beyond.timetoken = h.pn.now + 100
+        h.history_items.append(beyond)
+
+        h.pn.connect()
+
+        wait_until(lambda: len(updates) == 2)
+        assert h.pn.history_calls[-1]["end"] == h.pn.now
+        assert [t.exchange_id for t in follow.transcript.turns] == ["e1"]
+
+    def test_a_failed_catch_up_keeps_its_boundary_and_retries_past_live_messages(
+        self, h: Harness
+    ) -> None:
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+        reader, boundary = h.pn, h.pn.now
+        missed = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        missed.timetoken = boundary + 100
+        failing = [True]
+
+        def history(params: Dict[str, Any]) -> List[Any]:
+            if failing and failing.pop():
+                raise RuntimeError("history down")
+            return history_of(h.history_items)(params)
+
+        reader.history_impl = history
+        h.history_items.append(missed)
+        reader.status("PNReconnectedCategory")
+        self.settled()
+        later = history_item(2, type="exchange_progress", exchangeId="e1", message="p3")
+        later.timetoken = boundary + 200
+        self.publish(h, later)
+
+        h.scheduler.advance(5000)
+
+        wait_until(lambda: [t.exchange_id for t in follow.transcript.turns] == ["e1"])
+        assert reader.history_calls[-1]["end"] == boundary
+        assert follow.transcript.turns[0].progress == ["p3"]
+
+    def test_the_end_is_delivered_once_after_a_full_reread_that_finds_what_live_missed(
+        self, h: Harness
+    ) -> None:
+        follow, updates = self.follow(
+            h, [history_item(1, type="session_ready")], READ_GRANT, ENDED_GRANT
+        )
+        missed = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        missed.timetoken = h.pn.now + 100
+        h.history_items.append(missed)
+        end = history_item(2, type="session_end", state="closed", reason="consumer_closed")
+        end.timetoken = h.pn.now + 200
+
+        self.publish(h, end)
+
+        wait_until(lambda: not h.clients[0]._follows)
+        assert [u.state for u in updates] == ["ready", "closed"]
+        assert [t.exchange_id for t in updates[-1].turns] == ["e1"]
+        assert h.pn.history_calls[-1].get("end") is None
+
+    def test_a_failed_final_reread_still_delivers_the_end_and_stops(self, h: Harness) -> None:
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+        h.backend.read_tokens = lambda: (503, {})
+
+        self.publish(h, history_item(2, type="session_end", state="closed", reason="consumer_closed"))
+
+        wait_until(lambda: not h.clients[0]._follows)
+        assert [u.state for u in updates] == ["ready", "closed"]
+
+    def test_a_renewal_whose_grant_carries_the_end_rereads_and_stops(self, h: Harness) -> None:
+        follow, updates = self.follow(
+            h, [history_item(1, type="session_ready")], READ_GRANT, ENDED_GRANT
+        )
+
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+
+        wait_until(lambda: not h.clients[0]._follows)
+        assert (updates[-1].state, updates[-1].ended_at) == ("closed", ENDED_GRANT["endedAt"])
+
+    def test_a_rate_limited_renewal_waits_for_retry_after_even_on_a_denial(
+        self, h: Harness
+    ) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+        answers: List[Any] = [
+            (429, {}, {"Retry-After": "60"}),
+            (200, {**READ_GRANT, "readerTransportUuid": "obs-2"}),
+        ]
+        h.backend.read_tokens = lambda: answers.pop(0)
+
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+        wait_until(lambda: len(answers) == 1)
+        self.settled()
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(60_000 - 1)
+        self.settled()
+        assert self.mints(h) == 2 and len(h.pubnubs) == 1
+
+        h.scheduler.advance(1)
+        wait_until(lambda: len(h.pubnubs) == 2 and bool(h.pn.subscribes))
+
+    def test_transit_failures_back_off_to_five_minutes_and_reset_after_a_success(
+        self, h: Harness
+    ) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+        h.backend.read_tokens = lambda: (503, {})
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+        waits = []
+        for _ in range(8):
+            wait_until(lambda: bool(self.mints(h)))
+            self.settled()
+            before = self.mints(h)
+            pending = [p for p in h.scheduler._pending if not p.canceled]
+            wait_ms = min(p.due_ms for p in pending) - h.scheduler.now_ms
+            waits.append(wait_ms / 1000)
+            h.scheduler.advance(wait_ms)
+            wait_until(lambda: self.mints(h) == before + 1)
+        assert waits == [5, 10, 20, 40, 80, 160, 300, 300]
+
+        self.settled()
+        h.backend.read_tokens = grants(READ_GRANT)
+        h.scheduler.advance(300_000)
+        wait_until(lambda: len(h.pubnubs) == 2 and bool(h.pn.subscribes))
+        h.backend.read_tokens = lambda: (503, {})
+        before = self.mints(h)
+        h.scheduler.advance(60 * 60 * 1000 * 0.8)
+        wait_until(lambda: self.mints(h) == before + 1)
+        self.settled()
+        h.scheduler.advance(5000)
+        wait_until(lambda: self.mints(h) == before + 2)
+
+    def test_repeated_denials_back_off_until_a_message_resets_them(self, h: Harness) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+        h.backend.read_tokens = grants({**READ_GRANT, "ttlMinutes": 1000})
+
+        def readers_after(ms: float, deny: bool = True) -> int:
+            if deny:
+                h.pn.status("PNAccessDeniedCategory")
+            h.scheduler.advance(ms)
+            self.settled()
+            return len(h.pubnubs)
+
+        assert readers_after(0) == 2
+        assert readers_after(5000 - 1) == 2
+        assert readers_after(1, deny=False) == 3
+        assert readers_after(10_000 - 1) == 3
+        assert readers_after(1, deny=False) == 4
+        h.pn.deliver("provider-uuid", {"type": "exchange_progress", "sessionId": "ses1", "seq": 9}, TT_BASE + 999)
+        assert readers_after(0) == 5
+
+    def test_a_pending_renewal_is_not_repeated_and_close_during_it_opens_no_reader(
+        self, h: Harness
+    ) -> None:
+        follow, _ = self.follow(h, [history_item(1, type="session_ready")])
+        answer, give = h.backend.deferred()
+        h.backend.read_tokens = answer
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+        wait_until(lambda: self.mints(h) == 2)
+
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(5000)
+        follow.close()
+        give((200, {**READ_GRANT, "readerTransportUuid": "obs-2"}))
+        self.settled()
+
+        assert self.mints(h) == 2
+        assert len(h.pubnubs) == 1
+
+    def test_subscribes_from_the_time_taken_before_history_not_after_it(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A message published after History is read must still reach the subscribe."""
+        h.backend.read_tokens = grants(READ_GRANT)
+        between = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+
+        def reader(**kwargs: Any) -> FakePubNub:
+            fake = h._create_pubnub(**kwargs)
+
+            def history(params: Dict[str, Any]) -> List[Any]:
+                served = history_of(h.history_items)(params)
+                between.timetoken = fake.now + 100
+                fake.now += 200
+                return served
+
+            fake.history_impl = history
+            return fake
+
+        monkeypatch.setattr(client_module, "create_pubnub_client", reader)
+        h.client().follow_transcript("ses1", lambda _: None)
+
+        assert h.pn.subscribed_from[0] < between.timetoken
+
+    def test_an_end_under_a_rate_limit_hold_rereads_with_the_grant_it_has(self, h: Harness) -> None:
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+        h.backend.read_tokens = lambda: (429, {}, {"Retry-After": "60"})
+        h.pn.status("PNAccessDeniedCategory")
+        h.scheduler.advance(0)
+        wait_until(lambda: self.mints(h) == 2)
+        self.settled()
+
+        self.publish(h, history_item(2, type="session_end", state="closed", reason="consumer_closed"))
+
+        wait_until(lambda: not h.clients[0]._follows)
+        assert self.mints(h) == 2
+        assert (updates[-1].state, h.pn.user_id) == ("closed", "obs-1")
+
+    def test_a_failing_catch_up_retries_from_5_s_doubling_to_5_minutes_and_resets_once_read(
+        self, h: Harness
+    ) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+        reader = h.pn
+        down = [True]
+
+        def history(params: Dict[str, Any]) -> List[Any]:
+            if down[0]:
+                raise RuntimeError("history down")
+            return history_of(h.history_items)(params)
+
+        def next_wait_s() -> float:
+            self.settled()
+            pending = [p for p in h.scheduler._pending if not p.canceled and p.due_ms - h.scheduler.now_ms < 600_000]
+            return (min(p.due_ms for p in pending) - h.scheduler.now_ms) / 1000
+
+        reader.history_impl = history
+        reader.status("PNReconnectedCategory")
+        waits = []
+        for _ in range(8):
+            wait = next_wait_s()
+            waits.append(wait)
+            h.scheduler.advance(wait * 1000)
+        assert waits == [5, 10, 20, 40, 80, 160, 300, 300]
+
+        assert next_wait_s() == 300
+        down[0] = False
+        h.scheduler.advance(300_000)
+        self.settled()
+        down[0] = True
+        reader.status("PNReconnectedCategory")
+        assert next_wait_s() == 5
+
+    def test_a_message_the_fold_drops_calls_no_update(self, h: Harness) -> None:
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+
+        h.pn.deliver("stranger-uuid", {"type": "exchange", "sessionId": "ses1", "seq": 1, "exchangeId": "x"}, TT_BASE + 900)
+        h.pn.deliver("provider-uuid", {"type": "session_ready", "sessionId": "ses1", "seq": 1}, TT_BASE + 901)
+
+        assert len(updates) == 1
+
+    def test_a_newer_failed_catch_up_keeps_the_boundary_an_older_successful_one_cannot_clear(
+        self, h: Harness
+    ) -> None:
+        follow, updates = self.follow(h, [history_item(1, type="session_ready")])
+        reader, boundary = h.pn, h.pn.now
+        missed = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        missed.timetoken = boundary + 100
+        older_may_answer = threading.Event()
+        calls: List[int] = []
+
+        def history(params: Dict[str, Any]) -> List[Any]:
+            calls.append(len(calls))
+            if len(calls) == 1:
+                older_may_answer.wait(2)
+                return []
+            if len(calls) == 2:
+                raise RuntimeError("history down")
+            return history_of(h.history_items)(params)
+
+        reader.history_impl = history
+        reader.status("PNReconnectedCategory")
+        wait_until(lambda: len(calls) == 1)
+        h.history_items.append(missed)
+        reader.status("PNReconnectedCategory")
+        wait_until(lambda: len(calls) == 2)
+        # A live message moves the cursor past the gap while the older read is out.
+        progress = history_item(2, type="exchange_progress", exchangeId="e1", message="p")
+        progress.timetoken = boundary + 200
+        self.publish(h, progress)
+        older_may_answer.set()
+        self.settled()
+        assert follow.transcript.turns == []
+
+        h.scheduler.advance(5000)
+
+        wait_until(lambda: [t.exchange_id for t in follow.transcript.turns] == ["e1"])
+        assert reader.history_calls[-1]["end"] == boundary
+
+    def test_updates_never_overlap_and_arrive_in_fold_order(self, h: Harness) -> None:
+        running, peak, seen = [0], [0], []
+        hold = threading.Event()
+        guard = threading.Lock()
+
+        def on_update(transcript: Any) -> None:
+            with guard:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            seen.append(len(transcript.turns))
+            if len(seen) == 2:
+                hold.wait(2)
+            with guard:
+                running[0] -= 1
+
+        h.backend.read_tokens = grants(READ_GRANT)
+        h.history_items = [history_item(1, type="session_ready")]
+        h.client().follow_transcript("ses1", on_update)
+        reader = h.pn
+        first = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        second = creator_item(2, type="exchange", exchangeId="e2", requestParts=[])
+        blocked = spawn(lambda: reader.deliver(first.uuid, first.message, TT_BASE + 900))
+        wait_until(lambda: len(seen) == 2)
+        racing = spawn(lambda: reader.deliver(second.uuid, second.message, TT_BASE + 901))
+        time.sleep(0.05)
+        assert len(seen) == 2
+        hold.set()
+        blocked.result(2)
+        racing.result(2)
+
+        assert peak[0] == 1
+        assert seen == [0, 1, 2]
+
+    def test_callbacks_on_two_follows_that_destroy_their_shared_client_at_once_do_not_deadlock(
+        self, h: Harness
+    ) -> None:
+        h.backend.read_tokens = grants(READ_GRANT)
+        h.history_items = [history_item(1, type="session_ready")]
+        client = h.client()
+        both = threading.Barrier(2, timeout=2)
+
+        def on_update(transcript: Any) -> None:
+            if transcript.turns:
+                both.wait()
+                client.destroy()
+
+        client.follow_transcript("ses1", on_update)
+        client.follow_transcript("ses1", on_update)
+        readers = h.pubnubs[-2:]
+        exchange = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        threads = [
+            spawn(lambda r=r: r.deliver(exchange.uuid, exchange.message, TT_BASE + 900))
+            for r in readers
+        ]
+
+        for thread in threads:
+            thread.result(timeout=3)
+        assert not client._follows
+        assert all(r.stops == 1 and not r.active for r in readers)
+
+    def test_destroy_during_the_first_history_read_delivers_nothing_and_subscribes_nothing(
+        self, h: Harness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        h.backend.read_tokens = grants(READ_GRANT)
+        reading, release = threading.Event(), threading.Event()
+
+        def reader(**kwargs: Any) -> FakePubNub:
+            fake = h._create_pubnub(**kwargs)
+
+            def history(params: Dict[str, Any]) -> List[Any]:
+                reading.set()
+                release.wait(2)
+                return [history_item(1, type="session_ready")]
+
+            fake.history_impl = history
+            return fake
+
+        monkeypatch.setattr(client_module, "create_pubnub_client", reader)
+        client = h.client()
+        updates: List[Any] = []
+        following = spawn(lambda: client.follow_transcript("ses1", updates.append))
+        reading.wait(2)
+
+        client.destroy()
+        release.set()
+
+        err = error_of(following)
+        assert isinstance(err, SessionError) and err.code == "session_canceled"
+        assert updates == []
+        assert h.pn.subscribes == [] and h.pn.stops == 1
+
+    def test_an_older_failed_catch_up_arms_no_retry_once_a_newer_one_has_landed(
+        self, h: Harness
+    ) -> None:
+        self.follow(h, [history_item(1, type="session_ready")])
+        reader = h.pn
+        older_may_fail = threading.Event()
+        calls: List[int] = []
+
+        def history(params: Dict[str, Any]) -> List[Any]:
+            calls.append(len(calls))
+            if len(calls) == 1:
+                older_may_fail.wait(2)
+                raise RuntimeError("history down")
+            return history_of(h.history_items)(params)
+
+        reader.history_impl = history
+        reader.status("PNReconnectedCategory")
+        wait_until(lambda: len(calls) == 1)
+        reader.status("PNReconnectedCategory")
+        wait_until(lambda: len(calls) == 2)
+        older_may_fail.set()
+        self.settled()
+
+        h.scheduler.advance(TOKEN_RETRY_S_CAP_MS)
+        self.settled()
+        assert len(calls) == 2
+
+    def test_an_update_queued_behind_a_running_callback_never_runs_once_the_follow_closes(
+        self, h: Harness
+    ) -> None:
+        seen: List[int] = []
+        hold = threading.Event()
+
+        def on_update(transcript: Any) -> None:
+            seen.append(len(transcript.turns))
+            if len(seen) == 2:
+                hold.wait(2)
+
+        h.backend.read_tokens = grants(READ_GRANT)
+        h.history_items = [history_item(1, type="session_ready")]
+        follow = h.client().follow_transcript("ses1", on_update)
+        reader = h.pn
+        first = creator_item(1, type="exchange", exchangeId="e1", requestParts=[])
+        second = creator_item(2, type="exchange", exchangeId="e2", requestParts=[])
+        running = spawn(lambda: reader.deliver(first.uuid, first.message, TT_BASE + 900))
+        wait_until(lambda: len(seen) == 2)
+        queued = spawn(lambda: reader.deliver(second.uuid, second.message, TT_BASE + 901))
+        time.sleep(0.05)
+
+        follow.close()
+        hold.set()
+        running.result(2)
+        queued.result(2)
+
+        assert seen == [0, 1]

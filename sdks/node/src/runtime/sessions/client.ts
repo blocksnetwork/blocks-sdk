@@ -4,6 +4,7 @@ import { ConsumerAuth, type TokenEndpointConfig, type TokenResult } from '../con
 import { resolveConsumerEndpoints, type BillingMode } from '../consumer-endpoints.js';
 import { createLogger } from '../logger.js';
 import { createPubNubClient } from '../pubnub-client.js';
+import { publishWithRetry } from './publish-retry.js';
 import {
   ClientSession,
   readyDeadline,
@@ -17,12 +18,14 @@ import {
   type SessionInput,
 } from './session.js';
 import { SESSION_ALREADY_OPEN, SessionAgentBusyError, SessionError } from './session-errors.js';
-import { succeedsWithin } from './deadlines.js';
+import { succeedsWithin, withinDeadline } from './deadlines.js';
 import { sendManagedClosedBeacon } from './managed-retry.js';
 import { type OpenedSession, SessionHttp, type SessionParent } from './session-http.js';
 import type { ExchangeSessions } from './provider-types.js';
 import { fetchSessionHistory } from './session-history.js';
+import type { ListSessionsOptions, SessionListPage } from './session-list.js';
 import { buildTranscript, type SessionTranscript } from './transcript.js';
+import { type FollowTranscriptOptions, type TranscriptFollow, TranscriptFollower } from './transcript-follow.js';
 
 const logger = createLogger('BlocksClient');
 const CREATE = 'BlocksClient.create()';
@@ -90,6 +93,7 @@ interface KeyHold {
   onAbandoned(settled: Promise<unknown>): void;
 }
 
+const LIST_TIMEOUT_MS = 30_000;
 const OPEN_BUSY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000];
 
 /**
@@ -109,6 +113,7 @@ export class BlocksClient {
    * open under it would join the same session as another holder.
    */
   private readonly keysHeld = new Set<string>();
+  private readonly follows = new Set<TranscriptFollower>();
 
   private constructor(private readonly config: BlocksClientConfig) {}
 
@@ -207,6 +212,89 @@ export class BlocksClient {
     }
   }
 
+  /**
+   * Follows a session as its reader: reads the transcript as {@link readTranscript} does, then
+   * subscribes from the newest message read and calls `onUpdate` with the whole transcript again
+   * on every message the read keeps. `onUpdate` receives the first transcript before the promise
+   * resolves. Once the session ends, its History is read once more, the transcript in its terminal
+   * `state` is delivered once, and the follow stops by itself; `endedAt` is present only when the
+   * service has recorded the end by then. An ended session is delivered once and nothing is subscribed. The read token is renewed before it
+   * expires. The promise rejects as `readTranscript` does; after it resolves, a refused renewal
+   * stops the follow and calls `onError` once. `close()` or `destroy()` stops it.
+   *
+   * @experimental Part of the sessions preview; see {@link Session}.
+   */
+  async followTranscript(
+    sessionId: string,
+    onUpdate: (transcript: SessionTranscript) => void,
+    options: FollowTranscriptOptions = {},
+  ): Promise<TranscriptFollow> {
+    if (this.destroyed) throw destroyedError();
+    const follower: TranscriptFollower = new TranscriptFollower(
+      {
+        mint: (signal) => this.config.http.readToken(sessionId, signal),
+        reader: (grant) => {
+          const pubnub = createPubNubClient({
+            subscribeKey: this.config.subscribeKey,
+            publishKey: this.config.publishKey,
+            userId: grant.readerTransportUuid,
+          });
+          pubnub.setToken(grant.pamToken);
+          return pubnub;
+        },
+      },
+      onUpdate,
+      options,
+      () => {
+        this.follows.delete(follower);
+        options.signal?.removeEventListener('abort', abort);
+      },
+    );
+    const { signal } = options;
+    if (signal?.aborted) throw signal.reason;
+    const abort = () => follower.close();
+    signal?.addEventListener('abort', abort, { once: true });
+    this.follows.add(follower);
+    try {
+      await follower.start();
+    } catch (err) {
+      follower.close();
+      if (signal?.aborted) throw signal.reason;
+      throw this.destroyed ? destroyedError() : err;
+    }
+    return follower;
+  }
+
+  /**
+   * The caller's sessions, newest first, one page at a time: pass the returned `next` as `cursor`
+   * for the following page. In `owned` scope each row carries the open's `idempotencyKey`, so a
+   * page that reloads can reopen a session it started. Refused with `SessionsDisabledError` when
+   * sessions are off for the deployment or the caller's org.
+   *
+   * @experimental Part of the sessions preview; see {@link Session}.
+   */
+  async listSessions(options: ListSessionsOptions = {}): Promise<SessionListPage> {
+    if (this.destroyed) throw destroyedError();
+    const listing = new AbortController();
+    this.pendingOpens.add(listing);
+    // The signal reaches fetch only; auth preparation or a refresh after a 401 can still hang.
+    const cancelled = new Promise<never>((_, reject) =>
+      listing.signal.addEventListener('abort', () => reject(listing.signal.reason)),
+    );
+    try {
+      return await withinDeadline(
+        Promise.race([this.config.http.listSessions(options, listing.signal), cancelled]),
+        LIST_TIMEOUT_MS,
+        'session list',
+        (err) => listing.abort(err),
+      );
+    } catch (err) {
+      throw this.destroyed && listing.signal.aborted ? destroyedError() : err;
+    } finally {
+      this.pendingOpens.delete(listing);
+    }
+  }
+
   /** Resolves once the session is ready, or rejects with the refusal or terminal error. */
   async openSession(agentName: string, options: OpenSessionOptions = {}): Promise<Session> {
     const { session } = await this.open(agentName, options);
@@ -232,6 +320,7 @@ export class BlocksClient {
   destroy(): void {
     this.destroyed = true;
     for (const request of this.pendingOpens) request.abort();
+    for (const follow of [...this.follows]) follow.close();
     for (const session of this.sessions) {
       session.close().catch((err: unknown) => {
         logger('warn', 'session close on destroy failed', { error: String(err) });
@@ -373,18 +462,21 @@ export class BlocksClient {
     pubnub.setToken(opened.pamToken);
     const { sessionId, sessionChannel } = opened;
     try {
-      await pubnub.publish({
-        channel: sessionChannel,
-        message: {
-          type: 'session_close',
-          protocolVersion: CURRENT_PROTOCOL_VERSION,
-          sessionId,
-          seq: 1,
-          ts: Date.now(),
-        },
-        storeInHistory: true,
-        meta: { sessionId, protocolVersion: CURRENT_PROTOCOL_VERSION },
-      });
+      const message = {
+        type: 'session_close',
+        protocolVersion: CURRENT_PROTOCOL_VERSION,
+        sessionId,
+        seq: 1,
+        ts: Date.now(),
+      };
+      await publishWithRetry(() =>
+        pubnub.publish({
+          channel: sessionChannel,
+          message,
+          storeInHistory: true,
+          meta: { sessionId, protocolVersion: CURRENT_PROTOCOL_VERSION },
+        }),
+      );
     } finally {
       pubnub.destroy();
     }

@@ -1,3 +1,10 @@
+import {
+  AUTH_REQUIRED_CODE,
+  type AuthRequiredDetails,
+  RelayedAuthRequiredError,
+  relayableAuthRequiredDetails,
+} from '../auth-required-terminal.js';
+
 /**
  * Base class of every session error; `code` is the backend or channel error code.
  *
@@ -107,6 +114,63 @@ export class SessionStreamError extends SessionError {
   }
 }
 
+/**
+ * The open needs the opener to connect or approve an integration: open `connectUrl` for them, then open again.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
+export class SessionAuthRequiredError extends SessionError {
+  constructor(
+    message: string | undefined,
+    readonly integration: string,
+    readonly reason: string,
+    readonly connectUrl: string,
+  ) {
+    super(AUTH_REQUIRED_CODE, message ?? `Integration connection required: ${integration}`);
+    // Set, not derived: a provider relays it by name, and the minified build renames classes.
+    this.name = 'SessionAuthRequiredError';
+  }
+}
+
+export const AUTH_REQUIRED_OUTCOME_ERROR = 'auth_required';
+
+export function authRequiredDetailsOfOutcome(message: object): AuthRequiredDetails | undefined {
+  const { state, error, details } = message as { state?: unknown; error?: unknown; details?: unknown };
+  if (state !== 'failed' || error !== AUTH_REQUIRED_OUTCOME_ERROR) return undefined;
+  return relayableAuthRequiredDetails(details) ?? undefined;
+}
+
+/**
+ * The refusal an `auth_required` outcome carries, else null: relayed, as a task's is, so check `connectUrl` before opening it.
+ *
+ * @experimental Part of the sessions preview; see {@link Session}.
+ */
+export function authRequiredFromOutcome(outcome: {
+  state: string;
+  error?: string;
+  details?: unknown;
+}): RelayedAuthRequiredError | null {
+  const details = authRequiredDetailsOfOutcome(outcome);
+  return details
+    ? new RelayedAuthRequiredError(
+        `Integration connection required: ${details.integration}`,
+        details.integration,
+        details.reason,
+        details.connectUrl,
+      )
+    : null;
+}
+
+/** The task path's rule for a backend refusal (`tryMapAuthRequired`, rpc-client.ts): all three fields are strings. */
+function authRequiredFrom(message: string | undefined, details: unknown): SessionError | null {
+  if (!details || typeof details !== 'object') return null;
+  const { integration, reason, connectUrl } = details as Record<string, unknown>;
+  if (typeof integration !== 'string' || typeof reason !== 'string' || typeof connectUrl !== 'string') {
+    return null;
+  }
+  return new SessionAuthRequiredError(message, integration, reason, connectUrl);
+}
+
 export const MANAGED_ERROR_CODES = {
   notManaged: 'SESSION_NOT_MANAGED',
   busy: 'SESSION_BUSY',
@@ -140,8 +204,14 @@ const HTTP_ERRORS = new Map<string, (message?: string) => SessionError>([
   ),
 ]);
 
-/** Maps a session endpoint's `{ code, error }` refusal to its typed error, or null when the code is not a session code. */
-export function sessionErrorFromResponse(code: unknown, message: unknown): SessionError | null {
+/** Maps a session endpoint's `{ code, error, details }` refusal to its typed error, or null when the code is not a session code. */
+export function sessionErrorFromResponse(
+  code: unknown,
+  message: unknown,
+  details?: unknown,
+): SessionError | null {
+  const text = typeof message === 'string' ? message : undefined;
+  if (code === AUTH_REQUIRED_CODE) return authRequiredFrom(text, details);
   const build = typeof code === 'string' ? HTTP_ERRORS.get(code) : undefined;
-  return build ? build(typeof message === 'string' ? message : undefined) : null;
+  return build ? build(text) : null;
 }

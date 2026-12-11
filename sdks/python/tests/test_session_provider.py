@@ -4,13 +4,16 @@ messages, and each session's PubNub client is faked. Node mirror: tests/session-
 from __future__ import annotations
 
 import base64
+import copy
 import contextlib
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
 from blocks_network._session.consumer_receiver import GAP_RECOVERY_DELAY_S
+from blocks_network._session.errors import SessionAuthRequiredError
 from blocks_network._session.instance_sessions import (
     HISTORY_RETRY_S,
     SESSION_CONNECT_TIMEOUT_S,
@@ -26,9 +29,14 @@ from blocks_network._session.provider_session import spawn_daemon as real_spawn_
 from blocks_network._session.provider_types import SessionHandlers
 from blocks_network._session.session_limits import SESSION_LIFETIME_S, SessionLimits
 from blocks_network.config import ARTIFACT_INLINE_LIMIT_BYTES
+from blocks_network.connections import ConnectionRequiredError
 from blocks_network.protocol_version import CURRENT_PROTOCOL_VERSION
 
-from tests.policy_refusal import PubNubRefusal, policy_refusal
+from pubnub.errors import PNERR_SERVER_ERROR
+from pubnub.exceptions import PubNubException
+
+from blocks_network._session import publish_retry
+from tests.policy_refusal import policy_refusal
 from tests.session_provider_fakes import (
     BACKEND_ID,
     CREATOR_ID,
@@ -272,6 +280,38 @@ def test_publishes_failed_handler_error_when_the_handler_raises(start) -> None:
     h = start(on_exchange)
     h.open(exchangeId="ex1", requestParts=[])
     wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "handler_error")])
+
+
+_CONNECT_URL = "https://app.example/connect/o/salesforce?agent=crm"
+
+
+@pytest.mark.parametrize(
+    ("raised", "error"),
+    [
+        (ConnectionRequiredError("salesforce", "not_connected", _CONNECT_URL), "auth_required"),
+        (SessionAuthRequiredError(None, "salesforce", "not_connected", _CONNECT_URL), "auth_required"),
+        (ConnectionRequiredError("salesforce", "not_connected", "javascript:alert(1)"), "handler_error"),
+    ],
+    ids=["a token refused mid-session", "a refused child open", "a refusal whose link is not http(s)"],
+)
+def test_publishes_the_user_must_connect_outcome_only_when_it_passes_the_relay_check(
+    start, raised: Exception, error: str
+) -> None:
+    def on_exchange(*_):
+        raise raised
+
+    h = start(on_exchange)
+    h.open(exchangeId="ex1", requestParts=[])
+    wait_for(lambda: h.client.outcomes() == [("ex1", "failed", error)])
+    (outcome,) = h.client.of_type("exchange_outcome")
+    if error == "auth_required":
+        assert outcome["details"] == {
+            "integration": "salesforce",
+            "reason": "not_connected",
+            "connectUrl": _CONNECT_URL,
+        }
+    else:
+        assert "details" not in outcome
 
 
 def test_answers_an_exchange_beyond_the_pending_bound_with_backpressure(start) -> None:
@@ -599,6 +639,20 @@ def test_defaults_a_mid_exchange_artifact_mime_type(start) -> None:
     assert ref["mimeType"] == "application/octet-stream"
 
 
+#: Tries per publish before it fails: the first and one per retry wait.
+PUBLISH_TRIES = len(publish_retry.PUBLISH_RETRY_S) + 1
+
+
+def unavailable() -> PubNubException:
+    return PubNubException(pn_error=PNERR_SERVER_ERROR, errormsg="publish 503", status_code=503)
+
+
+@pytest.fixture
+def fast_publish_retry(monkeypatch):
+    monkeypatch.setattr(publish_retry, "PUBLISH_RETRY_S", (0.01,) * len(publish_retry.PUBLISH_RETRY_S))
+
+
+@pytest.mark.usefixtures("fast_publish_retry")
 class TestWhenAPublishFails:
     @staticmethod
     def _failing(client: PublishLog, message_type: str, times: int) -> None:
@@ -607,30 +661,35 @@ class TestWhenAPublishFails:
         def fail(message):
             if message["type"] == message_type and left[0] > 0:
                 left[0] -= 1
-                raise RuntimeError("publish 503")
+                raise unavailable()
 
         client.before_publish = fail
+
+    @staticmethod
+    def _attempts(client: PublishLog, message_type: str) -> int:
+        return len([m for m in client.publish_attempts if m["type"] == message_type])
 
     @staticmethod
     def _reply(*_: Any) -> Dict[str, Any]:
         return {"artifacts": [{"data": "hi", "mimeType": "text/plain"}]}
 
-    def test_retries_once_and_still_delivers(self, start) -> None:
+    def test_retries_on_its_schedule_and_delivers_once(self, start) -> None:
         h = start(self._reply)
-        self._failing(h.client, "exchange_artifact", 1)
+        self._failing(h.client, "exchange_artifact", PUBLISH_TRIES - 1)
         h.open(exchangeId="ex1", requestParts=[])
         wait_for(lambda: h.client.outcomes() == [("ex1", "completed", None)])
+        assert self._attempts(h.client, "exchange_artifact") == PUBLISH_TRIES
         assert len(h.client.of_type("exchange_artifact")) == 1
 
     def test_fails_the_exchange_when_its_artifact_cannot_be_published(self, start) -> None:
         h = start(self._reply)
-        self._failing(h.client, "exchange_artifact", 2)
+        self._failing(h.client, "exchange_artifact", PUBLISH_TRIES)
         h.open(exchangeId="ex1", requestParts=[])
         wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "handler_error")])
 
     def test_fails_the_session_when_an_outcome_cannot_be_published(self, start) -> None:
         h = start()
-        self._failing(h.client, "exchange_outcome", 2)
+        self._failing(h.client, "exchange_outcome", PUBLISH_TRIES)
         h.open(exchangeId="ex1", requestParts=[])
         wait_for(lambda: h.client.ends("failed"))
         assert h.client.ends("failed")[0]["reason"] == "provider_error"
@@ -638,11 +697,33 @@ class TestWhenAPublishFails:
     def test_fails_the_session_when_session_ready_cannot_be_published(self, start) -> None:
         handled: List[Any] = []
         h = start(lambda *args: handled.append(args))
-        self._failing(h.client, "session_ready", 2)
+        self._failing(h.client, "session_ready", PUBLISH_TRIES)
         h.open(exchangeId="ex1", requestParts=[])
         wait_for(lambda: h.client.ends("failed"))
         assert h.client.ends("failed")[0]["reason"] == "provider_error"
         assert handled == []
+
+
+def test_retries_a_publish_after_half_a_second_one_second_and_two_with_the_same_message(start) -> None:
+    h = start(lambda *_: {"artifacts": [{"data": "hi", "mimeType": "text/plain"}]})
+    tries: List[Any] = []
+
+    def fail_three_times(message: Dict[str, Any]) -> None:
+        if message["type"] == "exchange_artifact":
+            tries.append((time.monotonic(), copy.deepcopy(message)))
+            if len(tries) <= 3:
+                raise unavailable()
+
+    h.client.before_publish = fail_three_times
+    h.open(exchangeId="ex1", requestParts=[])
+    wait_for(lambda: h.client.outcomes() == [("ex1", "completed", None)], timeout=8)
+
+    gaps = [later[0] - earlier[0] for earlier, later in zip(tries, tries[1:])]
+    assert len(tries) == 4
+    assert 0.45 <= gaps[0] < 0.9
+    assert 0.95 <= gaps[1] < 1.5
+    assert 1.95 <= gaps[2] < 2.6
+    assert all(message == tries[0][1] for _, message in tries)
 
 
 class TestWhenThePolicyGateRefusesAnAnswer:
@@ -757,18 +838,20 @@ class TestWhenThePolicyGateRefusesAnAnswer:
         wait_for(lambda: h.client.ends("closed"))
         assert h.client.ends("closed")[0]["result"] == "failed"
 
-    def test_treats_a_403_without_the_marker_as_an_ordinary_failure_retried(self, start) -> None:
+    def test_treats_a_403_without_the_marker_as_an_ordinary_failure_not_retried(self, start) -> None:
         h = start(lambda *_: {"artifacts": [{"data": "hi", "mimeType": "text/plain"}]})
         left = [1]
 
         def refuse_once(message):
             if message["type"] == "exchange_artifact" and left[0] > 0:
                 left[0] -= 1
-                raise PubNubRefusal({"message": "Forbidden", "status": 403})
+                raise PubNubException(errormsg="Forbidden", status_code=403)
 
         h.client.before_publish = refuse_once
         h.open(exchangeId="ex1", requestParts=[])
-        wait_for(lambda: h.client.outcomes() == [("ex1", "completed", None)])
+        wait_for(lambda: h.client.outcomes() == [("ex1", "failed", "handler_error")])
+        attempts = [m for m in h.client.publish_attempts if m["type"] == "exchange_artifact"]
+        assert len(attempts) == 1
 
 
 def test_defers_a_close_that_arrives_during_on_session_open_until_it_returns(start) -> None:
@@ -1451,27 +1534,41 @@ def test_retries_a_session_end_that_cannot_be_published_then_ends(start, monkeyp
     wait_for(lambda: h.session_client().closed)
 
 
+@pytest.mark.parametrize(
+    "waiting_in, publish_waits_s, end_wait_s, tries_before",
+    [
+        ("a publish retry", (0.3,), 0.01, 1),
+        ("the end retry", (0.01, 0.01, 0.01), 30.0, 4),
+    ],
+)
 def test_stops_retrying_an_unsent_session_end_once_the_backend_ends_the_session(
-    start, monkeypatch
+    start, monkeypatch, waiting_in, publish_waits_s, end_wait_s, tries_before
 ) -> None:
     from blocks_network._session import provider_session
 
-    monkeypatch.setattr(provider_session, "END_RETRY_MIN_S", 30.0)
+    monkeypatch.setattr(publish_retry, "PUBLISH_RETRY_S", publish_waits_s)
+    monkeypatch.setattr(provider_session, "END_RETRY_MIN_S", end_wait_s)
     h = start()
     h.open()
     h.ready()
 
     def fail_ends(message):
         if message["type"] == "session_end":
-            raise RuntimeError("publish 503")
+            raise unavailable()
 
     h.client.before_publish = fail_ends
     h.deliver(from_consumer(SESSION, 1, "session_close"))
-    wait_for(lambda: len([m for m in h.client.publish_attempts if m["type"] == "session_end"]) == 2)
+    def end_tries() -> int:
+        return len([m for m in h.client.publish_attempts if m["type"] == "session_end"])
+
+    wait_for(lambda: end_tries() == tries_before)
 
     h.backend_end("closed", "consumer_closed")
 
     wait_for(lambda: h.session_client().closed, timeout=2)
+    # Past the wait the end was in: no try follows the backend's ending.
+    time.sleep(0.5)
+    assert end_tries() == tries_before
 
 
 def test_honours_a_close_the_creator_published_before_the_channel_was_subscribed(start) -> None:

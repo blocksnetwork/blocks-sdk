@@ -7,10 +7,14 @@ import re
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
+from ._session.errors import SessionAuthRequiredError
 from .connections import AUTH_REQUIRED_CODE, ConnectionRequiredError, parse_auth_required_details
 from .rpc_client import AuthRequiredError
 
 _DEFAULT_MESSAGE = "Integration connection required"
+
+AUTH_REQUIRED_OUTCOME_ERROR = "auth_required"
+
 
 # A relayed refusal is copied into each caller's own terminal, so a called agent must not be able to size it.
 _MAX_FIELD_LENGTH = 128
@@ -53,15 +57,54 @@ def _message_of(text: Any) -> str:
     return text[:_MAX_MESSAGE_LENGTH] if isinstance(text, str) and text else _DEFAULT_MESSAGE
 
 
+_RELAYED_ERRORS = (AuthRequiredError, ConnectionRequiredError, RelayedAuthRequiredError)
+# Sessions only: task terminals keep the set above.
+_SESSION_RELAYED_ERRORS = (*_RELAYED_ERRORS, SessionAuthRequiredError)
+
+
+def _relayed_details(exc: BaseException, relayed: Tuple[type, ...]) -> Optional[Dict[str, str]]:
+    if not isinstance(exc, relayed):
+        return None
+    details = {"integration": exc.integration, "reason": exc.reason, "connectUrl": exc.connect_url}
+    return details if _relayable_details(details) is not None else None
+
+
+def exchange_auth_required_details(exc: BaseException) -> Optional[Dict[str, str]]:
+    return _relayed_details(exc, _SESSION_RELAYED_ERRORS)
+
+
 def auth_required_terminal_fields(exc: BaseException) -> Dict[str, Any]:
     """The terminal fields for a handler error that asks the user to connect or approve, or ``{}`` for any other."""
-    if not isinstance(exc, (AuthRequiredError, ConnectionRequiredError, RelayedAuthRequiredError)):
-        return {}
-    details = {"integration": exc.integration, "reason": exc.reason, "connectUrl": exc.connect_url}
-    if _relayable_details(details) is None:
+    details = _relayed_details(exc, _RELAYED_ERRORS)
+    if details is None:
         return {}
     message = exc.rpc_message if isinstance(exc, AuthRequiredError) else str(exc)
     return {"error": _message_of(message), "errorCode": AUTH_REQUIRED_CODE, "errorDetails": details}
+
+
+def auth_required_details_of_outcome(message: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    if message.get("state") != "failed" or message.get("error") != AUTH_REQUIRED_OUTCOME_ERROR:
+        return None
+    fields = _relayable_details(message.get("details"))
+    if fields is None:
+        return None
+    integration, reason, connect_url = fields
+    return {"integration": integration, "reason": reason, "connectUrl": connect_url}
+
+
+def auth_required_from_outcome(outcome: Any) -> Optional[RelayedAuthRequiredError]:
+    """The refusal an ``auth_required`` outcome carries, else ``None``: relayed, so check ``connect_url`` first.
+
+    .. warning:: Experimental: sessions are a preview and may change before general availability.
+    """
+    details = auth_required_details_of_outcome(
+        {"state": outcome.state, "error": outcome.error, "details": outcome.details}
+    )
+    if details is None:
+        return None
+    return RelayedAuthRequiredError(
+        _message_of(None), details["integration"], details["reason"], details["connectUrl"]
+    )
 
 
 def auth_required_from_terminal(event: Any) -> Optional[RelayedAuthRequiredError]:

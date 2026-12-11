@@ -2,8 +2,10 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type PubNub from 'pubnub';
 import { DEFAULTS } from '../src/defaults.js';
-import { unavailableConnectionsClient } from '../src/runtime/connections.js';
+import { ConnectionRequiredError, unavailableConnectionsClient } from '../src/runtime/connections.js';
+import { SessionAuthRequiredError } from '../src/runtime/sessions/session-errors.js';
 import { CURRENT_PROTOCOL_VERSION } from '../src/runtime/protocol-version.js';
+import { PUBLISH_RETRY_MS } from '../src/runtime/sessions/publish-retry.js';
 import {
   InstanceSessions,
   type InstanceSessionsOptions,
@@ -110,11 +112,20 @@ const backendEnd = (state: string, reason: string, sessionId = SESSION) => ({
   ts: 0,
 });
 
+/** Tries per publish before it fails: the first and one per retry wait. */
+const PUBLISH_TRIES = PUBLISH_RETRY_MS.length + 1;
+const RETRY_SPAN_MS = PUBLISH_RETRY_MS.reduce((total, ms) => total + ms, 0);
+
+const unavailable = () =>
+  Object.assign(new Error('publish 503'), {
+    status: { statusCode: 503, category: 'PNServerErrorCategory', errorData: {} },
+  });
+
 const failing = (client: FakeRouteClient, type: string, times: number) => {
   let left = times;
   const publish = client.publish.getMockImplementation()!;
   client.publish.mockImplementation(async (params) => {
-    if (params.message.type === type && left-- > 0) throw new Error('publish 503');
+    if (params.message.type === type && left-- > 0) throw unavailable();
     return publish(params);
   });
 };
@@ -300,6 +311,27 @@ describe('session provider runtime', () => {
     });
     open({ exchangeId: 'ex1', requestParts: [] });
     await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex1', 'failed', 'handler_error']]));
+  });
+
+  const CONNECT_URL = 'https://app.example/connect/o/salesforce?agent=crm';
+  it.each([
+    ['a token refused mid-session', new ConnectionRequiredError('salesforce', 'not_connected', CONNECT_URL), 'auth_required'],
+    ['a refused child open', new SessionAuthRequiredError(undefined, 'salesforce', 'not_connected', CONNECT_URL), 'auth_required'],
+    ['a refusal whose link is not http(s)', new ConnectionRequiredError('salesforce', 'not_connected', 'javascript:alert(1)'), 'handler_error'],
+  ])('publishes the user-must-connect outcome for %s only when it passes the relay check', async (_name, thrown, error) => {
+    const { client, open } = await startRuntime({
+      onExchange: () => {
+        throw thrown;
+      },
+    });
+    open({ exchangeId: 'ex1', requestParts: [] });
+    await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex1', 'failed', error]]));
+    const [outcome] = client().ofType('exchange_outcome');
+    if (error === 'auth_required') {
+      expect(outcome.details).toEqual({ integration: 'salesforce', reason: 'not_connected', connectUrl: CONNECT_URL });
+    } else {
+      expect(outcome).not.toHaveProperty('details');
+    }
   });
 
   it('answers an exchange beyond the pending bound with session_backpressure, without the handler', async () => {
@@ -986,7 +1018,7 @@ describe('session provider runtime', () => {
       expect(closes(client())[0]).toMatchObject({ result: 'failed' });
     });
 
-    it('treats a 403 without the marker as an ordinary failure, retried', async () => {
+    it('treats a 403 without the marker as an ordinary failure, not retried', async () => {
       const { client, open } = await startRuntime({
         onExchange: () => ({ artifacts: [{ data: 'hi', mimeType: 'text/plain' }] }),
       });
@@ -1000,42 +1032,68 @@ describe('session provider runtime', () => {
       });
       open({ exchangeId: 'ex1', requestParts: [] });
       await vi.waitFor(() => expect(outcomes(client())).toHaveLength(1));
-      expect(outcomes(client())).toEqual([['ex1', 'completed', undefined]]);
+      expect(outcomes(client())).toEqual([['ex1', 'failed', 'handler_error']]);
+      expect(artifactAttempts(client())).toBe(1);
     });
   });
 
   describe('when a publish fails', () => {
     const reply = () => ({ artifacts: [{ data: 'hi', mimeType: 'text/plain' }] });
 
-    it('retries once and still delivers', async () => {
+    it('retries after 0.5, 1 and 2 s with the same message, and delivers once', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       const { client, open } = await startRuntime({ onExchange: reply });
-      failing(client(), 'exchange_artifact', 1);
+      const start = Date.now();
+      const tries: Array<{ at: number; message: Record<string, unknown> }> = [];
+      const publish = client().publish.getMockImplementation()!;
+      client().publish.mockImplementation(async (params) => {
+        if (params.message.type === 'exchange_artifact') {
+          tries.push({ at: Date.now() - start, message: structuredClone(params.message) });
+          if (tries.length <= 3) throw unavailable();
+        }
+        return publish(params);
+      });
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex1', 'completed', undefined]]));
+      await vi.advanceTimersByTimeAsync(0);
+      const first = tries[0].at;
+
+      await vi.advanceTimersByTimeAsync(3_499);
+      expect(outcomes(client())).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(tries.map((t) => t.at - first)).toEqual([0, 500, 1_500, 3_500]);
+      for (const t of tries) expect(t.message).toEqual(tries[0].message);
+      expect(outcomes(client())).toEqual([['ex1', 'completed', undefined]]);
       expect(client().ofType('exchange_artifact')).toHaveLength(1);
     });
 
     it('fails the exchange when its artifact cannot be published', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const { client, open } = await startRuntime({ onExchange: reply });
-      failing(client(), 'exchange_artifact', 2);
+      failing(client(), 'exchange_artifact', PUBLISH_TRIES);
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(outcomes(client())).toEqual([['ex1', 'failed', 'handler_error']]));
+      await vi.advanceTimersByTimeAsync(RETRY_SPAN_MS);
+      expect(outcomes(client())).toEqual([['ex1', 'failed', 'handler_error']]);
     });
 
     it('fails the session when an exchange outcome cannot be published', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const { client, open } = await startRuntime({ onExchange: () => ({}) });
-      failing(client(), 'exchange_outcome', 2);
+      failing(client(), 'exchange_outcome', PUBLISH_TRIES);
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(RETRY_SPAN_MS);
+      expect(failures(client())).toHaveLength(1);
       expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
     });
 
     it('fails the session when session_ready cannot be published', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const onExchange = vi.fn(reply);
       const { client, open } = await startRuntime({ onExchange });
-      failing(client(), 'session_ready', 2);
+      failing(client(), 'session_ready', PUBLISH_TRIES);
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(RETRY_SPAN_MS);
+      expect(failures(client())).toHaveLength(1);
       expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
       expect(onExchange).not.toHaveBeenCalled();
     });
@@ -1160,7 +1218,7 @@ describe('session provider runtime', () => {
       client.publish.mockImplementation(async (params) => {
         if (params.message.type !== 'exchange_outcome') return publish(params);
         await release.promise;
-        throw new Error('publish 503');
+        throw unavailable();
       });
       return release;
     };
@@ -1168,31 +1226,38 @@ describe('session provider runtime', () => {
       client.publish.mock.calls.filter(([p]) => p.message.type === 'exchange_outcome').length;
 
     it('fails a close that arrives while the outcome is publishing', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const { client, open } = await startRuntime({ onExchange: () => ({}) });
       const release = holdThenFailOutcomes(client());
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(outcomeAttempts(client())).toBe(1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcomeAttempts(client())).toBe(1);
       client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
       release.resolve();
 
-      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(RETRY_SPAN_MS);
+      expect(failures(client())).toHaveLength(1);
       expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
       expect(closes(client())).toEqual([]);
     });
 
     it('fails a close whose canceled outcome cannot be published', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const { client, open } = await startRuntime({ onExchange: () => new Promise(() => {}) });
-      failing(client(), 'exchange_outcome', 2);
+      failing(client(), 'exchange_outcome', PUBLISH_TRIES);
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(client().ofType('session_ready')).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client().ofType('session_ready')).toHaveLength(1);
       client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 2, 'session_close'));
 
-      await vi.waitFor(() => expect(failures(client())).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(RETRY_SPAN_MS);
+      expect(failures(client())).toHaveLength(1);
       expect(failures(client())[0]).toMatchObject({ reason: 'provider_error' });
       expect(closes(client())).toEqual([]);
     });
 
     it('does not retry the publish once a backend notice ends the session', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const reasons: string[] = [];
       const { client, open } = await startRuntime({
         onExchange: () => ({}),
@@ -1202,11 +1267,13 @@ describe('session provider runtime', () => {
       });
       const release = holdThenFailOutcomes(client());
       open({ exchangeId: 'ex1', requestParts: [] });
-      await vi.waitFor(() => expect(outcomeAttempts(client())).toBe(1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcomeAttempts(client())).toBe(1);
       client().deliver(CHANNEL, BACKEND_UUID, backendEnd('failed', 'route_lost'));
-      await vi.waitFor(() => expect(reasons).toEqual(['route_lost']));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reasons).toEqual(['route_lost']);
       release.resolve();
-      await new Promise((r) => setTimeout(r, 20));
+      await vi.advanceTimersByTimeAsync(RETRY_SPAN_MS);
 
       expect(outcomeAttempts(client())).toBe(1);
     });
@@ -1598,11 +1665,12 @@ describe('instance sessions', () => {
     open();
     await vi.advanceTimersByTimeAsync(0);
     expect(client().ofType('session_ready')).toHaveLength(1);
-    // Two publish attempts per round: the first two rounds fail.
-    failing(client(), 'session_end', 4);
+    // The first two rounds fail every try.
+    failing(client(), 'session_end', 2 * PUBLISH_TRIES);
     client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
 
-    await vi.advanceTimersByTimeAsync(5_000);
+    // Two rounds' tries, then the 1 s and 2 s end waits between rounds.
+    await vi.advanceTimersByTimeAsync(2 * RETRY_SPAN_MS + 3_000);
 
     expect(closes(client())).toEqual([expect.objectContaining({ reason: 'consumer_closed' })]);
     expect(client().destroy).toHaveBeenCalled();
@@ -1683,7 +1751,7 @@ describe('instance sessions', () => {
     const { client, open } = await startRuntime({ onExchange: () => ({}) });
     open();
     await vi.advanceTimersByTimeAsync(0);
-    failing(client(), 'session_end', 40);
+    failing(client(), 'session_end', 20 * PUBLISH_TRIES);
     client().deliver(CHANNEL, CONSUMER_UUID, fromConsumer(SESSION, 1, 'session_close'));
 
     await vi.advanceTimersByTimeAsync(10 * 60_000);

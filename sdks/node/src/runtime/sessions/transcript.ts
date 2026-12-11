@@ -1,6 +1,7 @@
 import type { ArtifactRef } from '../artifacts.js';
 import { READER_ACCEPTS, type ReaderParty } from './counterpart.js';
 import { isCounterpartSeq } from './seq-window.js';
+import { authRequiredDetailsOfOutcome } from './session-errors.js';
 import type { HistoryEntry } from './session-history.js';
 import type { ExchangeOutcome, SessionState } from './session.js';
 import { BACKEND_NOTICE_SEQ, type SessionMessageType, TERMINAL_SESSION_STATES } from './types.js';
@@ -81,6 +82,11 @@ function trusted(
   return body as Body;
 }
 
+function detailsOf(body: Body): { details?: ExchangeOutcome['details'] } {
+  const details = authRequiredDetailsOfOutcome(body);
+  return details ? { details } : {};
+}
+
 function outcomeOf(exchangeId: string, body: Body, artifacts: ArtifactRef[]): ExchangeOutcome | undefined {
   if (typeof body.state !== 'string' || !OUTCOME_STATES.has(body.state)) return undefined;
   return {
@@ -88,6 +94,7 @@ function outcomeOf(exchangeId: string, body: Body, artifacts: ArtifactRef[]): Ex
     state: body.state as ExchangeOutcome['state'],
     ...(typeof body.error === 'string' ? { error: body.error } : {}),
     ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+    ...detailsOf(body),
     artifacts,
   };
 }

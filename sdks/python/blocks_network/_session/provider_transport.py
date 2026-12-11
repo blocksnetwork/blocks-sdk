@@ -11,7 +11,7 @@ from ..artifacts import download_artifact
 from ..stream.stream_client import _map_transport_category
 from ..types import ArtifactRef
 from .futures import spawn
-from .session import HISTORY_PAGE, HISTORY_PAGE_TIMEOUT_S
+from .session_history import HISTORY_PAGE, HISTORY_PAGE_TIMEOUT_S
 
 # (channel, publisher, message, timetoken)
 OnMessage = Callable[[Optional[str], Optional[str], Any, Optional[int]], None]

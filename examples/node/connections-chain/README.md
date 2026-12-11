@@ -17,6 +17,10 @@ the account of whoever runs this agent.
   catch it: the SDK fails this task with the refusal attached, and the dashboard offers **Connect**. An agent
   further up a chain gets the same refusal as a `RelayedAuthRequiredError` from `waitForTerminal()`, and passes
   it on the same way.
+- In a chat (sessions, experimental), the agent opens one session with the Salesforce agent the first time the
+  chat needs it, and reuses it for the chat's later messages, so a chat holds one of that agent's seats. It closes
+  that session when the chat ends, or after a failed call, so the next message opens a fresh one. A refusal fails
+  the chat's message the same way, and the dashboard offers **Connect** in the chat.
 
 ## Prerequisites
 

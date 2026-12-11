@@ -58,11 +58,15 @@ Public API exports:
     SessionStream           - Outbound stream from ExchangeContext.create_stream (experimental).
 
 Sessions (experimental preview, refused with SESSIONS_DISABLED until enabled for your org):
-    BlocksClient            - Consumer client: open_session() and call().
+    BlocksClient            - Consumer client: open_session(), call(), list_sessions(),
+                              read_transcript() and follow_transcript().
     Session                 - One session with an agent (returned by open_session).
     Exchange                - One exchange inside a session (returned by Session.send).
     ExchangeOutcome         - The one outcome an exchange ends in.
     ExchangeProgress        - A progress update on an exchange.
+    SessionTranscript       - A session's exchanges as History holds them (read_transcript).
+    TranscriptTurn          - One exchange of a SessionTranscript.
+    TranscriptFollow        - A live follow of a transcript (follow_transcript); close() stops it.
     SessionStreamReader     - A stream the agent opened, from Exchange.on_stream.
     SessionStreamError      - A session stream failed; ``code`` is the reason.
     SessionError            - Base of every session error; ``code`` is the error code.
@@ -70,6 +74,8 @@ Sessions (experimental preview, refused with SESSIONS_DISABLED until enabled for
     SessionPaidAgentError   - Sessions serve free agents only.
     SessionNoRouteError     - The agent has no route available for a session; retry.
     SessionAgentBusyError   - Every instance of the agent is at its session maximum.
+    SessionAuthRequiredError - The open needs the user to connect an integration; ``connect_url``.
+    auth_required_from_outcome - The RelayedAuthRequiredError an ``auth_required`` exchange outcome carries; unverified.
     SessionNotFoundError    - Unknown session, or one the caller is not a party to.
     SessionBackpressureError - send() would exceed the pending-exchange bound.
     SessionFailedError      - The session failed; ``code`` is the reason.
@@ -106,7 +112,11 @@ from .connections import (
 )
 from .credential_cache import CredentialCache
 from .pubnub_client import create_pubnub_client
-from .auth_required_terminal import RelayedAuthRequiredError, auth_required_from_terminal
+from .auth_required_terminal import (
+    RelayedAuthRequiredError,
+    auth_required_from_outcome,
+    auth_required_from_terminal,
+)
 from .policy_denial_terminal import PolicyDenial, policy_denial_from_terminal
 from .rpc_client import AuthRequiredError, BillingModeMismatchError, RpcError
 from .stream.stream_client import StreamError
@@ -138,11 +148,15 @@ from ._session.provider_types import (
     SessionDelegation,
 )
 from ._session.client import BlocksClient
+from ._session.session_list import SessionListPage, SessionListRow
+from ._session.transcript import SessionTranscript, TranscriptTurn
+from ._session.transcript_follow import TranscriptFollow
 from ._session.native_streams import SessionStreamReader
 from ._session.provider_streams import SessionStream
 from ._session.consumer_receiver import ExchangeOutcome, ExchangeProgress
 from ._session.errors import (
     SessionAgentBusyError,
+    SessionAuthRequiredError,
     SessionBackpressureError,
     SessionError,
     SessionFailedError,
@@ -220,6 +234,7 @@ __all__ = [
     "AuthRequiredError",
     "RelayedAuthRequiredError",
     "auth_required_from_terminal",
+    "auth_required_from_outcome",
     "PolicyDenial",
     "policy_denial_from_terminal",
     "RpcError",
@@ -238,8 +253,14 @@ __all__ = [
     "ExchangeProgress",
     "SessionError",
     "SessionsDisabledError",
+    "SessionListPage",
+    "SessionListRow",
+    "SessionTranscript",
+    "TranscriptTurn",
+    "TranscriptFollow",
     "SessionPaidAgentError",
     "SessionAgentBusyError",
+    "SessionAuthRequiredError",
     "SessionNoRouteError",
     "SessionNotFoundError",
     "SessionBackpressureError",

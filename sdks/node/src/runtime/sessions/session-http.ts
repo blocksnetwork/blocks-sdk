@@ -9,6 +9,12 @@ import { withinDeadline } from './deadlines.js';
 import { SessionError, sessionErrorFromResponse } from './session-errors.js';
 import type { NativeStreamCredentials } from './native-streams.js';
 import type { StreamCredentials } from './stream-types.js';
+import {
+  listSessionsQuery,
+  parseSessionListPage,
+  type ListSessionsOptions,
+  type SessionListPage,
+} from './session-list.js';
 import type { SessionReadGrant } from './transcript.js';
 import type { SessionState, StartedExchange } from './types.js';
 
@@ -200,7 +206,7 @@ export function isRefusal(err: unknown): boolean {
   return isRefusalStatus(err.status);
 }
 
-function parseRefusal(text: string): { code?: unknown; error?: unknown } | undefined {
+function parseRefusal(text: string): { code?: unknown; error?: unknown; details?: unknown } | undefined {
   try {
     const parsed: unknown = JSON.parse(text);
     return typeof parsed === 'object' && parsed !== null ? parsed : undefined;
@@ -263,6 +269,17 @@ export class SessionHttp {
     } finally {
       signal?.removeEventListener('abort', abort);
     }
+  }
+
+  /** `GET /api/v1/sessions`. */
+  async listSessions(options: ListSessionsOptions, signal?: AbortSignal): Promise<SessionListPage> {
+    const { body } = await this.exchange(
+      `/api/v1/sessions${listSessionsQuery(options)}`,
+      undefined,
+      signal,
+      'GET',
+    );
+    return parseSessionListPage(body);
   }
 
   async refreshToken(sessionId: string): Promise<SessionToken> {
@@ -359,6 +376,7 @@ export class SessionHttp {
     path: string,
     body: unknown,
     signal?: AbortSignal,
+    method: 'GET' | 'POST' = 'POST',
   ): Promise<{ status: number; body: unknown }> {
     const provider = this.config.authProvider;
     await preflightAuthOrThrow(provider);
@@ -368,7 +386,7 @@ export class SessionHttp {
     const send = async () => {
       const headers: Record<string, string> = { ...this.config.headers };
       stripProtectedHeaders(headers);
-      headers['Content-Type'] = 'application/json';
+      if (method === 'POST') headers['Content-Type'] = 'application/json';
       headers[PROTOCOL_VERSION_HEADER] = CURRENT_PROTOCOL_VERSION;
       const auth = provider?.getAuthHeader();
       if (auth) headers['Authorization'] = auth;
@@ -377,10 +395,10 @@ export class SessionHttp {
       // dashboard session cookie, the backend authenticates that instead and
       // CSRF then refuses the call. See the file-upload helper for the same rule.
       const response = await fetch(url, {
-        method: 'POST',
+        method,
         credentials: 'omit',
         headers,
-        body: JSON.stringify(body),
+        ...(method === 'POST' ? { body: JSON.stringify(body) } : {}),
         signal,
       });
       captureAffinity(response.headers);
@@ -406,10 +424,10 @@ export class SessionHttp {
     const text = await response.text().catch(() => '');
     const refusal = parseRefusal(text);
     throw (
-      sessionErrorFromResponse(refusal?.code, refusal?.error) ??
+      sessionErrorFromResponse(refusal?.code, refusal?.error, refusal?.details) ??
       new SessionHttpError(
         response.status,
-        `POST ${path} failed: HTTP ${response.status}${text ? ` ${text}` : ''}`,
+        `${method} ${path} failed: HTTP ${response.status}${text ? ` ${text}` : ''}`,
         retryAfterFrom(response.headers),
       )
     );

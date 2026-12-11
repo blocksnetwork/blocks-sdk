@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { READER_ACCEPTS } from '../src/runtime/sessions/counterpart.js';
 import type { HistoryEntry } from '../src/runtime/sessions/session-history.js';
 import { buildTranscript, type SessionReadGrant } from '../src/runtime/sessions/transcript.js';
 
@@ -172,6 +174,21 @@ describe('buildTranscript', () => {
     });
   });
 
+  it("keeps an auth_required outcome's Connect details from History", () => {
+    const details = { integration: 'salesforce', reason: 'not_connected', connectUrl: 'https://app.example/connect/o/salesforce' };
+    const transcript = buildTranscript(grant, [
+      creator('exchange', { exchangeId: 'e1', requestParts: [] }),
+      instance('exchange_outcome', { exchangeId: 'e1', state: 'failed', error: 'auth_required', details }),
+    ]);
+    expect(transcript.turns[0].outcome).toEqual({
+      exchangeId: 'e1',
+      state: 'failed',
+      error: 'auth_required',
+      details,
+      artifacts: [],
+    });
+  });
+
   it('changes nothing about a turn once its outcome is in', () => {
     const transcript = buildTranscript(grant, [
       creator('exchange', { exchangeId: 'e1', requestParts: [] }),
@@ -244,5 +261,15 @@ describe('buildTranscript', () => {
         cancelRequested: false,
       },
     ]);
+  });
+
+  it('keeps what the shared fixture says a reader keeps, as the Python SDK does', () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL('../../../fixtures/sessions/reader-accepts.json', import.meta.url), 'utf8'),
+    ) as { readerAccepts: Record<string, string[]> };
+    const sorted = (types: Iterable<string>) => [...types].sort();
+    expect(Object.fromEntries(Object.entries(READER_ACCEPTS).map(([party, types]) => [party, sorted(types)]))).toEqual(
+      Object.fromEntries(Object.entries(fixture.readerAccepts).map(([party, types]) => [party, sorted(types)])),
+    );
   });
 });

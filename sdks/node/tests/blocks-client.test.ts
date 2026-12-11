@@ -1,16 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { PUBLISH_RETRY_MS } from '../src/runtime/sessions/publish-retry.js';
 import {
   BlocksClient,
   SessionBackpressureError,
   SessionError,
   SessionFailedError,
   SessionAgentBusyError,
+  RelayedAuthRequiredError,
+  SessionAuthRequiredError,
+  authRequiredFromOutcome,
   SessionNoRouteError,
   SessionPaidAgentError,
   SessionNotFoundError,
   SessionsDisabledError,
   type AuthProvider,
   type OpenSessionOptions,
+  type SessionTranscript,
+  type TranscriptFollow,
 } from '../src/index.js';
 
 interface FakePubNub {
@@ -22,12 +28,19 @@ interface FakePubNub {
   reconnect: ReturnType<typeof vi.fn>;
   destroy: ReturnType<typeof vi.fn>;
   fetchMessages: ReturnType<typeof vi.fn>;
+  time: ReturnType<typeof vi.fn>;
+  unsubscribeAll: ReturnType<typeof vi.fn>;
   downloadFile: ReturnType<typeof vi.fn>;
 }
 
 const pubnubs: FakePubNub[] = [];
+/** `publish` for the next fakes, in order; empty once used. */
+const nextPublishes: Array<(params: unknown) => Promise<unknown>> = [];
 /** History pages the next fakes answer, in order (an Error is thrown); empty once used. */
 const historyPages: unknown[] = [];
+const FIXED_TIME = (): string => '16999999999999999';
+/** What each fake's `time()` answers. */
+let clock: (fake: FakePubNub) => string = FIXED_TIME;
 
 vi.mock('pubnub', () => ({
   default: vi.fn().mockImplementation((config: { userId: string }) => {
@@ -36,14 +49,17 @@ vi.mock('pubnub', () => ({
       listeners: [],
       setToken: vi.fn(),
       subscribe: vi.fn(),
-      publish: vi.fn(async () => ({ timetoken: '1' })),
+      publish: vi.fn(nextPublishes.shift() ?? (async () => ({ timetoken: '1' }))),
       reconnect: vi.fn(),
       destroy: vi.fn(),
-      fetchMessages: vi.fn(async () => {
+      fetchMessages: vi.fn(async (params: unknown) => {
         const next = historyPages.shift();
         if (next instanceof Error) throw next;
+        if (typeof next === 'function') return next(params);
         return next ?? { channels: {} };
       }),
+      time: vi.fn(async () => ({ timetoken: clock(fake) })),
+      unsubscribeAll: vi.fn(),
       downloadFile: vi.fn(),
     };
     pubnubs.push(fake);
@@ -51,7 +67,6 @@ vi.mock('pubnub', () => ({
       ...fake,
       addListener: (l: FakePubNub['listeners'][number]) => fake.listeners.push(l),
       removeListener: vi.fn(),
-      unsubscribeAll: vi.fn(),
     };
   }),
 }));
@@ -162,6 +177,8 @@ const hangingOpen = (init?: RequestInit) =>
 beforeEach(() => {
   pubnubs.length = 0;
   historyPages.length = 0;
+  nextPublishes.length = 0;
+  clock = FIXED_TIME;
   providerSeq = 0;
   openResponse = () => json(201, OPENED);
   fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
@@ -261,6 +278,42 @@ describe('BlocksClient.openSession', () => {
     expect(err).toBeInstanceOf(SessionError);
     expect((err as SessionError).code).toBe(code);
     expect(pubnubs).toHaveLength(0);
+  });
+
+  describe('an open refused until the user connects an integration', () => {
+    const connectUrl = 'https://app.test/connect/org1/salesforce?agent=crm';
+
+    it('rejects with SessionAuthRequiredError carrying the link, and opens nothing', async () => {
+      openResponse = () =>
+        json(403, {
+          error: 'Agent requires connection to salesforce',
+          code: 'AuthRequired',
+          details: { integration: 'salesforce', reason: 'not_connected', connectUrl },
+        });
+      const client = await createClient();
+      const err = await client.openSession('crm').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SessionAuthRequiredError);
+      expect(err).toMatchObject({
+        code: 'AuthRequired',
+        message: 'Agent requires connection to salesforce',
+        integration: 'salesforce',
+        reason: 'not_connected',
+        connectUrl,
+      });
+      expect(pubnubs).toHaveLength(0);
+    });
+
+    it.each([
+      ['no details', undefined],
+      ['a non-string field', { integration: 'salesforce', reason: 'not_connected', connectUrl: 42 }],
+    ])('stays a plain refusal with %s', async (_label, details) => {
+      openResponse = () => json(403, { error: 'refused', code: 'AuthRequired', details });
+      const client = await createClient();
+      const err = await client.openSession('crm').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(SessionAuthRequiredError);
+      expect((err as { status?: number }).status).toBe(403);
+    });
   });
 
   describe('an open every instance is too full to take', () => {
@@ -741,6 +794,30 @@ describe('Session exchanges', () => {
     expect(() => session.send('m8')).not.toThrow();
   });
 
+  it.each([
+    ['carries the link of an exchange that failed auth_required', 'failed', 'auth_required', true],
+    ['drops details sent with any other error', 'failed', 'handler_error', false],
+    ['drops details on an outcome that did not fail', 'completed', 'auth_required', false],
+  ])('%s', async (_name, state, error, kept) => {
+    const details = { integration: 'salesforce', reason: 'not_connected', connectUrl: 'https://app.example/connect/o/salesforce' };
+    const session = await openReady(await createClient());
+    const exchange = session.send('hello');
+    await flush();
+    fromProvider({ type: 'exchange_outcome', exchangeId: exchange.exchangeId, state, error, details });
+
+    const outcome = await exchange.waitForOutcome();
+    const refusal = authRequiredFromOutcome(outcome);
+    if (kept) {
+      expect(outcome.details).toEqual(details);
+      expect(refusal).toBeInstanceOf(RelayedAuthRequiredError);
+      expect(refusal).not.toBeInstanceOf(SessionAuthRequiredError);
+      expect(refusal).toMatchObject(details);
+    } else {
+      expect(outcome).not.toHaveProperty('details');
+      expect(refusal).toBeNull();
+    }
+  });
+
   it('settles an unsettled exchange canceled when close() completes', async () => {
     const session = await openReady(await createClient());
     const exchange = session.send('hello');
@@ -1206,6 +1283,49 @@ describe('BlocksClient.destroy', () => {
     client.destroy();
   });
 
+  describe('when the close of an abandoned open fails', () => {
+    const inTransit = () =>
+      Object.assign(new Error('network down'), { status: { statusCode: 0, category: 'PNNetworkIssuesCategory' } });
+    const refused = () => Object.assign(new Error('Bad Request'), { status: { statusCode: 400, category: 'PNBadRequestCategory' } });
+    it.each([
+      ['fails in transit once, then goes out', 1, inTransit, 2],
+      ['is refused', 1, refused, 1],
+      ['fails in transit every time', Number.POSITIVE_INFINITY, inTransit, 4],
+    ])('%s: tries the same close, disposes of its client and frees the key', async (_name, failures, error, tries) => {
+      let left = failures;
+      const publish = async () => {
+        if (left-- > 0) throw error();
+        return { timetoken: '1' };
+      };
+      let answer!: (response: Response) => void;
+      openResponse = () => new Promise<Response>((r) => (answer = r));
+      const client = await createClient();
+      const opens = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/v1/sessions'));
+      await expect(
+        client.openSession('echo-agent', { idempotencyKey: 'k1', readyTimeoutMs: 20 }),
+      ).rejects.toMatchObject({ code: 'session_canceled' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const closes: unknown[] = [];
+      nextPublishes.push((params) => {
+        closes.push(structuredClone(params));
+        return publish();
+      });
+      answer(json(201, OPENED));
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const pn = latest();
+      expect(closes).toHaveLength(tries);
+      for (const close of closes) expect(close).toEqual(closes[0]);
+      expect(closes[0]).toMatchObject({ message: { type: 'session_close', seq: 1 } });
+      expect(pn.destroy).toHaveBeenCalled();
+      openResponse = hangingOpen;
+      void client.openSession('echo-agent', { idempotencyKey: 'k1' }).catch(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(opens()).toHaveLength(2);
+      client.destroy();
+    });
+  });
+
   it('abandons an open request that has not answered', async () => {
     openResponse = hangingOpen;
     const client = await createClient();
@@ -1251,6 +1371,75 @@ describe('Session transport failures', () => {
     expect(session.state).toBe('ready');
   });
 
+  describe('when a publish fails in transit', () => {
+    const inTransit = () =>
+      Object.assign(new Error('network down'), { status: { statusCode: 0, category: 'PNNetworkIssuesCategory' } });
+    const exchanges = () => published().filter((m) => m.type === 'exchange');
+
+    it('sends the same message again after 0.5 s and 1 s more, and the exchange stays live', async () => {
+      const session = await openReady(await createClient());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const start = Date.now();
+      const tries: Array<{ at: number; message: Record<string, unknown> }> = [];
+      latest().publish.mockImplementation(async (params: { message: Record<string, unknown> }) => {
+        tries.push({ at: Date.now() - start, message: structuredClone(params.message) });
+        if (tries.length <= 2) throw inTransit();
+        return { timetoken: '1' };
+      });
+
+      session.send('hello');
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(tries.map((t) => t.at)).toEqual([0, 500, 1_500]);
+      for (const t of tries) expect(t.message).toEqual(tries[0].message);
+      expect(session.state).toBe('ready');
+    });
+
+    it('stops retrying once the session is released', async () => {
+      const session = await openReady(await createClient());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      latest().publish.mockRejectedValue(inTransit());
+
+      session.send('hello');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(exchanges()).toHaveLength(1);
+      fromBackend({ type: 'session_end', state: 'failed', reason: 'route_lost' });
+      await vi.advanceTimersByTimeAsync(PUBLISH_RETRY_MS.reduce((total, ms) => total + ms, 0));
+
+      expect(session.state).toBe('failed');
+      expect(exchanges()).toHaveLength(1);
+    });
+
+    it('stops retrying once the session ends, though its release waits on a close', async () => {
+      const session = await openReady(await createClient());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      latest().publish.mockRejectedValue(inTransit());
+
+      session.send('hello');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(exchanges()).toHaveLength(1);
+      void session.close();
+      await vi.advanceTimersByTimeAsync(0);
+      fromBackend({ type: 'session_end', state: 'failed', reason: 'route_lost' });
+      await vi.advanceTimersByTimeAsync(3_500);
+
+      expect(session.state).toBe('failed');
+      expect(exchanges()).toHaveLength(1);
+    });
+
+    it('settles the exchange publish_failed once the schedule runs out', async () => {
+      const session = await openReady(await createClient());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      latest().publish.mockRejectedValue(inTransit());
+
+      const exchange = session.send('hello');
+      await vi.advanceTimersByTimeAsync(PUBLISH_RETRY_MS.reduce((total, ms) => total + ms, 0));
+
+      await expect(exchange.waitForOutcome()).resolves.toMatchObject({ state: 'failed', error: 'publish_failed' });
+      expect(exchanges()).toHaveLength(PUBLISH_RETRY_MS.length + 1);
+    });
+  });
+
   it.each(['policy_rejected', 'policy_unavailable'])(
     'settles an exchange the policy gate refuses failed with %s',
     async (code) => {
@@ -1267,6 +1456,7 @@ describe('Session transport failures', () => {
       const exchange = session.send('hello');
 
       await expect(exchange.waitForOutcome()).resolves.toMatchObject({ state: 'failed', error: code });
+      expect(published().filter((m) => m.type === 'exchange')).toHaveLength(1);
       expect(session.state).toBe('ready');
     },
   );
@@ -1943,5 +2133,786 @@ describe('BlocksClient.readTranscript', () => {
 
     await expect(reading).rejects.toMatchObject({ code: 'session_canceled' });
     expect(pubnubs).toHaveLength(0);
+  });
+});
+
+describe('BlocksClient.followTranscript', () => {
+  const LIVE_GRANT = {
+    sessionId: OPENED.sessionId,
+    agentName: 'echo-agent',
+    sessionChannel: OPENED.sessionChannel,
+    pamToken: 'read-token',
+    ttlMinutes: 60,
+    readerTransportUuid: 'obs-1',
+    consumerTransportUuid: OPENED.consumerTransportUuid,
+    providerTransportUuid: OPENED.providerTransportUuid,
+    backendTransportUuid: OPENED.backendTransportUuid,
+    state: 'ready',
+    reason: null,
+    createdAt: '2026-12-04T14:00:00.000Z',
+    endedAt: null,
+  };
+  const ENDED = { state: 'closed', reason: 'consumer_closed', endedAt: '2026-12-04T14:05:00.000Z' };
+
+  const fromCreator = (seq: number, fields: Record<string, unknown>) => ({
+    timetoken: String(16999999999999000n + BigInt(seq)),
+    uuid: OPENED.consumerTransportUuid,
+    message: envelope({ seq, ...fields }),
+  });
+  const page = (...entries: unknown[]) => ({ channels: { [OPENED.sessionChannel]: entries } });
+  /** A History answer that honors the query's `end` (inclusive), as PubNub does. */
+  const history =
+    (...entries: Array<{ timetoken: string }>) =>
+    (params: { end?: string }) =>
+      page(...entries.filter((e) => params.end === undefined || BigInt(e.timetoken) >= BigInt(params.end)));
+  const connected = (pn = latest()) => {
+    for (const l of pn.listeners) l.status?.({ category: 'PNConnectedCategory' });
+  };
+  const asLive = (entry: { timetoken: string; uuid: string; message: unknown }, pn = latest()) =>
+    deliver(entry.uuid, entry.message as Record<string, unknown>, entry.timetoken, pn);
+
+  const OPEN_E1 = fromCreator(1, { type: 'exchange', exchangeId: 'e1', requestParts: [] });
+  const progress = (seq: number, message: string) =>
+    providerMessage(seq, { type: 'exchange_progress', exchangeId: 'e1', message });
+
+  function mints(...grants: Array<Record<string, unknown> | Response>) {
+    let n = 0;
+    fetchMock.mockImplementation(async () => {
+      const next = grants[Math.min(n, grants.length - 1)];
+      n += 1;
+      return next instanceof Response
+        ? next
+        : json(200, { ...LIVE_GRANT, readerTransportUuid: `obs-${n}`, pamToken: `read-token-${n}`, ...next });
+    });
+    return () => n;
+  }
+
+  async function follow(client: BlocksClient, onError = vi.fn()) {
+    const updates: SessionTranscript[] = [];
+    const handle = await client.followTranscript(OPENED.sessionId, (t) => updates.push(t), { onError });
+    return { handle, updates, onError };
+  }
+
+  const progressOf = (t: SessionTranscript) => t.turns.map((turn) => turn.progress);
+
+  it('reads History, then subscribes from its newest message and folds live ones in once', async () => {
+    mints({});
+    historyPages.push(page(OPEN_E1, progress(1, 'a')));
+    const client = await createClient();
+
+    const { handle, updates } = await follow(client);
+
+    expect(updates).toHaveLength(1);
+    expect(progressOf(updates[0])).toEqual([['a']]);
+    const reader = latest();
+    expect(reader.config.userId).toBe('obs-1');
+    expect(reader.subscribe).toHaveBeenCalledWith({ channels: [OPENED.sessionChannel], timetoken: timetokenOf(1) });
+
+    asLive(progress(1, 'a'), reader);
+    asLive(progress(2, 'b'), reader);
+
+    expect(updates).toHaveLength(2);
+    expect(progressOf(handle.transcript)).toEqual([['a', 'b']]);
+    handle.close();
+  });
+
+  it('subscribes from the time read before History when the channel has none yet', async () => {
+    mints({});
+    const client = await createClient();
+    // A clock that moves once History is read: only a cursor taken first comes out as 'before'.
+    clock = (fake) => (fake.fetchMessages.mock.calls.length > 0 ? '17000000000000099' : '16999999999999999');
+
+    const { handle } = await follow(client);
+
+    expect(latest().subscribe).toHaveBeenCalledWith({ channels: [OPENED.sessionChannel], timetoken: '16999999999999999' });
+    handle.close();
+  });
+
+  it('delivers an ended session once and subscribes to nothing', async () => {
+    mints(ENDED);
+    historyPages.push(page(OPEN_E1));
+    const client = await createClient();
+
+    const { updates } = await follow(client);
+
+    expect(updates.map((t) => t.state)).toEqual(['closed']);
+    expect(latest().subscribe).not.toHaveBeenCalled();
+    expect(latest().destroy).toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects as readTranscript does, leaving no reader behind', async () => {
+    mints(json(404, { code: 'SESSION_NOT_FOUND', error: 'Session not found' }));
+    const client = await createClient();
+
+    await expect(client.followTranscript(OPENED.sessionId, vi.fn())).rejects.toBeInstanceOf(SessionNotFoundError);
+    expect(pubnubs).toHaveLength(0);
+  });
+
+  it('on a live end, rereads History under a fresh grant so the recorded end and missed messages win, then stops', async () => {
+    mints({}, ENDED);
+    historyPages.push(page(OPEN_E1));
+    const client = await createClient();
+    const { updates } = await follow(client);
+    const live = latest();
+
+    const end = providerMessage(3, { type: 'session_end', state: 'closed', reason: 'provider_closed' });
+    historyPages.push(history(OPEN_E1, progress(2, 'missed'), end));
+    asLive(end, live);
+    await flush();
+    await flush();
+
+    expect(live.unsubscribeAll).toHaveBeenCalled();
+    expect(live.destroy).toHaveBeenCalled();
+    expect(updates.filter((t) => t.state === 'closed')).toHaveLength(1);
+    const final = updates[updates.length - 1];
+    expect(final).toMatchObject({ state: 'closed', reason: 'consumer_closed', endedAt: ENDED.endedAt });
+    expect(progressOf(final)).toEqual([['missed']]);
+    const reread = latest();
+    expect(reread.config.userId).toBe('obs-2');
+    expect(reread.subscribe).not.toHaveBeenCalled();
+    expect(reread.destroy).toHaveBeenCalled();
+
+    const delivered = updates.length;
+    asLive(progress(4, 'late'), live);
+    expect(updates).toHaveLength(delivered);
+  });
+
+  it("delivers History's end without endedAt when the row has not recorded it by the reread, then stops", async () => {
+    const minted = mints({});
+    historyPages.push(page(OPEN_E1));
+    const client = await createClient();
+    const { updates } = await follow(client);
+
+    const end = providerMessage(2, { type: 'session_end', state: 'failed', reason: 'provider_error' });
+    historyPages.push(page(OPEN_E1, end));
+    asLive(end);
+    await flush();
+    await flush();
+
+    expect(minted()).toBe(2);
+    expect(updates.map((t) => t.state)).toEqual(['open', 'failed']);
+    expect(updates[1].endedAt).toBeUndefined();
+    expect(updates[1].reason).toBe('provider_error');
+    expect(latest().destroy).toHaveBeenCalled();
+  });
+
+  it('renews the read token at 80% of its TTL onto a fresh reader from the newest message', async () => {
+    vi.useFakeTimers();
+    const minted = mints({ ttlMinutes: 1 });
+    historyPages.push(page(OPEN_E1, progress(1, 'a')));
+    const client = await createClient();
+    const { handle, updates } = await follow(client);
+    const first = latest();
+    asLive(progress(2, 'b'), first);
+
+    await vi.advanceTimersByTimeAsync(47_000);
+    expect(minted()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(minted()).toBe(2);
+    const renewed = latest();
+    expect(renewed).not.toBe(first);
+    expect(renewed.config.userId).toBe('obs-2');
+    expect(renewed.setToken).toHaveBeenCalledWith('read-token-2');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(
+      Array(2).fill(`https://api.test/api/v1/sessions/${OPENED.sessionId}/read-token`),
+    );
+    expect(renewed.subscribe).toHaveBeenCalledWith({ channels: [OPENED.sessionChannel], timetoken: timetokenOf(2) });
+    expect(first.destroy).toHaveBeenCalled();
+
+    asLive(progress(3, 'stale'), first);
+    asLive(progress(3, 'c'), renewed);
+    expect(progressOf(updates[updates.length - 1])).toEqual([['a', 'b', 'c']]);
+    handle.close();
+  });
+
+  it('a renewal that reports the end rereads History and stops', async () => {
+    vi.useFakeTimers();
+    mints({ ttlMinutes: 1 }, ENDED);
+    historyPages.push(page(OPEN_E1));
+    const client = await createClient();
+    const { updates } = await follow(client);
+    const live = latest();
+    historyPages.push(history(OPEN_E1, progress(1, 'unheard')));
+
+    await vi.advanceTimersByTimeAsync(48_000);
+
+    expect(live.destroy).toHaveBeenCalled();
+    expect(updates[updates.length - 1]).toMatchObject({ state: 'closed', endedAt: ENDED.endedAt });
+    expect(progressOf(updates[updates.length - 1])).toEqual([['unheard']]);
+    expect(latest().subscribe).not.toHaveBeenCalled();
+  });
+
+  it('a renewal that reports the end delivers the recorded end and stops even when the reread fails', async () => {
+    vi.useFakeTimers();
+    const minted = mints({ ttlMinutes: 1 }, ENDED);
+    historyPages.push(page(OPEN_E1));
+    const client = await createClient();
+    const { updates } = await follow(client);
+    historyPages.push(new Error('history down'));
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(updates[updates.length - 1]).toMatchObject({ state: 'closed', endedAt: ENDED.endedAt });
+    expect(minted()).toBe(2);
+  });
+
+  it('retries a renewal that fails in transit, and stops with onError on one the backend refuses', async () => {
+    vi.useFakeTimers();
+    const minted = mints({ ttlMinutes: 1 }, json(503, {}), json(503, {}), json(404, { code: 'SESSION_NOT_FOUND', error: 'gone' }));
+    const client = await createClient();
+    const { onError } = await follow(client);
+    const live = latest();
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    expect(minted()).toBe(2);
+    expect(onError).not.toHaveBeenCalled();
+    expect(live.destroy).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(minted()).toBe(3);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(minted()).toBe(3);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(minted()).toBe(4);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0]).toBeInstanceOf(SessionNotFoundError);
+    expect(live.destroy).toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(minted()).toBe(4);
+  });
+
+  it('mints at once when its subscribe is denied, and backs off while each new reader is denied again', async () => {
+    vi.useFakeTimers();
+    const minted = mints({});
+    const client = await createClient();
+    const { handle } = await follow(client);
+    const denied = (pn = latest()) => {
+      for (const l of pn.listeners) l.status?.({ category: 'PNAccessDeniedCategory' });
+    };
+
+    denied();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(minted()).toBe(2);
+    const second = latest();
+    expect(second.config.userId).toBe('obs-2');
+
+    denied(second);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(minted()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(minted()).toBe(3);
+
+    asLive(progress(1, 'ok'), latest());
+    denied();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(minted()).toBe(4);
+    handle.close();
+  });
+
+  it('after a reconnect, reads History from the newest message seen and folds in what the outage missed', async () => {
+    mints({});
+    historyPages.push(page(OPEN_E1, progress(1, 'a')));
+    const client = await createClient();
+    const { handle, updates } = await follow(client);
+    const reader = latest();
+
+    historyPages.push(history(OPEN_E1, progress(1, 'a'), progress(2, 'missed')));
+    for (const l of reader.listeners) l.status?.({ category: 'PNReconnectedCategory' });
+    await flush();
+
+    expect(reader.fetchMessages.mock.calls[1][0]).toMatchObject({
+      channels: [OPENED.sessionChannel],
+      end: timetokenOf(1),
+    });
+    expect(updates).toHaveLength(2);
+    expect(progressOf(handle.transcript)).toEqual([['a', 'missed']]);
+    handle.close();
+  });
+
+  it('reads History after the cursor on every connect, so a backlog past the subscribe catch-up is not lost', async () => {
+    mints({});
+    historyPages.push(page(OPEN_E1, progress(1, 'a')));
+    const client = await createClient();
+    const { handle } = await follow(client);
+    const reader = latest();
+
+    historyPages.push(history(OPEN_E1, progress(1, 'a'), progress(2, 'during-paging')));
+    connected(reader);
+    await flush();
+
+    expect(reader.fetchMessages.mock.calls[1][0]).toMatchObject({ end: timetokenOf(1) });
+    expect(progressOf(handle.transcript)).toEqual([['a', 'during-paging']]);
+    handle.close();
+  });
+
+  it('keeps the gap a failed catch-up left, and retries it from there while live messages arrive', async () => {
+    vi.useFakeTimers();
+    mints({});
+    historyPages.push(page(OPEN_E1, progress(1, 'a')));
+    const client = await createClient();
+    const { handle } = await follow(client);
+    const reader = latest();
+
+    historyPages.push(new Error('history 503'));
+    for (const l of reader.listeners) l.status?.({ category: 'PNReconnectedCategory' });
+    await vi.advanceTimersByTimeAsync(0);
+    asLive(progress(3, 'c'), reader);
+    historyPages.push(history(OPEN_E1, progress(1, 'a'), progress(2, 'missed'), progress(3, 'c')));
+
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(reader.fetchMessages.mock.calls[2][0]).toMatchObject({ end: timetokenOf(1) });
+    expect(progressOf(handle.transcript)).toEqual([['a', 'missed', 'c']]);
+    handle.close();
+  });
+
+  it('an earlier catch-up landing does not clear the gap a later failed one still owes', async () => {
+    vi.useFakeTimers();
+    mints({});
+    historyPages.push(page(OPEN_E1, progress(1, 'a')));
+    const client = await createClient();
+    const { handle } = await follow(client);
+    const reader = latest();
+    let landEarlier!: (value: unknown) => void;
+    historyPages.push(new Promise((resolve) => (landEarlier = resolve)));
+    historyPages.push(new Error('history 503'));
+
+    connected(reader);
+    for (const l of reader.listeners) l.status?.({ category: 'PNReconnectedCategory' });
+    await vi.advanceTimersByTimeAsync(0);
+    landEarlier(page());
+    await vi.advanceTimersByTimeAsync(0);
+    asLive(progress(3, 'c'), reader);
+    historyPages.push(history(OPEN_E1, progress(1, 'a'), progress(2, 'during-outage'), progress(3, 'c')));
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(reader.fetchMessages.mock.calls[3][0]).toMatchObject({ end: timetokenOf(1) });
+    expect(progressOf(handle.transcript)).toEqual([['a', 'during-outage', 'c']]);
+    handle.close();
+  });
+
+  it('retries a failing catch-up 5 s doubling to 5 minutes, and from 5 s again after one lands', async () => {
+    vi.useFakeTimers();
+    mints({});
+    const client = await createClient();
+    const { handle } = await follow(client);
+    const reader = latest();
+    const reads = () => reader.fetchMessages.mock.calls.length;
+    const reconnect = () => {
+      for (const l of reader.listeners) l.status?.({ category: 'PNReconnectedCategory' });
+    };
+
+    for (let i = 0; i < 9; i += 1) historyPages.push(new Error('history 503'));
+    reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    for (const delay of [5, 10, 20, 40, 80, 160, 300, 300]) {
+      const before = reads();
+      await vi.advanceTimersByTimeAsync(delay * 1_000 - 1);
+      expect(reads()).toBe(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads()).toBe(before + 1);
+    }
+    historyPages.push(history());
+    await vi.advanceTimersByTimeAsync(300_000);
+    const recovered = reads();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(reads()).toBe(recovered);
+
+    historyPages.push(new Error('history 503'), history());
+    reconnect();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reads()).toBe(recovered + 2);
+    handle.close();
+  });
+
+  it('an older catch-up failing after a newer one landed arms no retry', async () => {
+    vi.useFakeTimers();
+    mints({});
+    const client = await createClient();
+    const { handle } = await follow(client);
+    const reader = latest();
+    let failOlder!: (err: Error) => void;
+    historyPages.push(new Promise((_, reject) => (failOlder = reject)), history());
+
+    connected(reader);
+    for (const l of reader.listeners) l.status?.({ category: 'PNReconnectedCategory' });
+    await vi.advanceTimersByTimeAsync(0);
+    failOlder(new Error('history 503'));
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(reader.fetchMessages).toHaveBeenCalledTimes(3);
+    handle.close();
+  });
+
+  it('keeps following when onUpdate throws', async () => {
+    mints({});
+    const client = await createClient();
+    const seen: string[] = [];
+    const handle = await client.followTranscript(OPENED.sessionId, (t) => {
+      seen.push(t.state);
+      throw new Error('render failed');
+    });
+
+    asLive(OPEN_E1);
+    asLive(progress(1, 'a'));
+
+    expect(seen).toHaveLength(3);
+    expect(progressOf(handle.transcript)).toEqual([['a']]);
+    handle.close();
+  });
+
+  it('an aborted signal while the first read is pending rejects with its reason and leaves no reader', async () => {
+    let answer!: (value: unknown) => void;
+    historyPages.push(new Promise((resolve) => (answer = resolve)));
+    mints({});
+    const client = await createClient();
+    const controller = new AbortController();
+    const onUpdate = vi.fn();
+    const following = client.followTranscript(OPENED.sessionId, onUpdate, { signal: controller.signal });
+    await flush();
+
+    controller.abort(new Error('unmounted'));
+    answer(page(OPEN_E1));
+
+    await expect(following).rejects.toThrow('unmounted');
+    expect(onUpdate).not.toHaveBeenCalled();
+    expect(latest().subscribe).not.toHaveBeenCalled();
+    expect(latest().destroy).toHaveBeenCalled();
+  });
+
+  it('destroy() while the first History read is pending rejects, delivering and subscribing nothing', async () => {
+    mints({});
+    let answer!: (value: unknown) => void;
+    historyPages.push(new Promise((resolve) => (answer = resolve)));
+    const client = await createClient();
+    const onUpdate = vi.fn();
+    const following = client.followTranscript(OPENED.sessionId, onUpdate);
+    await flush();
+    expect(latest().fetchMessages).toHaveBeenCalled();
+
+    client.destroy();
+    answer(page(OPEN_E1));
+
+    await expect(following).rejects.toMatchObject({ code: 'session_canceled' });
+    expect(onUpdate).not.toHaveBeenCalled();
+    expect(latest().subscribe).not.toHaveBeenCalled();
+    expect(latest().destroy).toHaveBeenCalled();
+  });
+
+  it('waits out a rate-limited renewal for the Retry-After it asks', async () => {
+    vi.useFakeTimers();
+    const limited = new Response('{}', { status: 429, headers: { 'Retry-After': '60' } });
+    const minted = mints({ ttlMinutes: 1 }, limited, {});
+    const client = await createClient();
+    const { handle } = await follow(client);
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    expect(minted()).toBe(2);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(minted()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(minted()).toBe(3);
+    expect(latest().config.userId).toBe('obs-3');
+    handle.close();
+  });
+
+  it('holds a denial behind the Retry-After of a rate-limited renewal', async () => {
+    vi.useFakeTimers();
+    const limited = new Response('{}', { status: 429, headers: { 'Retry-After': '60' } });
+    const minted = mints({ ttlMinutes: 1 }, limited, {});
+    const client = await createClient();
+    const { handle } = await follow(client);
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    for (const l of latest().listeners) l.status?.({ category: 'PNAccessDeniedCategory' });
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(minted()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(minted()).toBe(3);
+    handle.close();
+  });
+
+  it('a live end under a Retry-After hold rereads with the grant it has, minting nothing', async () => {
+    vi.useFakeTimers();
+    const limited = new Response('{}', { status: 429, headers: { 'Retry-After': '60' } });
+    const minted = mints({ ttlMinutes: 1 }, limited, {});
+    historyPages.push(page(OPEN_E1));
+    const client = await createClient();
+    const { updates } = await follow(client);
+    const live = latest();
+    await vi.advanceTimersByTimeAsync(48_000);
+    expect(minted()).toBe(2);
+
+    const end = providerMessage(2, { type: 'session_end', state: 'closed', reason: 'consumer_closed' });
+    historyPages.push(history(OPEN_E1, progress(1, 'missed'), end));
+    asLive(end, live);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(minted()).toBe(2);
+    expect(latest().config.userId).toBe('obs-1');
+    expect(updates[updates.length - 1].state).toBe('closed');
+    expect(progressOf(updates[updates.length - 1])).toEqual([['missed']]);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(minted()).toBe(2);
+  });
+
+  it('waits the rate-limit base of 30 s after a 429 that names no Retry-After', async () => {
+    vi.useFakeTimers();
+    const minted = mints({ ttlMinutes: 1 }, json(429, {}), {});
+    const client = await createClient();
+    const { handle } = await follow(client);
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(minted()).toBe(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(minted()).toBe(3);
+    handle.close();
+  });
+
+  it('caps renewal retries at 5 minutes, and starts again from 5 s after a renewal that lands', async () => {
+    vi.useFakeTimers();
+    const failing = Array.from({ length: 8 }, () => json(503, {}));
+    const minted = mints({ ttlMinutes: 1 }, ...failing, { ttlMinutes: 1 }, json(503, {}), {});
+    const client = await createClient();
+    const { handle } = await follow(client);
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    for (const delay of [5, 10, 20, 40, 80, 160, 300, 300]) {
+      const before = minted();
+      await vi.advanceTimersByTimeAsync(delay * 1_000 - 1);
+      expect(minted()).toBe(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(minted()).toBe(before + 1);
+    }
+    expect(latest().config.userId).toBe('obs-10');
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    expect(minted()).toBe(11);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(minted()).toBe(12);
+    handle.close();
+  });
+
+  it('caps the denial backoff at 5 minutes', async () => {
+    vi.useFakeTimers();
+    const minted = mints({});
+    const client = await createClient();
+    const { handle } = await follow(client);
+
+    for (const delay of [0, 5, 10, 20, 40, 80, 160, 300, 300]) {
+      const before = minted();
+      for (const l of latest().listeners) l.status?.({ category: 'PNAccessDeniedCategory' });
+      if (delay > 0) {
+        await vi.advanceTimersByTimeAsync(delay * 1_000 - 1);
+        expect(minted()).toBe(before);
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      expect(minted()).toBe(before + 1);
+    }
+    handle.close();
+  });
+
+  it.each([
+    ['close()', (handle: TranscriptFollow) => handle.close()],
+    ['destroy()', (_: TranscriptFollow, client: BlocksClient) => client.destroy()],
+  ])('runs one renewal at a time, and %s during its mint leaves no reader behind', async (_, stop) => {
+    vi.useFakeTimers();
+    let answer!: (r: Response) => void;
+    let n = 0;
+    fetchMock.mockImplementation(async () => {
+      n += 1;
+      if (n === 1) return json(200, { ...LIVE_GRANT, ttlMinutes: 1 });
+      return new Promise<Response>((resolve) => (answer = resolve));
+    });
+    const client = await createClient();
+    const { handle, updates } = await follow(client);
+    const readers = pubnubs.length;
+
+    await vi.advanceTimersByTimeAsync(48_000);
+    expect(n).toBe(2);
+    for (const l of latest().listeners) l.status?.({ category: 'PNAccessDeniedCategory' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(n).toBe(2);
+
+    stop(handle, client);
+    answer(json(200, { ...LIVE_GRANT, readerTransportUuid: 'obs-late' }));
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(pubnubs).toHaveLength(readers);
+    expect(n).toBe(2);
+    expect(updates).toHaveLength(1);
+  });
+
+  it.each([
+    ['close()', (handle: TranscriptFollow) => handle.close()],
+    ['destroy()', (_: TranscriptFollow, client: BlocksClient) => client.destroy()],
+    ['an aborted signal', (_: TranscriptFollow, __: BlocksClient, controller: AbortController) => controller.abort()],
+  ])('%s stops the follow: no more updates and no renewal', async (_, stop) => {
+    vi.useFakeTimers();
+    const minted = mints({ ttlMinutes: 1 });
+    const client = await createClient();
+    const controller = new AbortController();
+    const updates: SessionTranscript[] = [];
+    const handle = await client.followTranscript(OPENED.sessionId, (t) => updates.push(t), {
+      signal: controller.signal,
+    });
+    const live = latest();
+
+    stop(handle, client, controller);
+    asLive(progress(1, 'after'), live);
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(live.unsubscribeAll).toHaveBeenCalled();
+    expect(live.destroy).toHaveBeenCalled();
+    expect(updates).toHaveLength(1);
+    expect(minted()).toBe(1);
+  });
+});
+
+describe('BlocksClient.listSessions', () => {
+  const ROW = {
+    sessionId: 's1',
+    agentId: 'a1',
+    agentName: 'echo',
+    orgId: null,
+    state: 'closed',
+    reason: null,
+    result: null,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    endedAt: null,
+    closeRequestedAt: null,
+    idempotencyKey: 'k1',
+  };
+
+  const lastCall = () => {
+    const [url, init] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
+    return { url, init };
+  };
+
+  it('sends no query for no options, as a GET carrying the bearer token and no body', async () => {
+    fetchMock.mockImplementation(async () => json(200, { sessions: [ROW], next: null }));
+    const client = await createClient();
+
+    await expect(client.listSessions()).resolves.toEqual({ sessions: [ROW], next: null });
+
+    const { url, init } = lastCall();
+    expect(url).toBe('https://api.test/api/v1/sessions');
+    expect(init.method).toBe('GET');
+    expect(init.body).toBeUndefined();
+    expect(init.credentials).toBe('omit');
+  });
+
+  it('encodes every option, joining states and writing dates as ISO strings', async () => {
+    fetchMock.mockImplementation(async () => json(200, { sessions: [], next: 'c2' }));
+    const client = await createClient();
+
+    const page = await client.listSessions({
+      scope: 'provider',
+      state: ['ready', 'closing'],
+      agentName: 'echo bot',
+      counterpartyOrgId: 'org-1',
+      createdAtStart: new Date('2026-12-01T00:00:00Z'),
+      createdAtEnd: '2026-12-02T00:00:00.000Z',
+      limit: 25,
+      cursor: 'c1',
+    });
+
+    expect(page.next).toBe('c2');
+    const query = new URL(lastCall().url).searchParams;
+    expect(Object.fromEntries(query)).toEqual({
+      scope: 'provider',
+      state: 'ready,closing',
+      agentName: 'echo bot',
+      counterpartyOrgId: 'org-1',
+      createdAtStart: '2026-12-01T00:00:00.000Z',
+      createdAtEnd: '2026-12-02T00:00:00.000Z',
+      limit: '25',
+      cursor: 'c1',
+    });
+  });
+
+  it('accepts a single state', async () => {
+    fetchMock.mockImplementation(async () => json(200, { sessions: [], next: null }));
+    const client = await createClient();
+
+    await client.listSessions({ state: 'failed' });
+
+    expect(new URL(lastCall().url).searchParams.get('state')).toBe('failed');
+  });
+
+  it('refuses with SessionsDisabledError when sessions are off', async () => {
+    fetchMock.mockImplementation(async () =>
+      json(404, { code: 'SESSIONS_DISABLED', error: 'Sessions are not enabled' }),
+    );
+    const client = await createClient();
+
+    await expect(client.listSessions()).rejects.toBeInstanceOf(SessionsDisabledError);
+  });
+
+  it.each([
+    ['sessions is not a list', { sessions: {}, next: null }],
+    ['next is missing', { sessions: [] }],
+    ['a row has no sessionId', { sessions: [{ ...ROW, sessionId: '' }], next: null }],
+  ])('refuses a page where %s', async (_, body) => {
+    fetchMock.mockImplementation(async () => json(200, body));
+    const client = await createClient();
+
+    await expect(client.listSessions()).rejects.toThrow(/invalid/);
+  });
+
+  it('gives up a list request destroy() abandons', async () => {
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => hangingOpen(init));
+    const client = await createClient();
+
+    const listing = client.listSessions();
+    await flush();
+    client.destroy();
+
+    await expect(listing).rejects.toMatchObject({ code: 'session_canceled' });
+  });
+
+  it.each([
+    ['preparing its credential', () => ({ ...authProvider, ensureReady: () => new Promise<void>(() => {}) }), async () => json(200, { sessions: [], next: null })],
+    [
+      'refreshing it after a 401',
+      () => ({ ...authProvider, onAuthFailure: () => new Promise<boolean>(() => {}) }),
+      async () => json(401, { error: 'Unauthorized' }),
+    ],
+  ])('gives up a list destroy() abandons while %s', async (_, makeAuth, answer) => {
+    fetchMock.mockImplementation(answer);
+    const client = await createClient(makeAuth());
+
+    const listing = client.listSessions();
+    await flush();
+    client.destroy();
+
+    await expect(listing).rejects.toMatchObject({ code: 'session_canceled' });
+  });
+
+  it('gives up on a list the backend never answers, with a timeout rather than a cancellation', async () => {
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => hangingOpen(init));
+    const client = await createClient();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    const listing = client.listSessions();
+    const settled = expect(listing).rejects.toThrow(/did not answer within 30000 ms/);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    await settled;
+    vi.useRealTimers();
+    client.destroy();
+  });
+
+  it('refuses a list on a destroyed client', async () => {
+    const client = await createClient();
+    client.destroy();
+
+    await expect(client.listSessions()).rejects.toMatchObject({ code: 'session_canceled' });
   });
 });
