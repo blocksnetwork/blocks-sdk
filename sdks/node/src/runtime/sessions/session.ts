@@ -33,6 +33,7 @@ import { SESSION_LIFETIME_SEC, SessionTimer } from './session-timers.js';
 import { NativeStreams, type SessionStreamReader } from './native-streams.js';
 import { SessionStreams, type ExchangeStream } from './session-streams.js';
 import { policyRefusalError } from './policy-refusal.js';
+import { publishWithRetry } from './publish-retry.js';
 import type { Message } from './stream-types.js';
 import type {
   ExchangeOutcome as ReceivedOutcome,
@@ -70,6 +71,8 @@ export interface ExchangeOutcome {
   state: ExchangeOutcomeState;
   error?: string;
   reason?: string;
+  /** Set only for `error: "auth_required"`; read it with `authRequiredFromOutcome()`. */
+  details?: { integration: string; reason: string; connectUrl: string };
   artifacts: ArtifactRef[];
 }
 
@@ -872,12 +875,17 @@ export class ClientSession implements Session {
     // Checked when the publish runs: one queued behind a stalled publish may outlive the session.
     const sent = this.publishQueue.then(() => {
       if (this.released) throw new SessionError(NOT_READY, 'The session is no longer open');
-      return this.transport.pubnub.publish({
-        channel: sessionChannel,
-        message,
-        storeInHistory: true,
-        meta: { sessionId, protocolVersion: CURRENT_PROTOCOL_VERSION },
-      });
+      return publishWithRetry(
+        () =>
+          this.transport.pubnub.publish({
+            channel: sessionChannel,
+            message,
+            storeInHistory: true,
+            meta: { sessionId, protocolVersion: CURRENT_PROTOCOL_VERSION },
+          }),
+        // An ending session publishes nothing more, though its release can wait on a close.
+        { signal: this.lifetime.signal, proceed: () => !this.released && !this.receiver.isEnding },
+      );
     });
     this.publishQueue = sent.catch(() => undefined);
     return sent.then(() => undefined);

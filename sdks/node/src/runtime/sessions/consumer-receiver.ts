@@ -1,6 +1,7 @@
 import { isolateCallbacks } from './callbacks.js';
 import { classifyInbound } from './counterpart.js';
 import { InOrderDelivery } from './in-order-delivery.js';
+import { authRequiredDetailsOfOutcome } from './session-errors.js';
 import type { NativeStreamStarted } from './native-streams.js';
 import type { StreamMode, StreamStarted } from './stream-types.js';
 import {
@@ -448,6 +449,7 @@ export class ConsumerSessionReceiver {
       state: message.state as ExchangeOutcomeState,
       error: optionalString(message.error),
       reason: optionalString(message.reason),
+      details: authRequiredDetailsOfOutcome(message),
       artifacts: received,
     });
   }

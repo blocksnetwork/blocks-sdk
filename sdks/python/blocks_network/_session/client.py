@@ -8,7 +8,8 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
+from datetime import datetime
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union, cast
 
 from .._consumer_endpoints import resolve_consumer_endpoints
 from ..protocol_version import CURRENT_PROTOCOL_VERSION
@@ -18,6 +19,11 @@ from .errors import ALREADY_OPEN, SessionAgentBusyError, SessionError
 from .futures import spawn
 from .http import OpenedSession, SessionHttp, SessionParent
 from .provider_types import ExchangeSessions
+from .publish_retry import publish_with_retry
+from .session_history import fetch_session_history
+from .session_list import SessionListPage, list_sessions_query
+from .transcript import SessionReadGrant, SessionTranscript, build_transcript
+from .transcript_follow import FollowDeps, TranscriptFollow, TranscriptFollower
 from .scheduler import Scheduler, ThreadingScheduler
 from .session import (
     SESSION_READY_TIMEOUT_S,
@@ -39,6 +45,10 @@ logger = logging.getLogger(__name__)
 _CREATE = "BlocksClient.create()"
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
 # How long an open every instance is too full for waits before each retry, each ±20%.
+# How long a list call waits for the backend, authentication included; Node's LIST_TIMEOUT_MS.
+LIST_TIMEOUT_S = 30.0
+# How long a read-token mint waits, authentication included; Node's READ_TOKEN_TIMEOUT_MS.
+READ_TOKEN_TIMEOUT_S = 10.0
 OPEN_BUSY_DELAYS_S = (1.0, 2.0, 4.0)
 
 
@@ -96,6 +106,7 @@ class BlocksClient:
         # and the backend may still report its session open, so a second open
         # under it would join the same session as another holder.
         self._keys_held: Set[str] = set()
+        self._follows: Set[TranscriptFollower] = set()
 
     @classmethod
     def create(
@@ -173,6 +184,133 @@ class BlocksClient:
         session, _ = self._open(agent_name, idempotency_key, ready_timeout, idle_timeout)
         return session
 
+    def list_sessions(
+        self,
+        *,
+        scope: Optional[str] = None,
+        state: Union[None, str, Iterable[str]] = None,
+        agent_name: Optional[str] = None,
+        counterparty_org_id: Optional[str] = None,
+        created_at_start: Union[None, datetime, str] = None,
+        created_at_end: Union[None, datetime, str] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> SessionListPage:
+        """The caller's sessions, newest first, one page at a time: pass the returned ``next``
+        as ``cursor`` for the following page.
+
+        ``scope`` is ``"owned"`` (default: sessions the caller opened) or ``"provider"``
+        (sessions on agents whose received tasks the caller sees). ``state`` is one state or
+        several. ``counterparty_org_id`` is the agent's org for ``owned`` and the billing org
+        for ``provider``. ``limit`` is 1 to 100 (backend default 50). In ``owned`` scope each
+        row carries the open's ``idempotency_key``, so a restarted process can reopen a session
+        it started. Raises :class:`SessionsDisabledError` when sessions are off for the
+        deployment or the caller's org.
+
+        .. warning:: Experimental, as the rest of the session surface.
+        """
+        query = list_sessions_query(
+            scope=scope,
+            state=state,
+            agent_name=agent_name,
+            counterparty_org_id=counterparty_org_id,
+            created_at_start=created_at_start,
+            created_at_end=created_at_end,
+            limit=limit,
+            cursor=cursor,
+        )
+        http = self._config.http
+        wake = threading.Event()
+        with self._lock:
+            if self._destroyed:
+                raise _destroyed_error()
+            self._pending_opens.add(wake)
+        try:
+            listing = spawn(lambda: http.list_sessions(query), "blocks-session-list")
+            listing.add_done_callback(lambda _: wake.set())
+            wake.wait(LIST_TIMEOUT_S)
+            if listing.done():
+                return listing.result()
+            if self._destroyed:
+                raise _destroyed_error()
+            raise TimeoutError(f"session list did not answer within {LIST_TIMEOUT_S:g} s")
+        finally:
+            with self._lock:
+                self._pending_opens.discard(wake)
+
+    def read_transcript(self, session_id: str) -> SessionTranscript:
+        """The session's exchanges as its channel's History holds them, live or ended, for its
+        creator, the agent's provider side or an admin. Messages from any other publisher, or
+        of a type their sender may not send, are dropped. It subscribes to nothing: a live
+        session is read up to now.
+
+        .. warning:: Experimental, as the rest of the session surface.
+        """
+        grant = self._mint_read_grant(session_id)
+        reader = self._reader(grant, follows=False)
+        try:
+            history = fetch_session_history(
+                reader, grant.session_channel, None, lambda: self._destroyed
+            )
+            if self._destroyed:
+                raise _destroyed_error()
+            return build_transcript(grant, history)
+        finally:
+            reader.stop()
+
+    def follow_transcript(
+        self,
+        session_id: str,
+        on_update: Callable[[SessionTranscript], None],
+        *,
+        on_error: Optional[Callable[[Exception], None]] = None,
+    ) -> TranscriptFollow:
+        """Follow a session as its reader: read the transcript as :meth:`read_transcript` does,
+        then subscribe from the newest message read and call ``on_update`` with the whole
+        transcript again on every message the read keeps. ``on_update`` receives the first
+        transcript before this returns, and is called one update at a time.
+
+        Once the session ends, its History is read once more so the recorded end wins, a final
+        transcript in its terminal ``state`` is delivered, and the follow stops by itself; an
+        ended session is delivered once and nothing is subscribed. The read token is renewed
+        before it expires. Raises as :meth:`read_transcript` does; after it returns, a refused
+        renewal stops the follow and calls ``on_error`` once. ``close()`` or :meth:`destroy`
+        stops it.
+
+        .. warning:: Experimental, as the rest of the session surface.
+        """
+        scheduler, clock = _default_timing()
+        follower: TranscriptFollower
+
+        def stopped() -> None:
+            with self._lock:
+                self._follows.discard(follower)
+
+        follower = TranscriptFollower(
+            FollowDeps(
+                mint=lambda: self._mint_read_grant(session_id),
+                reader=lambda grant: self._reader(grant, follows=True),
+                scheduler=scheduler,
+                clock=clock,
+            ),
+            on_update,
+            on_error,
+            stopped,
+        )
+        with self._lock:
+            # destroy() takes the same lock, so it either closes this follow or refuses it here.
+            if self._destroyed:
+                raise _destroyed_error()
+            self._follows.add(follower)
+        try:
+            follower.start()
+        except BaseException:
+            follower.close()
+            if self._destroyed:
+                raise _destroyed_error() from None
+            raise
+        return follower
+
     def call(
         self,
         agent_name: str,
@@ -245,8 +383,11 @@ class BlocksClient:
             self._destroyed = True
             pending = list(self._pending_opens)
             sessions = list(self._sessions)
+            follows = list(self._follows)
         for abandon in pending:
             abandon.set()
+        for follow in follows:
+            follow.close()
         for session in sessions:
             # Now, not when the close thread starts: a session_ready landing first must still
             # fail its open.
@@ -409,6 +550,41 @@ class BlocksClient:
                     raise _destroyed_error() from None
         raise AssertionError("unreachable")
 
+    def _mint_read_grant(self, session_id: str) -> SessionReadGrant:
+        """``POST /api/v1/sessions/{sessionId}/read-token``, abandoned past
+        ``READ_TOKEN_TIMEOUT_S`` or when the client is destroyed."""
+        http = self._config.http
+        wake = threading.Event()
+        with self._lock:
+            if self._destroyed:
+                raise _destroyed_error()
+            self._pending_opens.add(wake)
+        try:
+            minting = spawn(lambda: http.read_token(session_id), "blocks-session-read-token")
+            minting.add_done_callback(lambda _: wake.set())
+            wake.wait(READ_TOKEN_TIMEOUT_S)
+            if self._destroyed:
+                raise _destroyed_error()
+            if minting.done():
+                return minting.result()
+            raise TimeoutError(
+                f"session read token did not answer within {READ_TOKEN_TIMEOUT_S:g} s"
+            )
+        finally:
+            with self._lock:
+                self._pending_opens.discard(wake)
+
+    def _reader(self, grant: SessionReadGrant, *, follows: bool) -> Any:
+        """A PubNub client acting as the grant's reader; a follow keeps retrying its subscribe."""
+        pubnub = create_pubnub_client(
+            subscribe_key=self._config.subscribe_key,
+            publish_key=self._config.publish_key,
+            user_id=grant.reader_transport_uuid,
+            subscribe_retry_unbounded=follows,
+        )
+        pubnub.set_token(grant.pam_token)
+        return pubnub
+
     def _sleep_unless_destroyed(self, seconds: float) -> None:
         wake = threading.Event()
         with self._lock:
@@ -485,13 +661,15 @@ class BlocksClient:
                 "seq": 1,
                 "ts": int(time.time() * 1000),
             }
-            (
-                pubnub.publish()
-                .channel(opened.session_channel)
-                .message(message)
-                .meta(meta)
-                .should_store(True)
-                .sync()
+            publish_with_retry(
+                lambda: (
+                    pubnub.publish()
+                    .channel(opened.session_channel)
+                    .message(message)
+                    .meta(meta)
+                    .should_store(True)
+                    .sync()
+                )
             )
         finally:
             pubnub.stop()

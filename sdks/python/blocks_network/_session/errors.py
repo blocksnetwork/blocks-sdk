@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
 
+from ..connections import AUTH_REQUIRED_CODE, parse_auth_required_details
+
 SESSIONS_DISABLED = "SESSIONS_DISABLED"
 SESSION_PAID_AGENT_UNSUPPORTED = "SESSION_PAID_AGENT_UNSUPPORTED"
 SESSION_NO_ROUTE = "SESSION_NO_ROUTE"
@@ -89,6 +91,23 @@ class SessionStreamError(SessionError):
         self.state = state
 
 
+class SessionAuthRequiredError(SessionError):
+    """The open needs the opener to connect or approve an integration: open ``connect_url``, then open again.
+
+    .. warning:: Experimental: sessions are a preview and may change before general availability.
+    """
+
+    def __init__(
+        self, message: Optional[str], integration: str, reason: str, connect_url: str
+    ) -> None:
+        super().__init__(
+            AUTH_REQUIRED_CODE, message or f"Integration connection required: {integration}"
+        )
+        self.integration = integration
+        self.reason = reason
+        self.connect_url = connect_url
+
+
 class SessionFailedError(SessionError):
     """The session failed; ``code`` is the failure reason, such as ``route_lost``."""
 
@@ -110,7 +129,13 @@ _HTTP_ERRORS: Dict[str, Callable[[Optional[str]], SessionError]] = {
 }
 
 
-def session_error_from_response(code: Any, message: Any) -> Optional[SessionError]:
-    """Map a session endpoint's ``{code, error}`` refusal to its typed error, else ``None``."""
+def session_error_from_response(
+    code: Any, message: Any, details: Any = None
+) -> Optional[SessionError]:
+    """Map a session endpoint's ``{code, error, details}`` refusal to its typed error, else ``None``."""
+    text = message if isinstance(message, str) else None
+    if code == AUTH_REQUIRED_CODE:
+        fields = parse_auth_required_details(details)
+        return SessionAuthRequiredError(text, *fields) if fields else None
     build = _HTTP_ERRORS.get(code) if isinstance(code, str) else None
-    return build(message if isinstance(message, str) else None) if build else None
+    return build(text) if build else None

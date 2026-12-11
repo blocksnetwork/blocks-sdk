@@ -8,6 +8,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from ..auth_required_terminal import auth_required_details_of_outcome
 from . import wire
 from ._callbacks import invoke, noop
 from .counterpart import Counterparts, InboundKind, classify_inbound
@@ -84,6 +85,8 @@ class ExchangeOutcome:
     error: Optional[str] = None
     reason: Optional[str] = None
     artifacts: List[Dict[str, Any]] = field(default_factory=list)
+    #: Set only for ``error="auth_required"``; read it with ``auth_required_from_outcome()``.
+    details: Optional[Dict[str, str]] = None
 
 
 class ConsumerReceiver:
@@ -483,6 +486,7 @@ class ConsumerReceiver:
                 message.get("state"),
                 error=_text(message, "error"),
                 reason=_text(message, "reason"),
+                details=auth_required_details_of_outcome(message),
             )
 
     def _settle(
@@ -492,7 +496,8 @@ class ConsumerReceiver:
         *,
         error: Optional[str] = None,
         reason: Optional[str] = None,
+        details: Optional[Dict[str, str]] = None,
     ) -> None:
         artifacts = self._artifacts_by_unsettled.pop(exchange_id)
-        outcome = ExchangeOutcome(exchange_id, state, error, reason, artifacts)
+        outcome = ExchangeOutcome(exchange_id, state, error, reason, artifacts, details)
         invoke(self._on_outcome, outcome)

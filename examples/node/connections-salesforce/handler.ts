@@ -1,6 +1,9 @@
 import type {
+  ConnectionsClient,
   ConnectionToken,
+  ExchangeContext,
   HandlerResult,
+  SessionContext,
   StartTaskMessage,
   TaskContext,
 } from '@blocks-network/sdk';
@@ -14,16 +17,30 @@ export default async function handler(
   ctx?: TaskContext,
 ): Promise<HandlerResult> {
   if (!ctx) throw new Error('TaskContext is required');
+  return readSalesforce(ctx.connections, (message) => ctx.reportStatus(message));
+}
 
-  ctx.reportStatus('Connecting to Salesforce...');
-  const user = (await salesforceGet(ctx, '/services/oauth2/userinfo')) as {
+// Session handler (experimental). `blocks run` serves sessions when the module exports it.
+export async function onExchange(
+  ctx: SessionContext,
+  exchange: ExchangeContext,
+): Promise<HandlerResult> {
+  return readSalesforce(ctx.connections, (message) => exchange.reportStatus(message));
+}
+
+async function readSalesforce(
+  connections: ConnectionsClient,
+  reportStatus: (message: string) => void,
+): Promise<HandlerResult> {
+  reportStatus('Connecting to Salesforce...');
+  const user = (await salesforceGet(connections, '/services/oauth2/userinfo')) as {
     preferred_username?: string;
     email?: string;
   };
 
-  ctx.reportStatus('Fetching recent Accounts...');
+  reportStatus('Fetching recent Accounts...');
   const query = (await salesforceGet(
-    ctx,
+    connections,
     `/services/data/${API_VERSION}/query?q=${encodeURIComponent(RECENT_ACCOUNTS_SOQL)}`,
   )) as { records?: Array<{ Name?: string }> };
 
@@ -36,15 +53,15 @@ export default async function handler(
   };
 }
 
-async function salesforceGet(ctx: TaskContext, path: string): Promise<unknown> {
-  let token = await ctx.connections.getToken(INTEGRATION);
+async function salesforceGet(connections: ConnectionsClient, path: string): Promise<unknown> {
+  let token = await connections.getToken(INTEGRATION);
   for (let attempt = 0; ; attempt++) {
     const response = await fetch(`${instanceUrl(token)}${path}`, {
       headers: { Authorization: `${token.tokenType} ${token.accessToken}` },
     });
     // Refresh once when Salesforce rejects a token Blocks still considered valid.
     if (response.status === 401 && attempt === 0) {
-      token = await ctx.connections.getToken(INTEGRATION, { forceRefresh: true });
+      token = await connections.getToken(INTEGRATION, { forceRefresh: true });
       continue;
     }
     if (!response.ok) {

@@ -47,6 +47,7 @@
     "handler": "./handler.ts",
     "handlerExport": "default",
     "concurrency": 1,
+    "maxSessions": 4,
     "expectedInstances": 1
   },
   "connections": [

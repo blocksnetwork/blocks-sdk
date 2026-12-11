@@ -32,7 +32,9 @@ from .futures import spawn
 from .http import OpenedSession, SessionHttp
 from .native_streams import NativeStreams, NativeStreamsHost, SessionStreamReader
 from .policy_refusal import policy_refusal_error
+from .publish_retry import publish_with_retry
 from .scheduler import Cancellable, Scheduler
+from .session_history import HISTORY_PAGE_TIMEOUT_S, fetch_history_page, page_history
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +47,6 @@ SESSION_READY_TIMEOUT_S = 30.0
 MAX_SESSION_READY_TIMEOUT_S = 120.0
 # The backend closes every session at this age, so no caller limit runs longer.
 SESSION_LIFETIME_S = 30 * 24 * 60 * 60.0
-HISTORY_PAGE = 100
-# For each page; past it replay gives up and replays nothing.
-HISTORY_PAGE_TIMEOUT_S = 10.0
 
 NOT_READY = "session_not_ready"
 ACCESS_REVOKED = "session_access_revoked"
@@ -378,6 +377,8 @@ class Session:
         self._closing = False
         self._closed = threading.Event()
         self._released = False
+        # Set once released, so a publish waiting to be retried stops waiting.
+        self._lifetime = threading.Event()
         self._recovering = threading.Lock()
         # The newest timetoken received with no gap open; history replays from here.
         self._last_timetoken: Optional[int] = None
@@ -748,50 +749,14 @@ class Session:
         """Page back from now to the last timetoken seen, every page, oldest first; ``end`` is
         inclusive and dedup drops the repeat. Raises if any page fails or outlasts its
         deadline, so a partial replay is never applied."""
-        fetched: List[Tuple[int, Optional[str], Any]] = []
-        start: Optional[int] = None
-        while not (self._released or self._terminal()):
-            page = self._fetch_page(replay_from, start)
-            fetched.extend(page)
-            if len(page) < HISTORY_PAGE:
-                break
-            oldest = min(timetoken for timetoken, _, _ in page)
-            # A page that does not move the cursor back would repeat forever.
-            if start is not None and oldest >= start:
-                break
-            start = oldest
-        fetched.sort(key=lambda entry: entry[0])
-        return fetched
-
-    def _fetch_page(
-        self, end: Optional[int], start: Optional[int]
-    ) -> List[Tuple[int, Optional[str], Any]]:
         channel = self._opened.session_channel
-
-        def fetch() -> List[Tuple[int, Optional[str], Any]]:
-            builder = (
-                self._transport.pubnub.fetch_messages()
-                .channels([channel])
-                .maximum_per_channel(HISTORY_PAGE)
-                # Counterpart filtering needs each entry's publisher.
-                .include_uuid(True)
-            )
-            if end is not None:
-                builder = builder.end(end)
-            if start is not None:
-                builder = builder.start(start)
-            result = getattr(builder.sync(), "result", None)
-            items = (getattr(result, "channels", None) or {}).get(channel) or []
-            return [
-                (int(item.timetoken), getattr(item, "uuid", None), item.message) for item in items
-            ]
-
-        try:
-            return spawn(fetch, "blocks-session-history").result(timeout=HISTORY_PAGE_TIMEOUT_S)
-        except FutureTimeout:
-            raise TimeoutError(
-                f"session history page did not answer within {HISTORY_PAGE_TIMEOUT_S:g} s"
-            ) from None
+        pubnub = self._transport.pubnub
+        return page_history(
+            lambda start: fetch_history_page(
+                pubnub, channel, replay_from, start, HISTORY_PAGE_TIMEOUT_S
+            ),
+            lambda: self._released or self._terminal(),
+        )
 
     def _receive(
         self, publisher: str, message: Any, timetoken: Any, replayed: bool = False
@@ -1060,13 +1025,18 @@ class Session:
                 future.set_exception(SessionError(NOT_READY, "The session is no longer open"))
                 continue
             try:
-                (
-                    self._transport.pubnub.publish()
-                    .channel(self._opened.session_channel)
-                    .message(message)
-                    .meta(meta)
-                    .should_store(True)
-                    .sync()
+                publish_with_retry(
+                    lambda: (
+                        self._transport.pubnub.publish()
+                        .channel(self._opened.session_channel)
+                        .message(message)
+                        .meta(meta)
+                        .should_store(True)
+                        .sync()
+                    ),
+                    self._lifetime,
+                    # An ending session publishes nothing more; a callback can delay its release.
+                    lambda: not self._publishing_stopped(),
                 )
             except Exception as err:
                 future.set_exception(err)
@@ -1080,6 +1050,7 @@ class Session:
                 return
             self._released = True
             self._stop_idle_locked()
+        self._lifetime.set()
         self._token.stop()
         self._publishes.put(_STOP)
         self._preparations.put(_STOP)

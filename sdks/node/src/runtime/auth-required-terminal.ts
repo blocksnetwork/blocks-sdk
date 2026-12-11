@@ -33,8 +33,10 @@ const RELAYED_ERROR_NAMES = new Set([
   'ConnectionRequiredError',
   'RelayedAuthRequiredError',
 ]);
+// Sessions only: task terminals keep the set above.
+const SESSION_RELAYED_ERROR_NAMES = new Set([...RELAYED_ERROR_NAMES, 'SessionAuthRequiredError']);
 
-interface AuthRequiredDetails {
+export interface AuthRequiredDetails {
   integration: string;
   reason: string;
   connectUrl: string;
@@ -54,7 +56,7 @@ const isShortText = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= MAX_FIELD_LENGTH;
 
 /** The three fields as short strings, with an http(s) link: these travel through agents, so nothing else is passed on. */
-function detailsOf(value: unknown): AuthRequiredDetails | null {
+export function relayableAuthRequiredDetails(value: unknown): AuthRequiredDetails | null {
   if (!value || typeof value !== 'object') return null;
   const { integration, reason, connectUrl } = value as Record<string, unknown>;
   return isShortText(integration) &&
@@ -68,12 +70,22 @@ function detailsOf(value: unknown): AuthRequiredDetails | null {
 const messageOf = (text: unknown): string =>
   typeof text === 'string' && text ? text.slice(0, MAX_MESSAGE_LENGTH) : DEFAULT_MESSAGE;
 
-/** Terminal fields for a handler error asking for the user's approval, else null; matched by name, so another SDK copy's error relays. */
+// Matched by name, so another SDK copy's error relays.
+function relayedDetails(err: unknown, names: ReadonlySet<string>): AuthRequiredDetails | null {
+  const details = relayableAuthRequiredDetails(err);
+  return details && names.has((err as Error).name) ? details : null;
+}
+
+export function exchangeAuthRequiredDetails(err: unknown): AuthRequiredDetails | null {
+  return relayedDetails(err, SESSION_RELAYED_ERROR_NAMES);
+}
+
+/** Terminal fields for a handler error asking for the user's approval, else null. */
 export function authRequiredTerminalFields(
   err: unknown,
 ): { error: string; errorCode: string; errorDetails: JsonObject } | null {
-  const details = detailsOf(err);
-  if (!details || !RELAYED_ERROR_NAMES.has((err as Error).name)) return null;
+  const details = relayedDetails(err, RELAYED_ERROR_NAMES);
+  if (!details) return null;
   const { rpcMessage, message } = err as { rpcMessage?: unknown; message?: unknown };
   return {
     error: messageOf(typeof rpcMessage === 'string' ? rpcMessage : message),
@@ -85,7 +97,7 @@ export function authRequiredTerminalFields(
 /** The relayed refusal a failed terminal carries when the task's user must connect or approve, else null. */
 export function authRequiredFromTerminal(event: TerminalEvent): RelayedAuthRequiredError | null {
   if (event.state !== 'failed' || event.errorCode !== AUTH_REQUIRED_CODE) return null;
-  const details = detailsOf(event.errorDetails);
+  const details = relayableAuthRequiredDetails(event.errorDetails);
   if (!details) return null;
   return new RelayedAuthRequiredError(
     messageOf(event.error),

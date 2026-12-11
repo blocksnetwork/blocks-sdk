@@ -63,6 +63,7 @@ export interface ExchangeOutcome {
   state: ExchangeOutcomeState;
   error?: string;
   reason?: string;
+  details?: { integration: string; reason: string; connectUrl: string };
   artifacts: unknown[];
 }
 

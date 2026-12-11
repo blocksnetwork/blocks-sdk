@@ -180,7 +180,9 @@ user the exact command to run.
   and say they are experimental; otherwise, and always in Python, use
   `TaskClient` and task handlers. A session provider starts from its own
   script calling `startAgentInstance()`, since `blocks run` starts task
-  handlers only. See the [Node Reference] Sessions section.
+  handlers only. To show a session or watch it live, use `readTranscript` or
+  `followTranscript`, never PubNub history. See the [Node Reference] Sessions
+  section.
 - An instance's ID comes from the backend when it connects. Do not pass
   `instanceId` / `instance_id` to `startAgentInstance()` /
   `start_agent_instance()`: it is deprecated. Startup waits up to 10 seconds

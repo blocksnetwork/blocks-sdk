@@ -132,6 +132,13 @@ export type { CdmConfig, CdmKeyset, CdmApiConfig } from './runtime/cdm-config.js
 export { BlocksClient } from './runtime/sessions/client.js';
 export type { BlocksClientOptions, OpenSessionOptions, CallOptions } from './runtime/sessions/client.js';
 export type { SessionTranscript, TranscriptTurn } from './runtime/sessions/transcript.js';
+export type { FollowTranscriptOptions, TranscriptFollow } from './runtime/sessions/transcript-follow.js';
+export type {
+  ListSessionsOptions,
+  SessionListPage,
+  SessionListRow,
+  SessionListScope,
+} from './runtime/sessions/session-list.js';
 export type {
   Session,
   Exchange,
@@ -147,6 +154,8 @@ export {
   SessionPaidAgentError,
   SessionAgentBusyError,
   SessionNoRouteError,
+  SessionAuthRequiredError,
+  authRequiredFromOutcome,
   SessionNotFoundError,
   SessionBackpressureError,
   SessionFailedError,

@@ -115,3 +115,22 @@ def classify_inbound(counterparts: Counterparts, publisher: Optional[str], messa
         unsequenced = message_type == wire.SESSION_END and "seq" not in message
         return _NOTICE if is_notice_seq or unsequenced else _DROP
     return Inbound(InboundKind.SEQUENCED, seq) if is_sender_seq(seq) else _DROP
+
+
+# What a reader of a session's History keeps from each party (``BlocksClient.read_transcript``):
+# the provider's accept set from the creator, the consumer's from the instance. Node's
+# ``READER_ACCEPTS`` is the canonical copy; the cross-SDK fixture test holds the two equal.
+READER_ACCEPTS: Mapping[str, FrozenSet[str]] = {
+    "creator": frozenset({wire.EXCHANGE, wire.EXCHANGE_CANCEL, wire.SESSION_CLOSE}),
+    "instance": frozenset(
+        {
+            wire.SESSION_READY,
+            wire.EXCHANGE_PROGRESS,
+            wire.EXCHANGE_ARTIFACT,
+            wire.EXCHANGE_OUTCOME,
+            wire.STREAM_STARTED,
+            wire.SESSION_END,
+        }
+    ),
+    "backend": frozenset({wire.SESSION_END}),
+}

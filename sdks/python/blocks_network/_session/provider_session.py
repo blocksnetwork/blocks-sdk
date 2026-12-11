@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..artifacts import build_artifact_ref, should_inline_artifact
+from ..auth_required_terminal import AUTH_REQUIRED_OUTCOME_ERROR, exchange_auth_required_details
 from ..config import ARTIFACT_INLINE_LIMIT_BYTES
 from ..file_upload import presigned_upload_flow
 from ..protocol_version import CURRENT_PROTOCOL_VERSION
@@ -21,6 +22,7 @@ from .consumer_receiver import GAP_RECOVERY_DELAY_S
 from .counterpart import InboundKind, classify_inbound, provider_counterparts
 from .exchange_input import INVALID_INPUT, DeclaredInput, invalid_input_reason
 from .policy_refusal import policy_refusal_error
+from .publish_retry import publish_with_retry
 from .provider_receiver import BackendNotice, ProviderReceiver, StartedExchange
 from .provider_streams import ProviderStreams, SessionStream
 from .provider_transport import SessionClient
@@ -47,7 +49,6 @@ MAX_HELD_CREATOR_MESSAGES = MAX_SETTLED_EXCHANGE_IDS
 STATUS_THROTTLE_S = 1.0
 # The longest ready wait a consumer may set, so no consumer is still waiting when it expires.
 SESSION_OPEN_TIMEOUT_S = 120.0
-_PUBLISH_ATTEMPTS = 2
 # An unsent session_end is retried, these waits doubling, until it is sent or the session ends.
 END_RETRY_MIN_S = 1.0
 END_RETRY_MAX_S = 60.0
@@ -281,7 +282,7 @@ class ProviderSession:
         # Exchanges whose outcome has gone out, so a late refusal leaves no mark behind.
         self._outcomes_sent: "OrderedDict[str, None]" = OrderedDict()
         # Set by any local end, which cuts a session_end retry wait short.
-        self._end_retry = threading.Event()
+        self._local_end = threading.Event()
         self._idle = SessionTimer(scheduler, clock, self._lock, self._idle_out)
         # The creator's messages, applied in seq order; one above a gap waits for History.
         self._intake: "InOrderBuffer[_Inbound]" = InOrderBuffer(self._apply)
@@ -484,7 +485,7 @@ class ProviderSession:
             self._ending = True
             self._silenced = True
             self._end_reason = reason
-            self._end_retry.set()
+            self._local_end.set()
             self._stop_idle_locked()
             self._drop_held_locked()
             self._queue.clear()
@@ -835,7 +836,7 @@ class ProviderSession:
                     break
                 self._publish_artifact(running, artifact)
             self._settle(running, wire.OUTCOME_CANCELED if cancelled() else wire.OUTCOME_COMPLETED)
-        except Exception:
+        except Exception as exc:
             if cancelled():
                 self._settle(running, wire.OUTCOME_CANCELED)
                 return
@@ -844,9 +845,21 @@ class ProviderSession:
                 self.session_id,
                 running.exchange_id,
             )
-            self._settle(running, wire.OUTCOME_FAILED, "handler_error")
+            details = exchange_auth_required_details(exc)
+            self._settle(
+                running,
+                wire.OUTCOME_FAILED,
+                AUTH_REQUIRED_OUTCOME_ERROR if details else "handler_error",
+                details,
+            )
 
-    def _settle(self, running: _Running, state: str, error: Optional[str] = None) -> None:
+    def _settle(
+        self,
+        running: _Running,
+        state: str,
+        error: Optional[str] = None,
+        details: Optional[Dict[str, str]] = None,
+    ) -> None:
         with self._lock:
             if running.settled:
                 return
@@ -855,11 +868,17 @@ class ProviderSession:
                 running.status.discard()
             else:
                 running.status.flush()
-            sent = self._begin_outcome(running.exchange_id, state, error)
+            sent = self._begin_outcome(running.exchange_id, state, error, details=details)
         self._finish_outcome(sent)
 
     def _begin_outcome(
-        self, exchange_id: str, state: str, error: Optional[str], reason: Optional[str] = None
+        self,
+        exchange_id: str,
+        state: str,
+        error: Optional[str],
+        reason: Optional[str] = None,
+        *,
+        details: Optional[Dict[str, str]] = None,
     ) -> "Future[bool]":
         """Remembered as settled before the publish, so a duplicate arriving meanwhile is known."""
         with self._lock:
@@ -870,6 +889,8 @@ class ProviderSession:
                 fields["error"] = error
             if reason:
                 fields["reason"] = reason
+            if details:
+                fields["details"] = dict(details)
             sent = self._send(
                 wire.EXCHANGE_OUTCOME,
                 fields,
@@ -1006,6 +1027,7 @@ class ProviderSession:
         if refusal:
             message["state"] = wire.OUTCOME_FAILED
             message["error"] = refusal
+            message.pop("details", None)
         self._last_outcome = message["state"]
 
     def _send(
@@ -1039,42 +1061,43 @@ class ProviderSession:
         if finalize is not None:
             finalize(message)
         meta = {"sessionId": self.session_id, "protocolVersion": CURRENT_PROTOCOL_VERSION}
-        for attempt in range(1, _PUBLISH_ATTEMPTS + 1):
-            # Rechecked per attempt: a backend notice may have ended the session meanwhile.
-            if self._silenced:
-                return False
-            try:
-                self._client.publish(self._channel, message, meta)
-            except Exception as exc:
-                refusal = policy_refusal_error(exc)
-                if refusal:
-                    # A refusal is final: a retry is refused again and only costs the gate a check.
-                    exchange_id = message.get("exchangeId")
-                    # No lock: the outbox thread must never wait on one a caller may hold;
-                    # the dict write is atomic, and the mark is set before this publish resolves.
-                    # Once its outcome is out, the exchange is over: a late refusal changes nothing.
-                    if isinstance(exchange_id, str) and exchange_id not in self._outcomes_sent:
-                        # The gate refuses an exchange's publishes with one code: the first stands.
-                        self._policy_refused.setdefault(exchange_id, refusal)
-                    logger.warning(
-                        "session publish refused by policy (session %s, %s seq %s)",
-                        self.session_id,
-                        message["type"],
-                        message["seq"],
-                    )
-                    return False
-                if attempt < _PUBLISH_ATTEMPTS:
-                    continue
+        # A backend notice may have ended the session while this publish waited behind a slow
+        # one; one that ends it while this publish is failing cuts the retry wait short.
+        if self._silenced:
+            return False
+        try:
+            publish_with_retry(
+                lambda: self._client.publish(self._channel, message, meta), self._local_end
+            )
+        except Exception as exc:
+            refusal = policy_refusal_error(exc)
+            if refusal:
+                # A refusal is final: a retry is refused again and only costs the gate a check.
+                exchange_id = message.get("exchangeId")
+                # No lock: the outbox thread must never wait on one a caller may hold;
+                # the dict write is atomic, and the mark is set before this publish resolves.
+                # Once its outcome is out, the exchange is over: a late refusal changes nothing.
+                if isinstance(exchange_id, str) and exchange_id not in self._outcomes_sent:
+                    # The gate refuses an exchange's publishes with one code: the first stands.
+                    self._policy_refused.setdefault(exchange_id, refusal)
                 logger.warning(
-                    "session publish failed (session %s, %s seq %s): %s",
+                    "session publish refused by policy (session %s, %s seq %s)",
                     self.session_id,
                     message["type"],
                     message["seq"],
-                    exc,
                 )
-            else:
-                return True
-        return False
+                return False
+            if self._silenced:
+                return False
+            logger.warning(
+                "session publish failed (session %s, %s seq %s): %s",
+                self.session_id,
+                message["type"],
+                message["seq"],
+                exc,
+            )
+            return False
+        return True
 
     def _send_end(self, state: str, reason: str) -> bool:
         """``result`` is the last turn's outcome, the in-flight one included. This publish is
@@ -1090,7 +1113,7 @@ class ProviderSession:
         wait_s = 0.0
         while True:
             if wait_s > 0:
-                self._end_retry.wait(wait_s)
+                self._local_end.wait(wait_s)
             if self._silenced:
                 return False
             if self._send(wire.SESSION_END, dict(fields), with_result).result():
@@ -1123,6 +1146,7 @@ class ProviderSession:
                 return
             self._finished = True
             self._silenced = True
+            self._local_end.set()
             self._cancel_open_timer()
             self._stop_idle_locked()
             self._drop_held_locked()
