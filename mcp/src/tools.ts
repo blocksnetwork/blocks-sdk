@@ -9,18 +9,29 @@
 import { statSync } from 'node:fs';
 import {
   textPart,
+  filePart,
   filePartFromPath,
   type TaskInfo,
   type SendMessageRequestPart,
 } from '@blocks-network/sdk';
 
-import type { ListAgentsResult } from './registry-list.js';
+import type { ApiKeySource, ListAgentsResult } from './registry-list.js';
 import {
   MAX_AGENT_NAMES,
   AGENT_NAME_PATTERN,
   type AgentStatusResponse,
 } from './agent-status.js';
 import type { ConsumerBalance, TopUpSession } from './billing.js';
+import { invalidIdMessage, type ToolIds } from './ids.js';
+import { resolveTimeoutMs, watchLongCall, type LongCallWatch, type ToolCallContext } from './long-call.js';
+import {
+  bytesToBase64,
+  decodeInlineFile,
+  decodeUtf8Exact,
+  localPathRefusal,
+  overFileCapMessage,
+  type InlineFile,
+} from './hosted-files.js';
 
 // ============================================================================
 // Types — minimal local shapes mirroring @blocks-network/sdk surfaces.
@@ -30,6 +41,8 @@ import type { ConsumerBalance, TopUpSession } from './billing.js';
 
 export interface ArtifactRef {
   fileName?: string;
+  mimeType?: string;
+  size?: number;
 }
 
 export interface DownloadedArtifact {
@@ -115,7 +128,7 @@ export interface ToolResult {
 
 export interface ToolDeps {
   getBaseUrl(): Promise<string>;
-  getApiKey(): string | undefined;
+  getApiKey: ApiKeySource;
   getTaskClient(billingMode?: 'free' | 'paid'): Promise<TaskClientLike>;
   getAgentByName(
     agentName: string,
@@ -123,7 +136,7 @@ export interface ToolDeps {
   ): Promise<AgentEntryLike | null>;
   listAgents(options: {
     baseUrl: string;
-    apiKey?: string;
+    getApiKey: ApiKeySource;
     /** Free-text search query (`q`); matches agent name, description, tags, etc. */
     q?: string;
     /** Filter to agents whose provider (organization) name matches (substring). */
@@ -140,7 +153,7 @@ export interface ToolDeps {
   maxUploadBytes: number;
   filePartFromPath: typeof filePartFromPath;
   textPart: typeof textPart;
-  getOrgId(): string | undefined;
+  getOrgId(): string | undefined | Promise<string | undefined>;
   fetchAgentStatus(options: {
     baseUrl: string;
     apiKey?: string;
@@ -157,6 +170,12 @@ export interface ToolDeps {
     orgId: string;
     amountUsd: number;
   }): Promise<TopUpSession>;
+  maxTimeoutMs?: number;
+  progressIntervalMs?: number;
+  /** Set only over HTTP: files travel inline as base64 up to this size, and local paths are refused. */
+  hostedFileMaxBytes?: number;
+  /** Set only over HTTP: false leaves check_balance and request_topup out of tools/list. */
+  billingTools?: boolean;
 }
 
 // ============================================================================
@@ -170,6 +189,15 @@ function resolveBillingMode(task: TaskInfo): 'free' | 'paid' {
   return mode === 'paid' ? 'paid' : 'free';
 }
 
+function toolError(text: string): ToolResult {
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
+function invalidIds(ids: ToolIds): ToolResult | null {
+  const message = invalidIdMessage(ids);
+  return message ? toolError(message) : null;
+}
+
 function isTextLikeContentType(ct: string): boolean {
   return ct.startsWith('text/') || ct === 'application/json' || ct.endsWith('+json');
 }
@@ -178,11 +206,131 @@ function isTextMimeType(mimeType: string): boolean {
   return mimeType.startsWith('text/') || mimeType === 'application/json';
 }
 
+function artifactSummary(fileName: string | undefined, mimeType: string, bytes: number, note = ''): string {
+  return `[artifact: ${fileName ?? 'unnamed'}] (${mimeType}, ${bytes} bytes${note})`;
+}
+
+const UNDECLARED_REF_NOTE = 'size or type not declared, not downloaded';
+
+/** A ref is the agent's own JSON, so its fields are checked as unknowns. */
+function declaredSizeAndType(ref: ArtifactRef): { mimeType: string; size: number } | null {
+  const { mimeType, size }: { mimeType?: unknown; size?: unknown } = ref;
+  if (typeof mimeType !== 'string' || mimeType === '') return null;
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) return null;
+  return { mimeType, size };
+}
+
+interface TextBudget {
+  readonly maxBytes: number | undefined;
+  readonly left: number;
+  /** A miss spends the rest, so the text kept is always a prefix. */
+  take(bytes: number): boolean;
+}
+
+function textBudget(maxBytes: number | undefined): TextBudget {
+  let left = maxBytes ?? Infinity;
+  return {
+    maxBytes,
+    get left() {
+      return left;
+    },
+    take(bytes) {
+      if (bytes > left) {
+        left = 0;
+        return false;
+      }
+      left -= bytes;
+      return true;
+    },
+  };
+}
+
+function truncatedNote(budget: TextBudget): string {
+  return `(truncated: one result holds at most ${budget.maxBytes} bytes of text)`;
+}
+
+function collectProgress(session: TaskSessionLike, watch: LongCallWatch, budget: TextBudget): string[] {
+  const lines: string[] = [];
+  let dropped = false;
+  session.onProgress((event) => {
+    if (!event.message) return;
+    watch.forward(event.message);
+    const line = `[progress] ${event.message}`;
+    if (budget.take(Buffer.byteLength(line))) {
+      lines.push(line);
+    } else if (!dropped) {
+      dropped = true;
+      lines.push(`[progress] ${truncatedNote(budget)}`);
+    }
+  });
+  return lines;
+}
+
+interface StreamOutput {
+  label: string;
+  chunks: string[];
+  truncated: boolean;
+}
+
+function streamSections(streams: StreamOutput[], budget: TextBudget): string[] {
+  const out: string[] = [];
+  for (const s of streams) {
+    if (s.chunks.length > 0) out.push(`[stream: ${s.label}]\n${s.chunks.join('')}`);
+    if (s.truncated) out.push(`[stream: ${s.label}] ${truncatedNote(budget)}`);
+  }
+  return out;
+}
+
+function hostedTextNote(bytes: number, budget: number, maxBytes: number): string | null {
+  if (bytes > maxBytes) return `, over the ${maxBytes}-byte inline limit`;
+  if (bytes > budget) return `, not shown: one result holds at most ${maxBytes} bytes of text; use download_artifact`;
+  return null;
+}
+
+async function appendHostedArtifacts(
+  session: TaskSessionLike,
+  refs: ArtifactRef[],
+  out: string[],
+  budget: TextBudget,
+  maxBytes: number,
+): Promise<void> {
+  for (const ref of refs) {
+    const { fileName } = ref;
+    const declared = declaredSizeAndType(ref);
+    if (!declared) {
+      out.push(`[artifact: ${fileName ?? 'unnamed'}] (${UNDECLARED_REF_NOTE})`);
+      continue;
+    }
+    const { mimeType, size } = declared;
+    const declaredNote = isTextMimeType(mimeType) ? hostedTextNote(size, budget.left, maxBytes) : '';
+    if (declaredNote !== null) {
+      out.push(artifactSummary(fileName, mimeType, size, declaredNote));
+      continue;
+    }
+    try {
+      const { data } = await session.downloadArtifact(ref);
+      const note = hostedTextNote(data.length, budget.left, maxBytes);
+      const text = note === null ? decodeUtf8Exact(data) : null;
+      if (text === null) {
+        out.push(artifactSummary(fileName, mimeType, data.length, note ?? ', not valid UTF-8'));
+        continue;
+      }
+      budget.take(data.length);
+      out.push(`[artifact: ${fileName ?? 'unnamed'}]\n${text}`);
+    } catch {
+      out.push(`[artifact: ${fileName ?? 'unnamed'}] (download failed)`);
+    }
+  }
+}
+
 async function appendArtifacts(
   session: TaskSessionLike,
   refs: ArtifactRef[],
   out: string[],
+  budget: TextBudget,
 ): Promise<void> {
+  const { maxBytes } = budget;
+  if (maxBytes !== undefined) return appendHostedArtifacts(session, refs, out, budget, maxBytes);
   for (const ref of refs) {
     try {
       const downloaded = await session.downloadArtifact(ref);
@@ -190,9 +338,7 @@ async function appendArtifacts(
         const text = new TextDecoder().decode(downloaded.data);
         out.push(`[artifact: ${downloaded.fileName ?? 'unnamed'}]\n${text}`);
       } else {
-        out.push(
-          `[artifact: ${downloaded.fileName ?? 'unnamed'}] (${downloaded.mimeType}, ${downloaded.data.length} bytes)`,
-        );
+        out.push(artifactSummary(downloaded.fileName, downloaded.mimeType, downloaded.data.length));
       }
     } catch {
       out.push(`[artifact: ${ref.fileName ?? 'unnamed'}] (download failed)`);
@@ -208,6 +354,7 @@ export interface SendTaskParams {
   agentName: string;
   message: string;
   filePath?: string;
+  file?: InlineFile;
   inputs?: Record<string, string>;
   taskKind?: 'request' | 'pipe';
   duration?: number;
@@ -296,9 +443,18 @@ export interface RequestTopUpParams {
 export async function sendTask(
   params: SendTaskParams,
   deps: ToolDeps,
+  ctx?: ToolCallContext,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ agentName: params.agentName });
+  if (invalid) return invalid;
+  const hostedMax = deps.hostedFileMaxBytes;
+  if (hostedMax !== undefined && params.filePath !== undefined) return toolError(localPathRefusal('filePath'));
+  const inlineFile =
+    hostedMax !== undefined && params.file ? decodeInlineFile(params.file, hostedMax) : undefined;
+  if (inlineFile && !inlineFile.ok) return toolError(inlineFile.message);
+
   const baseUrl = await deps.getBaseUrl();
-  const apiKey = deps.getApiKey();
+  const apiKey = await deps.getApiKey();
   const entry = await deps.getAgentByName(params.agentName, { baseUrl, apiKey });
   const billingMode: 'free' | 'paid' = entry?.billingMode ?? 'free';
   const client = await deps.getTaskClient(billingMode);
@@ -335,6 +491,16 @@ export async function sendTask(
     );
   }
 
+  if (inlineFile?.ok) {
+    requestParts.push(
+      filePart(inlineFile.data, {
+        partId: fileInput?.id ?? 'file',
+        fileName: inlineFile.name,
+        contentType: inlineFile.mimeType ?? fileInput?.contentType,
+      }),
+    );
+  }
+
   if (params.inputs) {
     for (const [partId, value] of Object.entries(params.inputs)) {
       requestParts.push(deps.textPart(value, partId));
@@ -348,16 +514,17 @@ export async function sendTask(
     duration: params.duration,
   });
 
-  const timeout = params.timeoutMs ?? 60000;
-  const progressLines: string[] = [];
-  session.onProgress((event) => {
-    if (event.message) progressLines.push(`[progress] ${event.message}`);
-  });
+  const timeout = resolveTimeoutMs(params.timeoutMs, deps.maxTimeoutMs);
+  const watch = watchLongCall(ctx, deps.progressIntervalMs, `task ${session.taskId}`, () =>
+    session.close(),
+  );
+  const budget = textBudget(deps.hostedFileMaxBytes);
+  const progressLines = collectProgress(session, watch, budget);
 
   try {
     const outcome = await waitForOutcome(session, timeout);
     const output = [`Task ${session.taskId} ${outcome.state}`, ...progressLines];
-    await appendArtifacts(session, session.listArtifacts(), output);
+    await appendArtifacts(session, session.listArtifacts(), output, budget);
     if (outcome.errorLine) output.push(outcome.errorLine);
     session.close();
     return { content: [{ type: 'text', text: output.join('\n') }] };
@@ -368,6 +535,8 @@ export async function sendTask(
       content: [{ type: 'text', text: `Task ${session.taskId} error: ${msg}` }],
       isError: true,
     };
+  } finally {
+    watch.stop();
   }
 }
 
@@ -409,6 +578,8 @@ export async function getTask(
   params: GetTaskParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ taskId: params.taskId });
+  if (invalid) return invalid;
   const freeClient = await deps.getTaskClient('free');
   const task = await freeClient.getTask(params.taskId);
   const output = [JSON.stringify(task, null, 2)];
@@ -418,7 +589,7 @@ export async function getTask(
       const billingMode = resolveBillingMode(task);
       const client = await deps.getTaskClient(billingMode);
       const session = await client.connect({ taskId: params.taskId });
-      await appendArtifacts(session, session.listArtifacts(), output);
+      await appendArtifacts(session, session.listArtifacts(), output, textBudget(deps.hostedFileMaxBytes));
       session.close();
     } catch {
       // connect failed — return task info without artifacts
@@ -436,6 +607,8 @@ export async function listTasks(
   params: ListTasksParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ agentName: params.agentName?.trim() || undefined });
+  if (invalid) return invalid;
   const client = await deps.getTaskClient();
   const result = await client.listTasks({
     agentName: params.agentName,
@@ -458,6 +631,8 @@ export async function cancelTask(
   params: CancelTaskParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ taskId: params.taskId });
+  if (invalid) return invalid;
   const client = await deps.getTaskClient();
   await client.cancelTask(params.taskId);
   return { content: [{ type: 'text', text: `Task ${params.taskId} cancelled.` }] };
@@ -472,10 +647,9 @@ export async function listAgents(
   deps: ToolDeps,
 ): Promise<ToolResult> {
   const baseUrl = await deps.getBaseUrl();
-  const apiKey = deps.getApiKey();
   const result = await deps.listAgents({
     baseUrl,
-    apiKey,
+    getApiKey: deps.getApiKey,
     provider: params.provider,
     tag: params.tag,
     listing: params.listing,
@@ -494,7 +668,7 @@ export async function listAgents(
     return { content: [{ type: 'text', text: [header, ...lines].join('\n') }] };
   }
 
-  const online = await filterOnlineAgents(result.agents, { baseUrl, apiKey }, deps);
+  const online = await filterOnlineAgents(result.agents, baseUrl, deps);
   const lines = online.map(formatAgentRow);
   const header = `Agents (${online.length} online of ${total} total):`;
   return { content: [{ type: 'text', text: [header, ...lines].join('\n') }] };
@@ -529,10 +703,9 @@ export async function searchAgents(
   }
 
   const baseUrl = await deps.getBaseUrl();
-  const apiKey = deps.getApiKey();
   const result = await deps.listAgents({
     baseUrl,
-    apiKey,
+    getApiKey: deps.getApiKey,
     q: query,
     provider,
     tag,
@@ -555,7 +728,7 @@ export async function searchAgents(
     return { content: [{ type: 'text', text: [header, ...lines].join('\n') }] };
   }
 
-  const online = await filterOnlineAgents(result.agents, { baseUrl, apiKey }, deps);
+  const online = await filterOnlineAgents(result.agents, baseUrl, deps);
   const lines = online.map(formatAgentRow);
   const header = `Agents ${criteria} (${online.length} online of ${total} total):`;
   return { content: [{ type: 'text', text: [header, ...lines].join('\n') }] };
@@ -593,7 +766,7 @@ function describeSearchCriteria(
  */
 async function filterOnlineAgents(
   agents: ListAgentsResult['agents'],
-  ctx: { baseUrl: string; apiKey?: string },
+  baseUrl: string,
   deps: ToolDeps,
 ): Promise<ListAgentsResult['agents']> {
   const queryable = agents.filter((a) => AGENT_NAME_PATTERN.test(a.agentName));
@@ -603,8 +776,8 @@ async function filterOnlineAgents(
   for (let i = 0; i < queryable.length; i += MAX_AGENT_NAMES) {
     const batch = queryable.slice(i, i + MAX_AGENT_NAMES);
     const status = await deps.fetchAgentStatus({
-      baseUrl: ctx.baseUrl,
-      apiKey: ctx.apiKey,
+      baseUrl,
+      apiKey: await deps.getApiKey(),
       agentNames: batch.map((a) => a.agentName),
     });
     for (const [name, info] of Object.entries(status.agents)) {
@@ -623,8 +796,10 @@ export async function getAgentCard(
   params: GetAgentCardParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ agentName: params.agentName });
+  if (invalid) return invalid;
   const baseUrl = await deps.getBaseUrl();
-  const apiKey = deps.getApiKey();
+  const apiKey = await deps.getApiKey();
   const entry = await deps.getAgentByName(params.agentName, { baseUrl, apiKey });
   if (!entry) {
     return {
@@ -644,41 +819,44 @@ export async function getAgentCard(
 export async function connectTask(
   params: ConnectTaskParams,
   deps: ToolDeps,
+  ctx?: ToolCallContext,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ taskId: params.taskId });
+  if (invalid) return invalid;
   const freeClient = await deps.getTaskClient('free');
   const task = await freeClient.getTask(params.taskId);
   const billingMode = resolveBillingMode(task);
   const client = await deps.getTaskClient(billingMode);
   const session = await client.connect({ taskId: params.taskId });
 
-  const timeout = params.timeoutMs ?? 60000;
-  const progressLines: string[] = [];
-  const streamOutputs: Array<{ label: string; chunks: string[] }> = [];
+  const timeout = resolveTimeoutMs(params.timeoutMs, deps.maxTimeoutMs);
+  const watch = watchLongCall(ctx, deps.progressIntervalMs, `task ${params.taskId}`, () =>
+    session.close(),
+  );
+  const budget = textBudget(deps.hostedFileMaxBytes);
+  const progressLines = collectProgress(session, watch, budget);
+  const streamOutputs: StreamOutput[] = [];
   const streamDrains: Promise<void>[] = [];
-
-  session.onProgress((event) => {
-    if (event.message) progressLines.push(`[progress] ${event.message}`);
-  });
 
   const drainStream = (streamRef: StreamRef) => {
     const dir = streamRef.descriptor.localDirection;
     if (dir !== 'inbound' && dir !== 'bidirectional') return;
     const format = streamRef.descriptor.format;
     const label = streamRef.descriptor.declaredStream ?? streamRef.descriptor.streamId;
-    const entry = { label, chunks: [] as string[] };
+    const entry: StreamOutput = { label, chunks: [], truncated: false };
     streamOutputs.push(entry);
+    const keep = (text: string) => {
+      if (budget.take(Buffer.byteLength(text))) entry.chunks.push(text);
+      else entry.truncated = true;
+    };
     try {
       const streamClient = streamRef.open();
       const drain = (async () => {
         if (format === 'events') {
-          for await (const event of streamClient.events()) {
-            entry.chunks.push(JSON.stringify(event) + '\n');
-          }
+          for await (const event of streamClient.events()) keep(JSON.stringify(event) + '\n');
         } else {
           const decoder = new TextDecoder();
-          for await (const chunk of streamClient.bytes()) {
-            entry.chunks.push(decoder.decode(chunk, { stream: true }));
-          }
+          for await (const chunk of streamClient.bytes()) keep(decoder.decode(chunk, { stream: true }));
         }
       })();
       streamDrains.push(drain.catch(() => {}));
@@ -693,28 +871,26 @@ export async function connectTask(
   try {
     const outcome = await waitForOutcome(session, timeout);
     await Promise.allSettled(streamDrains);
-    const out: string[] = [`Task ${params.taskId} ${outcome.state}`, ...progressLines];
-
-    for (const s of streamOutputs) {
-      if (s.chunks.length > 0) {
-        out.push(`[stream: ${s.label}]\n${s.chunks.join('')}`);
-      }
-    }
-    await appendArtifacts(session, session.listArtifacts(), out);
+    const out: string[] = [
+      `Task ${params.taskId} ${outcome.state}`,
+      ...progressLines,
+      ...streamSections(streamOutputs, budget),
+    ];
+    await appendArtifacts(session, session.listArtifacts(), out, budget);
     if (outcome.errorLine) out.push(outcome.errorLine);
     await session.asyncClose();
     return { content: [{ type: 'text', text: out.join('\n') }] };
   } catch (err) {
     await session.asyncClose();
     const msg = err instanceof Error ? err.message : String(err);
-    const partial: string[] = [`Task ${params.taskId} timed out (${msg})`];
-    for (const s of streamOutputs) {
-      if (s.chunks.length > 0) {
-        partial.push(`[stream: ${s.label}]\n${s.chunks.join('')}`);
-      }
-    }
-    partial.push(...progressLines);
+    const partial = [
+      `Task ${params.taskId} timed out (${msg})`,
+      ...streamSections(streamOutputs, budget),
+      ...progressLines,
+    ];
     return { content: [{ type: 'text', text: partial.join('\n') }], isError: true };
+  } finally {
+    watch.stop();
   }
 }
 
@@ -722,16 +898,23 @@ export async function connectTask(
 // download_artifact
 // ============================================================================
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return Buffer.from(binary, 'binary').toString('base64');
+/** Checked before the download: the SDK buffers a whole file before its bytes can be counted. */
+function refuseHostedDownload(fileName: string, ref: ArtifactRef, maxBytes: number): string | null {
+  const declared = declaredSizeAndType(ref);
+  if (!declared) {
+    return `Artifact "${fileName}" does not declare its size and type, so it is not fetched over HTTP.`;
+  }
+  return declared.size > maxBytes ? overFileCapMessage(`Artifact "${fileName}"`, declared.size, maxBytes) : null;
 }
 
 export async function downloadArtifact(
   params: DownloadArtifactParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ taskId: params.taskId, fileName: params.fileName });
+  if (invalid) return invalid;
+  const hostedMax = deps.hostedFileMaxBytes;
+  if (hostedMax !== undefined && params.savePath !== undefined) return toolError(localPathRefusal('savePath'));
   const freeClient = await deps.getTaskClient('free');
   const task = await freeClient.getTask(params.taskId);
   const billingMode = resolveBillingMode(task);
@@ -764,7 +947,12 @@ export async function downloadArtifact(
       };
     }
 
+    const refused = hostedMax === undefined ? null : refuseHostedDownload(params.fileName, ref, hostedMax);
+    if (refused) return toolError(refused);
     const downloaded = await session.downloadArtifact(ref);
+    if (hostedMax !== undefined && downloaded.data.length > hostedMax) {
+      return toolError(overFileCapMessage(`Artifact "${params.fileName}"`, downloaded.data.length, hostedMax));
+    }
 
     if (params.savePath) {
       const safePath = deps.resolveSavePath(params.savePath);
@@ -779,8 +967,12 @@ export async function downloadArtifact(
       };
     }
 
-    if (isTextMimeType(downloaded.mimeType)) {
-      const text = new TextDecoder().decode(downloaded.data);
+    const text = !isTextMimeType(downloaded.mimeType)
+      ? null
+      : hostedMax === undefined
+        ? new TextDecoder().decode(downloaded.data)
+        : decodeUtf8Exact(downloaded.data);
+    if (text !== null) {
       return {
         content: [
           {
@@ -812,6 +1004,8 @@ export async function pauseTask(
   params: TaskIdParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ taskId: params.taskId });
+  if (invalid) return invalid;
   const client = await deps.getTaskClient();
   await client.pauseTask(params.taskId);
   return { content: [{ type: 'text', text: `Task ${params.taskId} paused.` }] };
@@ -821,6 +1015,8 @@ export async function resumeTask(
   params: TaskIdParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ taskId: params.taskId });
+  if (invalid) return invalid;
   const client = await deps.getTaskClient();
   await client.resumeTask(params.taskId);
   return { content: [{ type: 'text', text: `Task ${params.taskId} resumed.` }] };
@@ -830,6 +1026,8 @@ export async function retryTask(
   params: TaskIdParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
+  const invalid = invalidIds({ taskId: params.taskId });
+  if (invalid) return invalid;
   const client = await deps.getTaskClient();
   await client.retryTask(params.taskId);
   return { content: [{ type: 'text', text: `Task ${params.taskId} retry requested.` }] };
@@ -844,7 +1042,7 @@ export async function getAgentStatus(
   deps: ToolDeps,
 ): Promise<ToolResult> {
   const baseUrl = await deps.getBaseUrl();
-  const apiKey = deps.getApiKey();
+  const apiKey = await deps.getApiKey();
   const result = await deps.fetchAgentStatus({
     baseUrl,
     apiKey,
@@ -859,15 +1057,17 @@ export async function getAgentStatus(
 // check_balance / request_topup
 // ============================================================================
 
-function requireBillingContext(deps: ToolDeps): { apiKey: string; orgId: string } | ToolResult {
-  const apiKey = deps.getApiKey();
+async function requireBillingContext(
+  deps: ToolDeps,
+): Promise<{ apiKey: string; orgId: string } | ToolResult> {
+  const apiKey = await deps.getApiKey();
   if (!apiKey) {
     return {
       content: [{ type: 'text', text: 'BLOCKS_API_KEY is required for billing operations.' }],
       isError: true,
     };
   }
-  const orgId = deps.getOrgId();
+  const orgId = await deps.getOrgId();
   if (!orgId) {
     return {
       content: [
@@ -886,7 +1086,7 @@ export async function checkBalance(
   _params: Record<string, never>,
   deps: ToolDeps,
 ): Promise<ToolResult> {
-  const ctx = requireBillingContext(deps);
+  const ctx = await requireBillingContext(deps);
   if ('content' in ctx) return ctx;
   const baseUrl = await deps.getBaseUrl();
   const balance = await deps.getConsumerBalance({
@@ -903,7 +1103,7 @@ export async function requestTopup(
   params: RequestTopUpParams,
   deps: ToolDeps,
 ): Promise<ToolResult> {
-  const ctx = requireBillingContext(deps);
+  const ctx = await requireBillingContext(deps);
   if ('content' in ctx) return ctx;
   const baseUrl = await deps.getBaseUrl();
   const session = await deps.createConsumerTopUp({
@@ -920,7 +1120,7 @@ export async function requestTopup(
 }
 
 // ============================================================================
-// Default file helpers (re-exported so index.ts can build a default ToolDeps)
+// Default file helpers (exported so deps.ts can build the shared ToolDeps)
 // ============================================================================
 
 export function defaultFileSize(path: string): number {

@@ -181,6 +181,66 @@ describe('connect_task', () => {
     expect(session.asyncCloseMock).toHaveBeenCalledOnce();
   });
 
+  it('charges progress and stream text to the hosted text budget, keeps draining, and leaves artifacts the rest', async () => {
+    const chunks = ['a', 'b', 'c', 'd'].map((ch) => ch.repeat(150));
+    const notes = 'n'.repeat(200);
+    let drained = 0;
+    const fitting = [{ message: 'p'.repeat(300) }, { message: 'q'.repeat(300) }];
+    const run = async (hostedFileMaxBytes: number | undefined, timesOut = false, progressEvents = fitting) => {
+      const stream: StreamRef = {
+        descriptor: { streamId: 'out', format: 'bytes', localDirection: 'inbound' },
+        open: () => ({
+          events: () => asyncIterFrom([]),
+          bytes: async function* () {
+            for (const c of chunks) yield new TextEncoder().encode(c);
+            drained++;
+          },
+        }),
+      };
+      const session = makeFakeSession({
+        taskId: 't9',
+        progressEvents,
+        streams: [stream],
+        artifacts: [{ fileName: 'notes.txt', mimeType: 'text/plain', data: new TextEncoder().encode(notes) }],
+      });
+      if (timesOut) {
+        session.waitForTerminal = () =>
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 0));
+      }
+      const { deps } = makeFakeDeps({ client: makeFakeClient({ task: { taskId: 't9', state: 'running' }, session }) });
+      const res = await connectTask({ taskId: 't9' }, { ...deps, hostedFileMaxBytes });
+      return res.content[0].text;
+    };
+    const cut = '[stream: out] (truncated: one result holds at most 1024 bytes of text)';
+
+    expect((await run(1024)).split('\n')).toEqual([
+      'Task t9 completed',
+      `[progress] ${'p'.repeat(300)}`,
+      `[progress] ${'q'.repeat(300)}`,
+      '[stream: out]',
+      chunks[0] + chunks[1],
+      cut,
+      '[artifact: notes.txt] (text/plain, 200 bytes, not shown: one result holds at most 1024 bytes of text; use download_artifact)',
+    ]);
+    const overflowing = [...fitting, { message: 'r'.repeat(500) }, { message: 's' }, { message: 't' }];
+    expect((await run(1024, false, overflowing)).split('\n')).toEqual([
+      'Task t9 completed',
+      `[progress] ${'p'.repeat(300)}`,
+      `[progress] ${'q'.repeat(300)}`,
+      '[progress] (truncated: one result holds at most 1024 bytes of text)',
+      cut,
+      '[artifact: notes.txt] (text/plain, 200 bytes, not shown: one result holds at most 1024 bytes of text; use download_artifact)',
+    ]);
+    const timedOut = await run(1024, true);
+    expect(timedOut).toContain(`${chunks[0]}${chunks[1]}\n${cut}`);
+    expect(timedOut).not.toContain(chunks[2]);
+    const stdio = await run(undefined);
+    expect(stdio).toContain(chunks.join(''));
+    expect(stdio).toContain(`[artifact: notes.txt]\n${notes}`);
+    expect(stdio).not.toContain('truncated');
+    expect(drained).toBe(4);
+  });
+
   it('routes paid tasks through the paid TaskClient', async () => {
     const client = makeFakeClient({
       task: { taskId: 't6', state: 'running', billingMode: 'paid' },

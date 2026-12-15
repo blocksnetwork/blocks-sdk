@@ -109,6 +109,7 @@ export class StreamBundle {
   private closed = false;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private inflightFlushes: Promise<void>[] = [];
+  private publishQueue: Promise<void> = Promise.resolve();
 
   /** Callback invoked when the stream ends. */
   public onEnd?: (() => Promise<void> | void);
@@ -330,12 +331,7 @@ export class StreamBundle {
       protocolVersion: CURRENT_PROTOCOL_VERSION,
     };
 
-    const serialized = JSON.stringify(message);
-    if (utf8ByteLength(serialized) > this.maxMessageSize) {
-      await this.publishMultipart(message);
-    } else {
-      await this.publishMessage(message);
-    }
+    await this.publishInOrder(message);
   }
 
   // -- Event-format helpers --------------------------------------------------
@@ -388,12 +384,7 @@ export class StreamBundle {
       protocolVersion: CURRENT_PROTOCOL_VERSION,
     };
 
-    const serialized = JSON.stringify(message);
-    if (utf8ByteLength(serialized) > this.maxMessageSize) {
-      await this.publishMultipart(message);
-    } else {
-      await this.publishMessage(message);
-    }
+    await this.publishInOrder(message);
   }
 
   // -- Publish helpers -------------------------------------------------------
@@ -406,6 +397,20 @@ export class StreamBundle {
     };
     // Settles on rejection too: whoever awaits the flush gets its error, never the process.
     p.then(settle, settle);
+  }
+
+  // One message at a time: a burst published all at once outruns its reader (tests/stream-burst.test.ts).
+  private publishInOrder(message: Record<string, unknown>): Promise<void> {
+    // Serialized now, not when its turn comes: a caller may reuse an event object after write().
+    const serialized = JSON.stringify(message);
+    const oversized = utf8ByteLength(serialized) > this.maxMessageSize;
+    const send = (): Promise<void> =>
+      oversized
+        ? this.publishMultipart(message, serialized)
+        : this.publishMessage(JSON.parse(serialized));
+    const sent = this.publishQueue.then(send, send);
+    this.publishQueue = sent;
+    return sent;
   }
 
   private async publishMessage(message: Record<string, unknown>): Promise<void> {
@@ -460,8 +465,7 @@ export class StreamBundle {
    * `DEFAULT_MULTIPART_CONCURRENCY`). Part order on the wire is
    * irrelevant — the consumer reassembles by `multipart.part` index.
    */
-  private async publishMultipart(message: Record<string, unknown>): Promise<void> {
-    const serialized = JSON.stringify(message);
+  private async publishMultipart(message: Record<string, unknown>, serialized: string): Promise<void> {
     const bytes = utf8Encode(serialized);
     const partSize = Math.floor((this.maxMessageSize - ENVELOPE_RESERVE) * 3 / 4);
     const totalParts = Math.ceil(bytes.length / partSize);
