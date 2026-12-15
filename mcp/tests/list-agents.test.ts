@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { listAgents } from '../src/tools.js';
+import { listAllAgentsAuthenticated } from '../src/registry-list.js';
+import { fetchAgentStatus, MAX_AGENT_NAMES } from '../src/agent-status.js';
 import { makeFakeDeps } from './helpers.js';
 
 // A status response where every named agent has one online instance, so the
@@ -44,11 +46,8 @@ describe('list_agents', () => {
     ]);
   });
 
-  it('forwards baseUrl, apiKey, tag, listing, limit (as maxAgents) to the registry helper', async () => {
-    const { deps, mocks } = makeFakeDeps({
-      apiKey: 'sk-test',
-      baseUrl: 'http://api.test',
-    });
+  it('forwards baseUrl, tag, listing, limit (as maxAgents) to the registry helper', async () => {
+    const { deps, mocks } = makeFakeDeps({ baseUrl: 'http://api.test' });
 
     await listAgents(
       { tag: 'translate', listing: 'private', limit: 25 },
@@ -57,7 +56,7 @@ describe('list_agents', () => {
 
     expect(mocks.listAgents).toHaveBeenCalledWith({
       baseUrl: 'http://api.test',
-      apiKey: 'sk-test',
+      getApiKey: expect.any(Function),
       tag: 'translate',
       listing: 'private',
       maxAgents: 25,
@@ -178,6 +177,37 @@ describe('list_agents', () => {
     expect(lines).toEqual([
       'Agents (1 online of 2 total):',
       'valid_name | valid_name |  | public | ',
+    ]);
+  });
+
+  it('sends the current key on every registry page and status batch', async () => {
+    const agentCount = MAX_AGENT_NAMES + 1;
+    const names = Array.from({ length: agentCount }, (_, i) => `agent_${i}`);
+    const requests: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      requests.push(`${url.pathname} ${(init?.headers as Record<string, string>).Authorization}`);
+      const body = url.pathname.endsWith('/registry/agents')
+        ? url.searchParams.has('cursor')
+          ? { agents: names.slice(MAX_AGENT_NAMES).map((agentName) => ({ agentName })), next: null }
+          : { agents: names.slice(0, MAX_AGENT_NAMES).map((agentName) => ({ agentName })), next: 'p2' }
+        : allOnline(...url.searchParams.get('agentNames')!.split(','));
+      return new Response(JSON.stringify(body));
+    }) as typeof fetch;
+    let issued = 0;
+    const { deps } = makeFakeDeps();
+    deps.getApiKey = () => `token_${++issued}`;
+    deps.listAgents = (opts) => listAllAgentsAuthenticated({ ...opts, fetchImpl });
+    deps.fetchAgentStatus = (opts) => fetchAgentStatus({ ...opts, fetchImpl });
+
+    const res = await listAgents({}, deps);
+
+    expect(res.content[0].text.split('\n')[0]).toBe(`Agents (${agentCount} online of ${agentCount} total):`);
+    expect(requests).toEqual([
+      '/api/v1/registry/agents Bearer token_1',
+      '/api/v1/registry/agents Bearer token_2',
+      '/api/v1/agent-status Bearer token_3',
+      '/api/v1/agent-status Bearer token_4',
     ]);
   });
 });

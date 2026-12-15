@@ -14,10 +14,7 @@ function allOnline(...names: string[]) {
 
 describe('search_agent', () => {
   it('forwards the query to the registry helper as `q`', async () => {
-    const { deps, mocks } = makeFakeDeps({
-      apiKey: 'sk-test',
-      baseUrl: 'http://api.test',
-    });
+    const { deps, mocks } = makeFakeDeps({ baseUrl: 'http://api.test' });
 
     await searchAgents(
       { query: 'translate', tag: 'language', listing: 'private', limit: 25 },
@@ -26,7 +23,7 @@ describe('search_agent', () => {
 
     expect(mocks.listAgents).toHaveBeenCalledWith({
       baseUrl: 'http://api.test',
-      apiKey: 'sk-test',
+      getApiKey: expect.any(Function),
       q: 'translate',
       tag: 'language',
       listing: 'private',

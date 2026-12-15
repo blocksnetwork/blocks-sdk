@@ -20,6 +20,9 @@ export interface FakeSessionConfig {
     mimeType: string;
     data: Uint8Array;
     downloadFails?: boolean;
+    declaredSize?: number;
+    undeclared?: boolean;
+    refFields?: Record<string, unknown>;
   }>;
   streams?: StreamRef[];
   /** Streams delivered via onStream() callback after registration. */
@@ -35,7 +38,11 @@ export function makeFakeSession(cfg: FakeSessionConfig = {}): TaskSessionLike & 
   emitStream: (ref: StreamRef) => void;
 } {
   const taskId = cfg.taskId ?? 'task_123';
-  const refs: ArtifactRef[] = (cfg.artifacts ?? []).map((a) => ({ fileName: a.fileName }));
+  const refs: ArtifactRef[] = (cfg.artifacts ?? []).map((a) =>
+    a.undeclared
+      ? { fileName: a.fileName }
+      : ({ fileName: a.fileName, mimeType: a.mimeType, size: a.declaredSize ?? a.data.length, ...a.refFields } as ArtifactRef),
+  );
   const streamCallbacks: Array<(ref: StreamRef) => void> = [];
   const closeMock = vi.fn();
   const asyncCloseMock = vi.fn().mockResolvedValue(undefined);
@@ -78,6 +85,22 @@ export function makeFakeSession(cfg: FakeSessionConfig = {}): TaskSessionLike & 
       for (const cb of streamCallbacks) cb(ref);
     },
   });
+}
+
+/** A session that ends only when the test says so, and whose close() rejects the wait as the SDK's does. */
+export function pendingSession(progressEvents: ProgressEvent[] = []) {
+  let settle!: { resolve: (t: TerminalEvent) => void; reject: (e: Error) => void };
+  const terminal = new Promise<TerminalEvent>((resolve, reject) => {
+    settle = { resolve, reject };
+  });
+  const session = makeFakeSession({ progressEvents });
+  session.waitForTerminal = () => terminal;
+  session.closeMock.mockImplementation(() => settle.reject(new Error('TaskSession closed')));
+  return {
+    session,
+    finish: () => settle.resolve({ state: 'completed' }),
+    fail: () => settle.reject(new Error('timed out')),
+  };
 }
 
 export interface FakeClientConfig {

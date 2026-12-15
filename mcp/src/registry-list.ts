@@ -51,6 +51,8 @@ export interface ListAgentsResult {
   totalOnlineCount?: number;
 }
 
+export type ApiKeySource = () => string | undefined | Promise<string | undefined>;
+
 /** Backend maximum page size for GET /api/v1/registry/agents. */
 export const REGISTRY_PAGE_SIZE = 100;
 
@@ -116,7 +118,7 @@ export async function listAgentsAuthenticated(
  * `totalCount`/`totalOnlineCount` seen are carried forward to the result.
  */
 export async function listAllAgentsAuthenticated(
-  opts: ListAgentsOptions & { maxAgents?: number },
+  opts: Omit<ListAgentsOptions, 'apiKey'> & { getApiKey?: ApiKeySource; maxAgents?: number },
 ): Promise<ListAgentsResult> {
   const agents: AgentListEntry[] = [];
   let cursor = opts.cursor;
@@ -134,6 +136,7 @@ export async function listAllAgentsAuthenticated(
 
     const result = await listAgentsAuthenticated({
       ...opts,
+      apiKey: await opts.getApiKey?.(),
       limit: pageSize,
       cursor,
     });
